@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Nightly on main: reports vulnerabilities published since the last push,
+  # and catches main breaking after Dependabot PRs auto-merge. Those merges
+  # are made with GITHUB_TOKEN, so they don't start a push run.
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -46,6 +52,10 @@ jobs:
         with:
           version: v2.15.0
 
+  # Only vulnerabilities in code paths the agent actually calls. On main,
+  # any of them fails. On a pull request only those it adds fail: one
+  # published against code already on main would otherwise block every PR,
+  # including the Dependabot bumps that fix it.
   vulnerabilities:
     name: Vulnerabilities
     runs-on: ubuntu-latest
@@ -53,11 +63,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # A dot directory, so ./... in the pull request skips it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .base
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
-      # Fails only on vulnerabilities in code paths the agent actually calls.
-      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+      - if: github.event_name == 'pull_request'
+        run: .github/scripts/vuln-diff.sh .base
+      - if: github.event_name != 'pull_request'
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
 
   proto:
     name: Protobuf

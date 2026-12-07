@@ -27,6 +27,15 @@ make helm         # lint the Helm chart, kubeconform it, check its agent.yaml
 Base images are pinned by digest in literal `FROM` lines (Dependabot updates
 them); GitHub Actions are pinned by commit SHA. Keep it that way.
 
+Dependabot PRs auto-merge once the required checks pass
+(`.github/workflows/dependabot-auto-merge.yml`), except major versions and
+a new Go minor in the golang image. Dependabot never bumps the `go` line in
+`go.mod`, so standard library vulnerabilities need a manual bump. Move it
+together with the `golang` image in `Dockerfile`: the image build uses
+`GOTOOLCHAIN=local`, so a `go` line newer than the image breaks it. On pull requests the `Vulnerabilities` check fails only on findings
+the change adds (`.github/scripts/vuln-diff.sh`). Pushes to main and the
+nightly run fail on any.
+
 Generated code in `pkg/proto/` is committed and never edited by hand. Change
 `proto/` and run `make proto`.
 
