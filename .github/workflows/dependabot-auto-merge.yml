@@ -10,6 +10,10 @@ name: Dependabot auto-merge
 # - A new Go minor in the golang build image. It must move together with
 #   the go line in go.mod, which Dependabot never bumps: CI, the release
 #   archives and the image build all use one Go version.
+# - Anything whose update metadata it can't read.
+#
+# Uses no actions: the repository allows only GitHub's own and a short
+# list. gh and yq come with the runner image.
 #
 # Merges made with GITHUB_TOKEN don't start the push run of CI on main; its
 # nightly run covers them.
@@ -29,13 +33,36 @@ jobs:
       contents: write      # merge
       pull-requests: write # enable auto-merge
     steps:
-      - id: meta
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-      - if: >-
-          steps.meta.outputs.update-type != 'version-update:semver-major' &&
-          !(steps.meta.outputs.package-ecosystem == 'docker' &&
-            steps.meta.outputs.update-type == 'version-update:semver-minor')
+      - name: Enable auto-merge unless the update needs review
+        # Explicit, for pipefail: a failed API call fails the job instead of
+        # reading as "no metadata".
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
           PR_URL: ${{ github.event.pull_request.html_url }}
-        run: gh pr merge --auto --merge "$PR_URL"
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          # Dependabot's commit message describes each update as YAML between
+          # "---" and "..." lines, with an update-type per dependency.
+          types=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/commits" --jq '.[0].commit.message' |
+            sed -n '/^---$/,/^\.\.\.$/p' |
+            yq '.updated-dependencies[].update-type')
+          echo "update types:" $types
+
+          if [[ -z "$types" ]] || grep -qvx 'version-update:semver-\(patch\|minor\|major\)' <<<"$types"; then
+            echo "::notice::Can't read the update type; leaving this for review."
+            exit 0
+          fi
+
+          if grep -qx 'version-update:semver-major' <<<"$types"; then
+            echo "::notice::Major version update; leaving this for review."
+            exit 0
+          fi
+
+          if [[ "$BRANCH" == dependabot/docker/* ]] && grep -qx 'version-update:semver-minor' <<<"$types"; then
+            echo "::notice::New Go minor in the build image; move go.mod with it."
+            exit 0
+          fi
+
+          gh pr merge --auto --merge "$PR_URL"
