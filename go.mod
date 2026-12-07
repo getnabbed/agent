@@ -1,6 +1,6 @@
 module github.com/getnabbed/agent
 
-go 1.27.3
+go 1.27.4
 
 tool (
 	google.golang.org/grpc/cmd/protoc-gen-go-grpc
