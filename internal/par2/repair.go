@@ -369,12 +369,16 @@ func solve(ctx context.Context, g *field, k *kernel, workers int, cols []int, ro
 		wg.Wait()
 	}
 
+	// Back to words, letting go of each row as it is copied so that the
+	// two forms are never both held in full.
 	out := make([][]uint16, n)
 	for m := range out {
 		out[m] = make([]uint16, n)
 		for p := range out[m] {
 			out[m][p] = at(m, p)
 		}
+
+		a[m] = nil
 	}
 
 	return out, order[:n], nil
