@@ -212,6 +212,11 @@ func (r *repair) candidates(tried map[string]bool) []volume {
 
 	for _, name := range r.res.Deferred {
 		n, ok := par2.VolumeBlocks(name)
+		if !ok {
+			// A volume known by its content: the download estimated it.
+			n, ok = r.res.DeferredBlocks[name]
+		}
+
 		if !ok || tried[name] || have[name] >= n {
 			continue
 		}

@@ -28,3 +28,7 @@ func (ts *TestServer) Post(t *testing.T, files map[string][]byte, partSize int, 
 
 // Bodies counts the articles served so far.
 func (ts *TestServer) Bodies() int64 { return ts.s.bodies.Load() }
+
+// SetSinglePass turns the single pass of a release download on or off, as
+// NABBED_USENET_WRITE_ONCE does, so a test can run both ways.
+func (e *Engine) SetSinglePass(on bool) { e.singlePass = on }

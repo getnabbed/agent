@@ -27,6 +27,10 @@ import (
 // maxIndexBytes bounds one PAR2 index file. Real ones are kilobytes.
 const maxIndexBytes = 32 << 20
 
+// sniffBytes is how much of a file's start is read to tell a PAR2 file by
+// its content.
+const sniffBytes = 1 << 20
+
 // Assembler verifies downloads against their PAR2 recovery set, restores
 // obfuscated file names, repairs damaged and missing files, extracts RAR,
 // 7z and ZIP archives into extracted/, and then deletes the archives and
@@ -66,6 +70,22 @@ type Fetcher interface {
 	FetchFiles(ctx context.Context, job engine.Job, names []string) (*engine.Result, error)
 }
 
+// proofTaker is a Fetcher that remembers what a download it ran knew
+// about its files. The usenet engine is one.
+type proofTaker interface {
+	TakeProof(dir string) *usenet.Proof
+}
+
+// takeProof returns what the download knew about the files in the job's
+// work directory, or nil: then every file is read, as after a restart.
+func (a *Assembler) takeProof(job engine.Job) *usenet.Proof {
+	if t, ok := a.Fetcher.(proofTaker); ok {
+		return t.TakeProof(job.Dir)
+	}
+
+	return nil
+}
+
 // Assemble implements download.Assembler. It can run again on its own
 // output: files already renamed are found under their new names, and a
 // finished extraction is not repeated.
@@ -84,6 +104,10 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 
 	defer func() { _ = root.Close() }()
 
+	// Taken even when it will not be used: it describes the files as the
+	// download left them, and no later run may rely on it.
+	proof := a.takeProof(job)
+
 	if m, ok := readMarker(root); ok {
 		return finish(root, m, log), nil
 	}
@@ -93,20 +117,14 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "list files: %v", err)
 	}
 
-	var index, volumes, data []string
-	for _, f := range files {
-		switch {
-		case par2.IsVolume(f):
-			// Recovery volumes are only fetched for repair.
-			volumes = append(volumes, f)
-		case strings.EqualFold(path.Ext(f), ".par2"):
-			index = append(index, f)
-		default:
-			data = append(data, f)
-		}
-	}
-
+	index, volumes, data := sortFiles(root, files)
 	par2Files := slices.Concat(index, volumes)
+
+	// A release whose every PAR2 file carries recovery slices is described
+	// by any of them: the smallest stands in for the index.
+	if len(index) == 0 && len(volumes) > 0 {
+		index = []string{smallest(root, volumes)}
+	}
 
 	if len(index) == 0 {
 		if err := withoutPar2(res); err != nil {
@@ -138,8 +156,17 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 	// Every protected file is hashed in full, even with no articles missing.
 	// A yEnc CRC is optional, and only proves an article arrived as its
 	// poster encoded it, not that it holds the data the PAR2 set describes.
+	//
+	// What the download hashed while it wrote the files counts as read: see
+	// par2.Hasher for what that proves.
+	var hasher *par2.Hasher
+	if proof != nil {
+		hasher = proof.Hasher
+	}
+
 	rep, err := par2.Verify(ctx, root.FS(), set, data, par2.VerifyOptions{
 		Target: func(f *par2.File) string { return targets[f] },
+		Hasher: hasher,
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -191,14 +218,75 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "list files: %v", err)
 	}
 
-	par2Files = par2Files[:0]
+	index, volumes, _ = sortFiles(root, files)
+
+	return a.unpack(ctx, root, job, files, slices.Concat(index, volumes), log)
+}
+
+// sortFiles sorts the downloaded files into PAR2 index files, PAR2
+// recovery volumes and the rest. A PAR2 file is known by its name or by
+// its content: obfuscated posts name them like any other file.
+func sortFiles(root *os.Root, files []string) (index, volumes, data []string) {
 	for _, f := range files {
-		if strings.EqualFold(path.Ext(f), ".par2") {
-			par2Files = append(par2Files, f)
+		switch {
+		case par2.IsVolume(f):
+			// Recovery volumes are only fetched for repair.
+			volumes = append(volumes, f)
+		case strings.EqualFold(path.Ext(f), ".par2"):
+			index = append(index, f)
+		default:
+			switch sniff(root, f) {
+			case par2.Volume:
+				volumes = append(volumes, f)
+			case par2.Index:
+				index = append(index, f)
+			default:
+				data = append(data, f)
+			}
 		}
 	}
 
-	return a.unpack(ctx, root, job, files, par2Files, log)
+	return index, volumes, data
+}
+
+// sniff reads the start of a file to tell whether it is a PAR2 file.
+func sniff(root *os.Root, name string) par2.Kind {
+	f, err := root.Open(name)
+	if err != nil {
+		return par2.NotPAR2
+	}
+
+	defer func() { _ = f.Close() }()
+
+	head := make([]byte, 64)
+
+	n, _ := io.ReadFull(f, head)
+	if !par2.IsPAR2(head[:n]) {
+		return par2.NotPAR2
+	}
+
+	// Only now the megabyte that says which kind it is.
+	rest, _ := io.ReadAll(io.LimitReader(f, sniffBytes-int64(n)))
+
+	return par2.Sniff(append(head[:n], rest...))
+}
+
+// smallest returns the smallest of the named files.
+func smallest(root *os.Root, names []string) string {
+	best, size := names[0], int64(-1)
+
+	for _, name := range names {
+		fi, err := root.Stat(name)
+		if err != nil {
+			continue
+		}
+
+		if size < 0 || fi.Size() < size {
+			best, size = name, fi.Size()
+		}
+	}
+
+	return best
 }
 
 // withoutPar2 decides a release that has no usable PAR2 index: it can

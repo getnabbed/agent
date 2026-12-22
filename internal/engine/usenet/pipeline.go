@@ -499,6 +499,8 @@ func (s *sched) failed(t *task, pl *pool, err error) {
 	checked := d.checked.Add(1)
 	missing := d.missing.Add(1)
 
+	d.gap(t.it.file, t.it.segment.Number, t.it.segment.Bytes)
+
 	if f := d.beyondRepair(missing, d.missingBytes.Add(t.it.segment.Bytes), checked); f != nil {
 		s.fatal(f)
 		return
