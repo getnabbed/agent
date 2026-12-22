@@ -88,3 +88,29 @@ func TestCheckFindsOutputByContent(t *testing.T) {
 		t.Fatalf("good output: got identical = %v, found %q, err %v", ok, checks[0].Found, err)
 	}
 }
+
+func TestParseScriptOutput(t *testing.T) {
+	var res result
+
+	out := "starting\n" + `{"program":"nzbget","version":"26.3","wall_seconds":14.48,"cpu_seconds":5.15,"peak_rss_mb":526.5,"status":"ok","connections":20}` + "\n"
+	if !parseScriptOutput(out, &res) {
+		t.Fatalf("JSON report not understood")
+	}
+
+	if res.WallSeconds != 14.48 || res.CPUSeconds != 5.15 || res.PeakRSSBytes != int64(526.5*(1<<20)) {
+		t.Fatalf("got wall %v cpu %v rss %d, want 14.48, 5.15 and 526.5 MiB", res.WallSeconds, res.CPUSeconds, res.PeakRSSBytes)
+	}
+
+	res = result{}
+	if !parseScriptOutput("added\n31.5\n", &res) || res.WallSeconds != 31.5 || res.CPUSeconds != 0 {
+		t.Fatalf("plain number: got wall %v cpu %v, want 31.5 and 0", res.WallSeconds, res.CPUSeconds)
+	}
+
+	// JSON without a wall time is not a report; neither is silence.
+	for _, out := range []string{`{"status":"failed"}`, ""} {
+		res = result{}
+		if parseScriptOutput(out, &res) {
+			t.Fatalf("parseScriptOutput(%q) found a wall time of %v", out, res.WallSeconds)
+		}
+	}
+}

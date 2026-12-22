@@ -53,8 +53,9 @@ go run ./bench/cmd/benchnntp -dir /tmp/releases -addr 127.0.0.1:1190 -user bench
 go run ./bench/cmd/benchrun -release /tmp/releases/clean-1g -program agent -conns 20 -runs 3
 ```
 
-`benchrun -serve` serves the release from the `benchrun` process on a free
-port, so step 2 can be skipped: `benchrun -release ... -program agent -serve -rtt 20ms`.
+`benchrun -serve` starts its own server for the release on a free port (a
+child process), so step 2 can be skipped:
+`benchrun -release ... -program agent -serve -rtt 20ms`.
 
 ## benchgen
 
@@ -155,7 +156,7 @@ benchrun -release DIR/NAME -program agent|sabnzbd|nzbget|raw -conns 20 [-runs 3]
 One line per run, and the agent's stages under it:
 
 ```
-agent clean-1g run 1: wall 13.15s  cpu 17.07s (user 14.69 sys 2.39)  peak rss 89 MiB  82 MB/s  output IDENTICAL
+agent clean-1g run 1: wall 13.15s  cpu 17.07s  peak rss 89 MiB  82 MB/s  output IDENTICAL
   stages: queue 0.00s fetch_nzb 0.00s download 9.23s verify 2.90s extract 0.75s cleanup 0.25s place 0.00s
 ```
 
@@ -164,7 +165,10 @@ agent clean-1g run 1: wall 13.15s  cpu 17.07s (user 14.69 sys 2.39)  peak rss 89
   has the whole life of the child.
 - **cpu**: user plus system time of the child process and the children it
   waited for.
-- **peak rss**: the child's largest resident set.
+- **peak rss**: the program's largest resident set. For the agent it is
+  the kernel's high-water mark read by `benchagent` itself. For the driver
+  scripts it is what `wait` reports, which on Linux is never less than
+  `benchrun`'s own memory when the child started (about 15 MiB).
 - **output**: `IDENTICAL` when every file in `expected.sha256` is found in
   the output directory with the same size and SHA-256. Names are not
   compared, since programs name their output differently.
@@ -233,11 +237,21 @@ run_nzbget.sh  NZB HOST PORT USER PASS CONNECTIONS OUTDIR
 ```
 
 The script hands the NZB to the program, waits until the finished files
-are in `OUTDIR`, and prints the wall seconds as the last number on its
-standard output. `benchrun` takes that as the wall time and checks
-`OUTDIR` against `expected.sha256`. CPU time and memory are reported only
-for processes the script waited for; a program left running as a daemon
-shows none.
+are in `OUTDIR`, and reports on its standard output in one of two ways:
+
+- a last line of JSON with `wall_seconds`, and optionally `cpu_seconds`,
+  `peak_rss_mb`, `version` and `status`; or
+- the wall seconds as the last number printed.
+
+`benchrun` takes that wall time and checks `OUTDIR` against
+`expected.sha256` itself. CPU time and memory are the script's figures
+when it gives them. Otherwise they cover only processes the script waited
+for, so a program left running as a daemon shows none. With `-tls` the
+script is run with `NNTP_TLS=1` in its environment.
+
+Where "finished" is differs between programs and must be stated with any
+comparison: the agent's clock stops when the file is in the library root,
+the others' when the file is in their own completed folder.
 
 ### `-program raw`
 

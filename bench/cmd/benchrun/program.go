@@ -145,11 +145,12 @@ func (p *agentProgram) run(ctx context.Context, a runArgs, res *result) error {
 	usage(cmd.ProcessState, res)
 
 	var rep struct {
-		State   string   `json:"state"`
-		Failure string   `json:"failure"`
-		Seconds float64  `json:"seconds"`
-		Stages  []stage  `json:"stages"`
-		Notes   []string `json:"notes"`
+		State        string   `json:"state"`
+		Failure      string   `json:"failure"`
+		Seconds      float64  `json:"seconds"`
+		Stages       []stage  `json:"stages"`
+		Notes        []string `json:"notes"`
+		PeakRSSBytes int64    `json:"peak_rss_bytes"`
 	}
 
 	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
@@ -161,6 +162,12 @@ func (p *agentProgram) run(ctx context.Context, a runArgs, res *result) error {
 	}
 
 	res.WallSeconds, res.Stages, res.Notes = rep.Seconds, rep.Stages, rep.Notes
+
+	// The agent's own high-water mark is exact; what wait reports also
+	// counts this process's memory at the time the child was started.
+	if rep.PeakRSSBytes > 0 {
+		res.PeakRSSBytes = rep.PeakRSSBytes
+	}
 
 	if rep.State != "DONE" {
 		return fmt.Errorf("agent ended %s: %s", rep.State, rep.Failure)
@@ -174,11 +181,22 @@ func (p *agentProgram) run(ctx context.Context, a runArgs, res *result) error {
 //	run_<program>.sh NZB HOST PORT USER PASS CONNECTIONS OUTDIR
 //
 // The script hands the NZB to the program, waits until the finished files
-// are in OUTDIR and prints the wall seconds that took as the last number
-// on its standard output.
+// are in OUTDIR and reports on its standard output, either as a last line
+// of JSON with "wall_seconds" (and optionally "cpu_seconds", "peak_rss_mb",
+// "version" and "status"), or with the wall seconds as the last number
+// printed.
 type scriptProgram struct {
 	c      config
 	script string
+}
+
+// scriptReport is the JSON a driver script may print as its last line.
+type scriptReport struct {
+	WallSeconds *float64 `json:"wall_seconds"`
+	CPUSeconds  *float64 `json:"cpu_seconds"`
+	PeakRSSMB   *float64 `json:"peak_rss_mb"`
+	Version     string   `json:"version"`
+	Status      string   `json:"status"`
 }
 
 func (p *scriptProgram) run(ctx context.Context, a runArgs, res *result) error {
@@ -193,15 +211,20 @@ func (p *scriptProgram) run(ctx context.Context, a runArgs, res *result) error {
 	cmd.Stdout = &stdout
 	cmd.Stderr = os.Stderr
 
+	if p.c.tls {
+		// The contract has no TLS argument; the drivers read this instead.
+		cmd.Env = append(os.Environ(), "NNTP_TLS=1")
+	}
+
 	start := time.Now()
 	runErr := cmd.Run()
 	res.ProcessSeconds = time.Since(start).Seconds()
-	// Only children the script waited for are counted. A driver that
-	// leaves its program running as a daemon reports no CPU time here.
+	// Only children the script waited for are counted here, start-up and
+	// shutdown included. A script that reports its program's own CPU time
+	// and memory overrides these below.
 	usage(cmd.ProcessState, res)
 
-	wall, ok := lastNumber(stdout.String())
-	if !ok {
+	if !parseScriptOutput(stdout.String(), res) {
 		if runErr != nil {
 			return fmt.Errorf("%s: %w", filepath.Base(p.script), runErr)
 		}
@@ -209,9 +232,43 @@ func (p *scriptProgram) run(ctx context.Context, a runArgs, res *result) error {
 		return fmt.Errorf("%s printed no wall seconds", filepath.Base(p.script))
 	}
 
+	return runErr
+}
+
+// parseScriptOutput fills res from a driver script's output and reports
+// whether it found the wall time.
+func parseScriptOutput(out string, res *result) bool {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	last := strings.TrimSpace(lines[len(lines)-1])
+
+	var rep scriptReport
+	if strings.HasPrefix(last, "{") && json.Unmarshal([]byte(last), &rep) == nil && rep.WallSeconds != nil {
+		res.WallSeconds = *rep.WallSeconds
+
+		if rep.CPUSeconds != nil {
+			res.CPUSeconds = *rep.CPUSeconds
+			res.Notes = append(res.Notes, "cpu and memory as the driver script measured them for the program itself")
+		}
+
+		if rep.PeakRSSMB != nil {
+			res.PeakRSSBytes = int64(*rep.PeakRSSMB * (1 << 20))
+		}
+
+		if rep.Version != "" {
+			res.Notes = append(res.Notes, "version "+rep.Version)
+		}
+
+		if rep.Status != "" && rep.Status != "ok" {
+			res.Notes = append(res.Notes, "status "+rep.Status)
+		}
+
+		return true
+	}
+
+	wall, ok := lastNumber(out)
 	res.WallSeconds = wall
 
-	return runErr
+	return ok
 }
 
 // lastNumber returns the last whitespace-separated field of s that parses

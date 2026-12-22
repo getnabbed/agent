@@ -13,6 +13,8 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/pprof"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/getnabbed/agent/bench/agentrun"
@@ -88,6 +90,8 @@ func run() int {
 	}
 
 	if rep != nil {
+		rep.PeakRSSBytes = peakRSS()
+
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(rep)
@@ -96,6 +100,33 @@ func run() int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "benchagent:", err)
 		return 1
+	}
+
+	return 0
+}
+
+// peakRSS returns this process's peak resident memory from the kernel's
+// own high-water mark (VmHWM in /proc/self/status), or 0 where there is no
+// such file. Unlike the figure a parent gets from wait, it does not start
+// from the parent's memory.
+func peakRSS() int64 {
+	raw, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0
+	}
+
+	for line := range strings.Lines(string(raw)) {
+		rest, ok := strings.CutPrefix(line, "VmHWM:")
+		if !ok {
+			continue
+		}
+
+		kb, err := strconv.ParseInt(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), "kB")), 10, 64)
+		if err != nil {
+			return 0
+		}
+
+		return kb << 10
 	}
 
 	return 0

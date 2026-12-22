@@ -8,12 +8,15 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -34,9 +37,10 @@ type config struct {
 	user, pass string
 	tls        bool
 
-	serve    bool
-	rtt      time.Duration
-	maxConns int
+	serve     bool
+	serveOnly bool
+	rtt       time.Duration
+	maxConns  int
 
 	runs  int
 	work  string
@@ -62,7 +66,7 @@ type result struct {
 	Run     int    `json:"run"`
 	Conns   int    `json:"conns"`
 	TLS     bool   `json:"tls,omitempty"`
-	// RTT is set when benchrun served the release itself with -serve.
+	// RTT is set when benchrun started the server itself with -serve.
 	RTT string `json:"rtt,omitempty"`
 	// WallSeconds is the time from the NZB being handed over to the
 	// finished file being in place, as the program's driver measures it.
@@ -73,7 +77,8 @@ type result struct {
 	UserSeconds    float64 `json:"user_seconds"`
 	SysSeconds     float64 `json:"sys_seconds"`
 	// CPUSeconds is user plus system time of the child and the children
-	// it waited for.
+	// it waited for, or the program's own CPU time when a driver script
+	// reports it.
 	CPUSeconds   float64 `json:"cpu_seconds"`
 	PeakRSSBytes int64   `json:"peak_rss_bytes"`
 	// Identical reports that every expected file was found in the output
@@ -106,7 +111,8 @@ func run() int {
 	flag.StringVar(&c.user, "user", "bench", "server user name")
 	flag.StringVar(&c.pass, "pass", "bench", "server password")
 	flag.BoolVar(&c.tls, "tls", false, "connect with TLS (to -port), accepting the server's self-signed certificate")
-	flag.BoolVar(&c.serve, "serve", false, "serve the release from this process on a free port instead of using -host and -port")
+	flag.BoolVar(&c.serve, "serve", false, "start a server for the release on a free port, in a child process, instead of using -host and -port")
+	flag.BoolVar(&c.serveOnly, "serve-only", false, "only serve the release: print the port and serve until standard input closes (what -serve starts)")
 	flag.DurationVar(&c.rtt, "rtt", 0, "with -serve: delay each reply by this long")
 	flag.IntVar(&c.maxConns, "max-conns", 50, "with -serve: connections allowed at once")
 	flag.IntVar(&c.runs, "runs", 1, "how many times to run")
@@ -139,14 +145,18 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if c.serveOnly {
+		return serveOnly(ctx, c, rel, log)
+	}
+
 	if c.serve {
-		srv, port, err := serve(c, rel)
+		port, stopServer, err := startServer(ctx, c, rel)
 		if err != nil {
 			log.Error("cannot serve", "err", err)
 			return 1
 		}
 
-		defer func() { _ = srv.Close() }()
+		defer stopServer()
 
 		c.host, c.port = "127.0.0.1", port
 	}
@@ -194,39 +204,107 @@ func run() int {
 	return 0
 }
 
-// serve starts an in-process server for the release's parent directory on
-// a free loopback port.
-func serve(c config, rel *release) (*nntpd.Server, int, error) {
+// serveOnly serves the release's directory on a free loopback port, prints
+// "port N" and runs until standard input closes or ctx ends.
+func serveOnly(ctx context.Context, c config, rel *release, log *slog.Logger) int {
 	srv, err := nntpd.New(nntpd.Config{
 		Dir: filepath.Dir(rel.dir), User: c.user, Pass: c.pass, MaxConns: c.maxConns, RTT: c.rtt,
 		Log: slog.New(slog.DiscardHandler),
 	})
 	if err != nil {
-		return nil, 0, err
+		log.Error("cannot serve", "err", err)
+		return 1
 	}
+
+	defer func() { _ = srv.Close() }()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		_ = srv.Close()
-		return nil, 0, err
+		log.Error("listen", "err", err)
+		return 1
 	}
 
 	if c.tls {
 		tcfg, _, err := nntpd.SelfSigned()
 		if err != nil {
-			_ = srv.Close()
-			return nil, 0, err
+			log.Error("tls setup", "err", err)
+			return 1
 		}
 
-		ln = tlsListener(ln, tcfg)
+		ln = tls.NewListener(ln, tcfg)
 	}
 
 	go func() { _ = srv.Serve(ln) }()
 
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	n, _ := strconv.Atoi(port)
+	fmt.Printf("port %s\n", port)
 
-	return srv, n, nil
+	closed := make(chan struct{})
+
+	go func() {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		close(closed)
+	}()
+
+	select {
+	case <-ctx.Done():
+	case <-closed:
+	}
+
+	return 0
+}
+
+// startServer runs this program again with -serve-only and returns the
+// port it serves on and a func that stops it.
+//
+// The server is a separate process on purpose. It maps the article packs,
+// so its resident memory grows to the size of the release, and on Linux a
+// child's peak resident memory, as wait reports it, starts from its
+// parent's: served from this process, every program measured after the
+// first run would appear to use a gigabyte.
+func startServer(ctx context.Context, c config, rel *release) (int, func(), error) {
+	self, err := os.Executable()
+	if err != nil {
+		return 0, nil, err
+	}
+
+	args := []string{
+		"-serve-only", "-release", rel.dir, "-user", c.user, "-pass", c.pass,
+		"-max-conns", strconv.Itoa(c.maxConns), "-rtt", c.rtt.String(),
+	}
+	if c.tls {
+		args = append(args, "-tls")
+	}
+
+	cmd := exec.CommandContext(ctx, self, args...)
+	cmd.Stderr = os.Stderr
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return 0, nil, err
+	}
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, nil, err
+	}
+
+	if err := cmd.Start(); err != nil {
+		return 0, nil, err
+	}
+
+	stop := func() {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	}
+
+	var port int
+	if _, err := fmt.Fscanf(stdout, "port %d\n", &port); err != nil {
+		stop()
+		return 0, nil, fmt.Errorf("server did not start: %w", err)
+	}
+
+	return port, stop, nil
 }
 
 // runOnce runs the program once in a fresh scratch directory and checks
@@ -263,7 +341,10 @@ func runOnce(ctx context.Context, c config, rel *release, p program, n int) *res
 		res.Error = err.Error()
 	}
 
-	res.CPUSeconds = res.UserSeconds + res.SysSeconds
+	if res.CPUSeconds == 0 {
+		res.CPUSeconds = res.UserSeconds + res.SysSeconds
+	}
+
 	if res.WallSeconds > 0 {
 		res.MBPerSecond = float64(rel.payloadBytes) / 1e6 / res.WallSeconds
 	}
@@ -290,9 +371,8 @@ func printResult(r *result) {
 		verdict = "MISMATCH"
 	}
 
-	fmt.Printf("%s %s run %d: wall %.2fs  cpu %.2fs (user %.2f sys %.2f)  peak rss %.0f MiB  %.0f MB/s  output %s\n",
-		r.Program, r.Release, r.Run, r.WallSeconds, r.CPUSeconds, r.UserSeconds, r.SysSeconds,
-		float64(r.PeakRSSBytes)/(1<<20), r.MBPerSecond, verdict)
+	fmt.Printf("%s %s run %d: wall %.2fs  cpu %.2fs  peak rss %.0f MiB  %.0f MB/s  output %s\n",
+		r.Program, r.Release, r.Run, r.WallSeconds, r.CPUSeconds, float64(r.PeakRSSBytes)/(1<<20), r.MBPerSecond, verdict)
 
 	if len(r.Stages) > 0 {
 		fmt.Print("  stages:")
@@ -304,7 +384,7 @@ func printResult(r *result) {
 		fmt.Println()
 	}
 
-	if r.Program == "raw" {
+	if r.Program != "agent" {
 		for _, n := range r.Notes {
 			fmt.Printf("  %s\n", n)
 		}

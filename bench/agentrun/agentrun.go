@@ -89,6 +89,9 @@ type Report struct {
 	AvgBps          uint64 `json:"avg_bps"`
 	// Files are the imported files.
 	Files []File `json:"files,omitempty"`
+	// PeakRSSBytes is the process's own peak resident memory, where the
+	// platform exposes it. The caller of Run fills it in.
+	PeakRSSBytes int64 `json:"peak_rss_bytes,omitempty"`
 }
 
 const (
