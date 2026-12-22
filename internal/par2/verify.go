@@ -1,12 +1,13 @@
 package par2
 
 import (
-	"bytes"
 	"context"
 	"crypto/md5" //nolint:gosec // PAR2 is defined in terms of MD5.
 	"errors"
 	"io"
 	"io/fs"
+	"sync"
+	"sync/atomic"
 )
 
 // Status is a recovery-set file's state on disk.
@@ -70,6 +71,8 @@ type VerifyOptions struct {
 	// Target returns the path a recovery-set file should have among the
 	// candidates, so a damaged file can be found under its real name.
 	Target func(*File) string
+	// Workers is how many goroutines hash; 0 means GOMAXPROCS.
+	Workers int
 }
 
 type candidate struct {
@@ -102,13 +105,10 @@ func Verify(ctx context.Context, fsys fs.FS, set *Set, candidates []string, o Ve
 		byPath[c.path] = c
 	}
 
-	rep := &Report{}
+	rep := &Report{Files: make([]FileResult, len(set.Files))}
+	found := make([]string, len(set.Files))
 
-	for _, f := range set.Files {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-
+	for i, f := range set.Files {
 		// Prefer the real name when it also matches by content, then any
 		// candidate with the same size and 16k hash (an obfuscated name),
 		// then the real name holding damaged data.
@@ -117,39 +117,35 @@ func Verify(ctx context.Context, fsys fs.FS, set *Set, candidates []string, o Ve
 			target = o.Target(f)
 		}
 
-		found := ""
 		if c, ok := byPath[target]; ok && !used[target] && c.size == f.Size && c.h16k == f.MD5_16k {
-			found = target
+			found[i] = target
 		}
 
-		if found == "" {
+		if found[i] == "" {
 			for _, c := range cands {
 				if !used[c.path] && c.size == f.Size && c.h16k == f.MD5_16k {
-					found = c.path
+					found[i] = c.path
 					break
 				}
 			}
 		}
 
-		if found == "" {
+		if found[i] == "" {
 			if _, ok := byPath[target]; ok && !used[target] {
-				found = target
+				found[i] = target
 			}
 		}
 
-		if found == "" {
-			rep.Files = append(rep.Files, missing(f, set.SliceSize))
+		if found[i] == "" {
+			rep.Files[i] = missing(f, set.SliceSize)
 			continue
 		}
 
-		used[found] = true
+		used[found[i]] = true
+	}
 
-		res, err := check(ctx, fsys, found, f, set.SliceSize)
-		if err != nil {
-			return nil, err
-		}
-
-		rep.Files = append(rep.Files, res)
+	if err := checkAll(ctx, fsys, set, found, rep.Files, o.Workers); err != nil {
+		return nil, err
 	}
 
 	// A file whose first 16 KiB is damaged and whose name is obfuscated
@@ -184,6 +180,82 @@ func Verify(ctx context.Context, fsys fs.FS, set *Set, candidates []string, o Ve
 	}
 
 	return rep, nil
+}
+
+// checkAll checks every file that has a candidate, several at a time, and
+// stores the results by index. It returns the error of the earliest file
+// that failed.
+func checkAll(ctx context.Context, fsys fs.FS, set *Set, found []string, out []FileResult, workers int) error {
+	if workers <= 0 {
+		workers = defaultWorkers()
+	}
+
+	// A file is hashed by one goroutine where its two MD5s can be paired
+	// and by two elsewhere, and its blocks count against the memory bound.
+	perFile := 2
+	if md5Paired {
+		perFile = 1
+	}
+
+	atOnce := max(1, min(int64(workers/perFile), hashMemory/planHash(set.SliceSize, true).memory(set.SliceSize)))
+
+	return forEach(ctx, len(found), int(atOnce), func(ctx context.Context, i int) error {
+		if found[i] == "" {
+			return nil
+		}
+
+		var err error
+		out[i], err = check(ctx, fsys, found[i], set.Files[i], set.SliceSize)
+
+		return err
+	})
+}
+
+// forEach calls f for every index below n on up to workers goroutines and
+// returns the error of the lowest index that failed. The first failure
+// cancels the context the others run with.
+func forEach(ctx context.Context, n, workers int, f func(ctx context.Context, i int) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg   sync.WaitGroup
+		next atomic.Int64
+		errs = make([]error, n)
+	)
+
+	for range max(1, min(workers, n)) {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				i := int(next.Add(1)) - 1
+				if i >= n {
+					return
+				}
+
+				if errs[i] = f(ctx, i); errs[i] != nil {
+					cancel()
+				}
+			}
+		})
+	}
+
+	wg.Wait()
+
+	// A call that failed only because another's failure cancelled it is
+	// not the cause.
+	var cancelled error
+
+	for _, err := range errs {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			return err
+		}
+
+		if err != nil && cancelled == nil {
+			cancelled = err
+		}
+	}
+
+	return cancelled
 }
 
 func missing(f *File, sliceSize int64) FileResult {
@@ -240,37 +312,16 @@ func check(ctx context.Context, fsys fs.FS, p string, f *File, sliceSize int64) 
 
 	defer func() { _ = r.Close() }()
 
-	whole := md5.New() //nolint:gosec // see import
-	total := f.SliceCount(sliceSize)
-	buf := make([]byte, sliceSize)
-	var read int64
-
-	for i := range total {
-		if err := ctx.Err(); err != nil {
-			return res, err
-		}
-
-		n, err := io.ReadFull(r, buf)
-		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-			return res, err
-		}
-
-		// Only the file's real length counts toward its MD5; slices are
-		// hashed zero-padded to the slice size.
-		want := min(sliceSize, f.Size-read)
-		valid := min(int64(n), want)
-		whole.Write(buf[:valid])
-		clear(buf[valid:])
-		read += want
-
-		if f.Slices != nil && md5.Sum(buf) != f.Slices[i].MD5 { //nolint:gosec // see import
-			res.Bad = append(res.Bad, i)
-		}
+	bad, whole, wholeOK, err := hashFile(ctx, r, f.Size, sliceSize, f.Slices)
+	if err != nil {
+		return res, err
 	}
+
+	res.Bad = bad
 
 	// Without slice checksums any content mismatch means rebuilding it all.
 	// With them, a mismatch here means a collision; rebuild it all too.
-	if len(res.Bad) == 0 && !bytes.Equal(whole.Sum(nil), f.MD5[:]) {
+	if wholeOK && whole != f.MD5 {
 		res.Bad = allSlices(f, sliceSize)
 	}
 

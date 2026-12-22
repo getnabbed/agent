@@ -1,15 +1,14 @@
 package par2
 
 import (
-	"bytes"
 	"context"
-	"crypto/md5" //nolint:gosec // PAR2 is defined in terms of MD5.
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"slices"
+	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -46,6 +45,8 @@ type RepairOptions struct {
 	Memory int64
 	// Progress, if set, is called after each pass over the input.
 	Progress func(done, total int)
+	// Workers is how many goroutines compute and read; 0 means GOMAXPROCS.
+	Workers int
 }
 
 // slot is one input slice of the recovery set.
@@ -67,6 +68,12 @@ type repairJob struct {
 	rows  []RecoverySlice // chosen recovery slices, one per equation
 	inv   [][]uint16      // inv[m][p]: factor of equation p in lost slice m
 	chunk int64
+	// batch is how many slices are read, and how many rebuilt, at a time.
+	batch   int
+	workers int
+	kernel  *kernel
+	acc     [][]byte    // one accumulator per equation, chunk bytes each
+	spare   [2][][]byte // two sets of batch buffers, chunk bytes each
 }
 
 // Repair rebuilds the damaged and missing files in rep, which Verify
@@ -85,7 +92,10 @@ func Repair(ctx context.Context, root *os.Root, set *Set, rep *Report, o RepairO
 		byID[r.File.ID] = r
 	}
 
-	j := &repairJob{ctx: ctx, root: root, g: gf(), size: set.SliceSize}
+	j := &repairJob{ctx: ctx, root: root, g: gf(), size: set.SliceSize, workers: o.Workers, kernel: active}
+	if j.workers <= 0 {
+		j.workers = defaultWorkers()
+	}
 
 	var fix []FileResult // files to rewrite, with the path to use
 
@@ -163,6 +173,8 @@ func Repair(ctx context.Context, root *os.Root, set *Set, rep *Report, o RepairO
 	}
 
 	if len(j.lost) > 0 {
+		j.allocate()
+
 		passes := int((j.size + j.chunk - 1) / j.chunk)
 
 		for pass := range passes {
@@ -176,13 +188,10 @@ func Repair(ctx context.Context, root *os.Root, set *Set, rep *Report, o RepairO
 		}
 	}
 
-	for _, r := range fix {
-		if err := finish(ctx, root, r.Found, r.File); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	// Each file's MD5 is one stream; the files are hashed side by side.
+	return forEach(ctx, len(fix), j.workers, func(ctx context.Context, i int) error {
+		return finish(ctx, root, fix[i].Found, fix[i].File)
+	})
 }
 
 // plan chooses recovery slices for the lost slices, inverts their matrix
@@ -216,12 +225,44 @@ func (j *repairJob) plan(recovery []RecoverySlice, memory int64) error {
 
 	j.inv, j.rows = inv, chosen
 
-	// k accumulators, one output and one input buffer per pass.
-	chunk := (memory - matrix) / int64(k+2)
-	chunk = max(chunk&^3, minChunk)
+	// k accumulators and two batches of buffers: one being read while the
+	// other is used, and later the rebuilt slices. Whole slices in one pass
+	// if they fit, with smaller batches if need be; otherwise full batches
+	// of as much of each slice as fits, down to the minimum.
+	avail := memory - matrix
+	j.batch = maxBatch
+
+	if fit := avail/j.size - int64(k); fit >= 2 {
+		j.batch = int(min(fit/2, maxBatch))
+		j.chunk = j.size
+
+		return nil
+	}
+
+	chunk := (avail / int64(k+2*j.batch)) &^ 3
+	if chunk < minChunk {
+		chunk, j.batch = minChunk, 1
+	}
+
 	j.chunk = min(chunk, j.size)
 
 	return nil
+}
+
+// allocate makes the buffers plan sized.
+func (j *repairJob) allocate() {
+	j.acc = buffers(len(j.rows), j.chunk)
+	j.spare[0] = buffers(j.batch, j.chunk)
+	j.spare[1] = buffers(j.batch, j.chunk)
+}
+
+func buffers(n int, size int64) [][]byte {
+	out := make([][]byte, n)
+	for i := range out {
+		out[i] = make([]byte, size)
+	}
+
+	return out
 }
 
 // solve inverts the matrix of the lost slices' constants raised to the
@@ -292,94 +333,299 @@ func solve(ctx context.Context, g *field, cols []int, rows []RecoverySlice) ([][
 // sum_m A[p][m] D_m = R_p + sum_present c_i^e_p D_i, so D = inv · that.
 func (j *repairJob) pass(off int64) error {
 	n := min(j.chunk, j.size-off)
-	words := int(n / 2) // slice sizes and chunks are multiples of 4
-	raw := make([]byte, n)
 
-	acc := make([][]uint16, len(j.rows))
+	acc := make([][]byte, len(j.acc))
 	for p := range acc {
-		acc[p] = make([]uint16, words)
+		acc[p] = j.acc[p][:n]
 	}
 
 	files := &handles{root: j.root, flag: os.O_RDONLY}
 	defer func() { _ = files.close() }()
 
-	for p, r := range j.rows {
-		if err := j.ctx.Err(); err != nil {
-			return err
-		}
-
-		f, err := files.open(r.Source)
-		if err != nil {
-			return err
-		}
-
-		// A recovery slice cut short since it was parsed is an error, not
-		// zeros.
-		if err := readWords(f, r.Offset+off, n, true, raw, acc[p]); err != nil {
-			return fmt.Errorf("read recovery slice %d from %s: %w", r.Exponent, r.Source, err)
-		}
+	if err := j.readRecovery(files, off, acc); err != nil {
+		return err
 	}
 
-	in := make([]uint16, words)
-
-	var t mulTable
-
-	for _, s := range j.have {
-		if err := j.ctx.Err(); err != nil {
-			return err
-		}
-
-		f, err := files.open(s.path)
-		if err != nil {
-			return err
-		}
-
-		if err := readWords(f, int64(s.index)*j.size+off, j.valid(s, off, n), false, raw, in); err != nil {
-			return fmt.Errorf("read %s: %w", s.path, err)
-		}
-
-		for p, r := range j.rows {
-			j.g.table(j.g.coefficient(s.global, r.Exponent), &t)
-			mulAdd(acc[p], in, &t)
-		}
+	if err := j.accumulate(files, off, n, acc); err != nil {
+		return err
 	}
 
 	_ = files.close()
 
-	out := in
-	writes := &handles{root: j.root, flag: os.O_RDWR}
-	defer func() { _ = writes.close() }()
+	return j.rebuild(off, n, acc)
+}
 
-	for m, s := range j.lost {
-		if err := j.ctx.Err(); err != nil {
-			return err
+// region is part of a file to read into a buffer.
+type region struct {
+	path string
+	off  int64
+	// valid is how many bytes to read; the rest of the buffer is zeros.
+	valid int64
+	// strict makes a file that ends early an error instead of zeros.
+	strict bool
+}
+
+// readRegions fills bufs[i] from regs[i], several at a time. It returns the
+// index of a region that failed with its error.
+func (j *repairJob) readRegions(files *handles, regs []region, bufs [][]byte) (int, error) {
+	open, err := files.openAll(regs)
+	if err != nil {
+		return 0, err
+	}
+
+	var (
+		wg     sync.WaitGroup
+		next   atomic.Int64
+		mu     sync.Mutex
+		failed = -1
+		first  error
+	)
+
+	work := func() {
+		for j.ctx.Err() == nil {
+			i := int(next.Add(1)) - 1
+			if i >= len(regs) {
+				return
+			}
+
+			if err := readRegion(open[i], regs[i], bufs[i]); err != nil {
+				mu.Lock()
+				if first == nil {
+					failed, first = i, err
+				}
+				mu.Unlock()
+
+				return
+			}
+		}
+	}
+
+	for range min(j.workers, len(regs)) {
+		wg.Go(work)
+	}
+
+	wg.Wait()
+
+	if first != nil {
+		return failed, first
+	}
+
+	return 0, j.ctx.Err()
+}
+
+// readRegion reads r into buf and zero-pads it. Unless strict, a file
+// shorter than expected reads as zeros; a present slice is only read where
+// its file verified, so that is the zero padding of a short file.
+func readRegion(f *os.File, r region, buf []byte) error {
+	valid := min(r.valid, int64(len(buf)))
+	n := 0
+
+	if valid > 0 {
+		var err error
+
+		n, err = f.ReadAt(buf[:valid], r.off)
+		if errors.Is(err, io.EOF) && r.strict && int64(n) < valid {
+			return io.ErrUnexpectedEOF
 		}
 
-		clear(out)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+	}
 
-		for p := range j.rows {
-			if c := j.inv[m][p]; c != 0 {
-				j.g.table(c, &t)
-				mulAdd(out, acc[p], &t)
+	clear(buf[n:])
+
+	return nil
+}
+
+// readRecovery reads this pass's part of every chosen recovery slice into
+// the accumulators.
+func (j *repairJob) readRecovery(files *handles, off int64, acc [][]byte) error {
+	n := int64(len(acc[0]))
+
+	// A recovery slice cut short since it was parsed is an error, not
+	// zeros.
+	regs := make([]region, len(j.rows))
+	for p, r := range j.rows {
+		regs[p] = region{path: r.Source, off: r.Offset + off, valid: n, strict: true}
+	}
+
+	for start := 0; start < len(regs); start += maxHandles / 2 {
+		end := min(start+maxHandles/2, len(regs))
+
+		if i, err := j.readRegions(files, regs[start:end], acc[start:end]); err != nil {
+			if j.ctx.Err() != nil {
+				return j.ctx.Err()
+			}
+
+			r := j.rows[start+i]
+
+			return fmt.Errorf("read recovery slice %d from %s: %w", r.Exponent, r.Source, err)
+		}
+	}
+
+	return nil
+}
+
+// loaded is a batch of present slices read into buffers.
+type loaded struct {
+	slots []slot
+	bufs  [][]byte
+	err   error
+}
+
+// accumulate adds every present slice's part of every equation to acc. One
+// goroutine reads the slices a batch ahead of the arithmetic.
+func (j *repairJob) accumulate(files *handles, off, n int64, acc [][]byte) error {
+	// A slice whose part in this pass is all padding adds nothing.
+	var have []slot
+
+	for _, s := range j.have {
+		if j.valid(s, off, n) > 0 {
+			have = append(have, s)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(j.ctx)
+	defer cancel()
+
+	ready := make(chan loaded)
+	free := make(chan [][]byte, len(j.spare))
+
+	for _, bufs := range j.spare {
+		free <- bufs
+	}
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		defer close(ready)
+
+		for start := 0; start < len(have); start += j.batch {
+			b := loaded{slots: have[start:min(start+j.batch, len(have))]}
+
+			select {
+			case b.bufs = <-free:
+			case <-ctx.Done():
+				return
+			}
+
+			b.err = j.readSlots(files, off, n, b)
+
+			select {
+			case ready <- b:
+			case <-ctx.Done():
+				return
+			}
+
+			if b.err != nil {
+				return
+			}
+		}
+	})
+
+	// The reader stops when the context is cancelled, and only then.
+	stop := func(err error) error {
+		cancel()
+		wg.Wait()
+
+		return err
+	}
+
+	var coef []uint16
+
+	for b := range ready {
+		if b.err != nil {
+			return stop(b.err)
+		}
+
+		ins := make([][]byte, len(b.slots))
+		for i := range ins {
+			ins[i] = b.bufs[i][:n]
+		}
+
+		coef = coef[:0]
+		for _, r := range j.rows {
+			for _, s := range b.slots {
+				coef = append(coef, j.g.coefficient(s.global, r.Exponent))
 			}
 		}
 
-		valid := j.valid(s, off, n)
-		if valid == 0 {
-			continue
+		if err := combine(ctx, j.kernel, acc, ins, coef, j.workers); err != nil {
+			return stop(err)
 		}
 
-		for i, w := range out {
-			binary.LittleEndian.PutUint16(raw[2*i:], w)
+		free <- b.bufs
+	}
+
+	return stop(j.ctx.Err())
+}
+
+// readSlots reads this pass's part of a batch of present slices.
+func (j *repairJob) readSlots(files *handles, off, n int64, b loaded) error {
+	regs := make([]region, len(b.slots))
+	bufs := make([][]byte, len(b.slots))
+
+	for i, s := range b.slots {
+		regs[i] = region{path: s.path, off: int64(s.index)*j.size + off, valid: j.valid(s, off, n)}
+		bufs[i] = b.bufs[i][:n]
+	}
+
+	if i, err := j.readRegions(files, regs, bufs); err != nil {
+		if j.ctx.Err() != nil {
+			return j.ctx.Err()
 		}
 
-		f, err := writes.open(s.path)
-		if err != nil {
+		return fmt.Errorf("read %s: %w", b.slots[i].path, err)
+	}
+
+	return nil
+}
+
+// rebuild turns the accumulators into this pass's part of the lost slices,
+// a batch at a time, and writes them.
+func (j *repairJob) rebuild(off, n int64, acc [][]byte) error {
+	// A lost slice whose part in this pass is all padding is not written.
+	var lost []int
+
+	for m, s := range j.lost {
+		if j.valid(s, off, n) > 0 {
+			lost = append(lost, m)
+		}
+	}
+
+	writes := &handles{root: j.root, flag: os.O_RDWR}
+	defer func() { _ = writes.close() }()
+
+	var coef []uint16
+
+	for start := 0; start < len(lost); start += j.batch {
+		group := lost[start:min(start+j.batch, len(lost))]
+		outs := make([][]byte, len(group))
+		coef = coef[:0]
+
+		for i, m := range group {
+			outs[i] = j.spare[0][i][:n]
+			clear(outs[i])
+
+			coef = append(coef, j.inv[m]...)
+		}
+
+		if err := combine(j.ctx, j.kernel, outs, acc, coef, j.workers); err != nil {
 			return err
 		}
 
-		if _, err := f.WriteAt(raw[:valid], int64(s.index)*j.size+off); err != nil {
-			return fmt.Errorf("write %s: %w", s.path, err)
+		for i, m := range group {
+			s := j.lost[m]
+
+			f, err := writes.open(s.path)
+			if err != nil {
+				return err
+			}
+
+			if _, err := f.WriteAt(outs[i][:j.valid(s, off, n)], int64(s.index)*j.size+off); err != nil {
+				return fmt.Errorf("write %s: %w", s.path, err)
+			}
 		}
 	}
 
@@ -392,31 +638,6 @@ func (j *repairJob) valid(s slot, off, n int64) int64 {
 	inFile := min(j.size, s.file.Size-int64(s.index)*j.size)
 
 	return max(min(n, inFile-off), 0)
-}
-
-// readWords reads valid bytes at off into raw, zero-pads raw and decodes it
-// as little-endian words into w. Unless strict, a file shorter than
-// expected reads as zeros; a present slice is only read where its file
-// verified, so that is the zero padding of a short file.
-func readWords(f *os.File, off, valid int64, strict bool, raw []byte, w []uint16) error {
-	clear(raw)
-
-	if valid > 0 {
-		_, err := f.ReadAt(raw[:valid], off)
-		if errors.Is(err, io.EOF) && strict {
-			return io.ErrUnexpectedEOF
-		}
-
-		if err != nil && !errors.Is(err, io.EOF) {
-			return err
-		}
-	}
-
-	for i := range w {
-		w[i] = binary.LittleEndian.Uint16(raw[2*i:])
-	}
-
-	return nil
 }
 
 // finish truncates a repaired file to its declared size, syncs it and
@@ -437,8 +658,8 @@ func finish(ctx context.Context, root *os.Root, name string, file *File) error {
 		return fmt.Errorf("sync %s: %w", name, err)
 	}
 
-	h := md5.New() //nolint:gosec // see import
-	if _, err := io.Copy(h, &ctxReader{ctx: ctx, r: f}); err != nil {
+	_, sum, _, err := hashFile(ctx, f, file.Size, hashBlock, nil)
+	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -446,25 +667,11 @@ func finish(ctx context.Context, root *os.Root, name string, file *File) error {
 		return fmt.Errorf("read %s: %w", name, err)
 	}
 
-	if !bytes.Equal(h.Sum(nil), file.MD5[:]) {
+	if sum != file.MD5 {
 		return fmt.Errorf("%w: %s", ErrMismatch, file.Name)
 	}
 
 	return f.Close()
-}
-
-// ctxReader stops a long read when ctx is cancelled.
-type ctxReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (c *ctxReader) Read(b []byte) (int, error) {
-	if err := c.ctx.Err(); err != nil {
-		return 0, err
-	}
-
-	return c.r.Read(b)
 }
 
 // maxHandles bounds the files one handles keeps open.
@@ -500,6 +707,30 @@ func (h *handles) open(name string) (*os.File, error) {
 	h.files[name] = f
 
 	return f, nil
+}
+
+// openAll opens the file of every region, at most maxHandles/2 distinct
+// ones, and returns them in order. Files open before the call may be closed
+// to make room; the ones returned stay open until the next call.
+func (h *handles) openAll(regs []region) ([]*os.File, error) {
+	if len(h.files)+len(regs) > maxHandles {
+		if err := h.close(); err != nil {
+			return nil, err
+		}
+	}
+
+	out := make([]*os.File, len(regs))
+
+	for i, r := range regs {
+		f, err := h.open(r.path)
+		if err != nil {
+			return nil, err
+		}
+
+		out[i] = f
+	}
+
+	return out, nil
 }
 
 func (h *handles) close() error {
