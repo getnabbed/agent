@@ -336,54 +336,76 @@ func buffers(n int, size int64) [][]byte {
 	return out
 }
 
-// BenchmarkCombine is repair's inner work: 16 input slices of 768,000 bytes
-// combined into 28 accumulators, as for a 1 GiB set with 2% of its slices
-// lost. The rate counts every multiplication's bytes. "flat" is the same
-// work done a whole slice at a time, the way repair started out.
+// BenchmarkCombine is repair's inner work at two shapes: 16 input slices of
+// 768,000 bytes combined into 28 accumulators, as for a 1 GiB set with 2%
+// of its slices lost, and one batch of a 4 GiB release in 100 MiB volumes
+// that lost 120 articles. The rate counts every multiplication's bytes.
+// "flat" is the same work done a whole slice at a time, the way repair
+// started out.
 func BenchmarkCombine(b *testing.B) {
-	const size, nin, nout = 768000, 16, 28
-
-	rng := rand.New(rand.NewPCG(9, 10))
-	ins, outs := buffers(nin, size), buffers(nout, size)
-
-	for _, in := range ins {
-		fill(rng, in)
+	shapes := []struct {
+		name            string
+		size, nin, nout int
+	}{
+		{"28x16", 768000, 16, 28},
+		{"120x125", 716800, 125, 120},
 	}
 
-	coef := make([]uint16, nin*nout)
-	for i := range coef {
-		coef[i] = uint16(2 + rng.IntN(65000))
-	}
+	for _, sh := range shapes {
+		rng := rand.New(rand.NewPCG(9, 10))
+		ins := buffers(sh.nin, int64(sh.size))
 
-	for _, k := range kernels {
-		for _, workers := range []int{1, defaultWorkers()} {
-			b.Run(fmt.Sprintf("%s/workers=%d", k.name, workers), func(b *testing.B) {
-				b.SetBytes(size * nin * nout)
+		for _, in := range ins {
+			fill(rng, in[:4096])
 
-				c := &combiner{k: k, workers: workers, table: tableSize(k, nin, nout)}
-				dst := &grid{data: make([]byte, nout*size), rows: nout, width: size, tile: tileSize(k, nout)}
+			for done := 4096; done < len(in); done *= 2 {
+				copy(in[done:], in[:done])
+			}
+		}
+
+		coef := make([]uint16, sh.nin*sh.nout)
+		for i := range coef {
+			coef[i] = uint16(2 + rng.IntN(65000))
+		}
+
+		work := int64(sh.size) * int64(sh.nin) * int64(sh.nout)
+
+		for _, k := range kernels {
+			for _, workers := range []int{1, defaultWorkers()} {
+				b.Run(fmt.Sprintf("%s/%s/workers=%d", sh.name, k.name, workers), func(b *testing.B) {
+					b.SetBytes(work)
+
+					c := &combiner{k: k, workers: workers, table: tableSize(k, sh.nin, sh.nout)}
+					dst := &grid{data: make([]byte, sh.nout*sh.size), rows: sh.nout, width: sh.size, tile: tileSize(k, sh.nout)}
+
+					for b.Loop() {
+						if err := c.combine(context.Background(), dst, source{bufs: ins}, coef, false); err != nil {
+							b.Fatal(err)
+						}
+					}
+				})
+			}
+
+			if sh.nout > 28 {
+				continue
+			}
+
+			b.Run(sh.name+"/"+k.name+"/flat", func(b *testing.B) {
+				b.SetBytes(work)
+
+				outs := buffers(sh.nout, int64(sh.size))
+
+				var t tables
 
 				for b.Loop() {
-					if err := c.combine(context.Background(), dst, source{bufs: ins}, coef, false); err != nil {
-						b.Fatal(err)
+					for i, in := range ins {
+						for o, out := range outs {
+							mulAddRegion(k, out, in, coef[o*sh.nin+i], &t)
+						}
 					}
 				}
 			})
 		}
-
-		b.Run(k.name+"/flat", func(b *testing.B) {
-			b.SetBytes(size * nin * nout)
-
-			var t tables
-
-			for b.Loop() {
-				for i, in := range ins {
-					for o, out := range outs {
-						mulAddRegion(k, out, in, coef[o*nin+i], &t)
-					}
-				}
-			}
-		})
 	}
 }
 

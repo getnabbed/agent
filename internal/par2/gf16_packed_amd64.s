@@ -42,6 +42,10 @@ DATA unpackSecond<>+48(SB)/8, $0x7b3b7a3a79397838
 DATA unpackSecond<>+56(SB)/8, $0x7f3f7e3e7d3d7c3c
 GLOBL unpackSecond<>(SB), RODATA|NOPTR, $64
 
+DATA packLowMask<>+0(SB)/8, $0x00ff00ff00ff00ff
+DATA packLowMask<>+8(SB)/8, $0x00ff00ff00ff00ff
+GLOBL packLowMask<>(SB), RODATA|NOPTR, $16
+
 // func packAVX512(dst *byte, stride int, src *byte, n int)
 //
 // Splits each 128-byte block of src into the low bytes of its 64 words and
@@ -219,6 +223,316 @@ blockloop:
 	ADDQ $192, DX
 	DECQ R10
 	JNZ  rowloop
+
+	VZEROUPPER
+	RET
+
+// func packAVX2(dst *byte, stride int, src *byte, n int)
+//
+// packAVX512 without byte permutes: the low and the high bytes of two
+// vectors of words are gathered with VPACKUSWB, which works within 128-bit
+// lanes, and VPERMQ puts the lanes in order.
+TEXT ·packAVX2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ stride+8(FP), BX
+	MOVQ src+16(FP), SI
+	MOVQ n+24(FP), CX
+
+	VBROADCASTI128 packLowMask<>(SB), Y8
+
+pack2loop:
+	VMOVDQU (SI), Y0
+	VMOVDQU 32(SI), Y1
+	VMOVDQU 64(SI), Y2
+	VMOVDQU 96(SI), Y3
+
+	VPAND     Y8, Y0, Y4
+	VPAND     Y8, Y1, Y5
+	VPACKUSWB Y5, Y4, Y4
+	VPAND     Y8, Y2, Y5
+	VPAND     Y8, Y3, Y6
+	VPACKUSWB Y6, Y5, Y5
+	VPSRLW    $8, Y0, Y0
+	VPSRLW    $8, Y1, Y1
+	VPACKUSWB Y1, Y0, Y0
+	VPSRLW    $8, Y2, Y2
+	VPSRLW    $8, Y3, Y3
+	VPACKUSWB Y3, Y2, Y2
+
+	VPERMQ  $0xd8, Y4, Y4
+	VPERMQ  $0xd8, Y5, Y5
+	VPERMQ  $0xd8, Y0, Y0
+	VPERMQ  $0xd8, Y2, Y2
+	VMOVDQU Y4, (DI)
+	VMOVDQU Y5, 32(DI)
+	VMOVDQU Y0, 64(DI)
+	VMOVDQU Y2, 96(DI)
+
+	ADDQ $128, SI
+	ADDQ BX, DI
+	SUBQ $128, CX
+	JNZ  pack2loop
+
+	VZEROUPPER
+	RET
+
+// func unpackAVX2(dst, src *byte, n int)
+//
+// The inverse of packAVX2 with a stride of one block. dst may be src.
+TEXT ·unpackAVX2(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+
+unpack2loop:
+	VPERMQ $0xd8, (SI), Y0
+	VPERMQ $0xd8, 32(SI), Y1
+	VPERMQ $0xd8, 64(SI), Y2
+	VPERMQ $0xd8, 96(SI), Y3
+
+	VPUNPCKLBW Y2, Y0, Y4
+	VPUNPCKHBW Y2, Y0, Y5
+	VPUNPCKLBW Y3, Y1, Y6
+	VPUNPCKHBW Y3, Y1, Y7
+	VMOVDQU    Y4, (DI)
+	VMOVDQU    Y5, 32(DI)
+	VMOVDQU    Y6, 64(DI)
+	VMOVDQU    Y7, 96(DI)
+
+	ADDQ $128, SI
+	ADDQ $128, DI
+	SUBQ $128, CX
+	JNZ  unpack2loop
+
+	VZEROUPPER
+	RET
+
+// func mulAddRowsGFNI256(dst *byte, pitch, rows int, src *byte, n int, mat *uint64)
+//
+// mulAddRowsGFNI512 for processors with GFNI and AVX2 only (Alder Lake-N,
+// for one). Sixteen 256-bit registers hold the matrices of two inputs, so
+// an output takes its six inputs two at a time, in three passes during
+// which it stays in the first-level cache, and a block is two halves.
+TEXT ·mulAddRowsGFNI256(SB), NOSPLIT, $0-48
+	MOVQ dst+0(FP), R8
+	MOVQ pitch+8(FP), R9
+	MOVQ rows+16(FP), R10
+	MOVQ src+24(FP), R11
+	MOVQ n+32(FP), R12
+	MOVQ mat+40(FP), DX
+
+row2loop:
+	VPBROADCASTQ 0(DX), Y8
+	VPBROADCASTQ 8(DX), Y9
+	VPBROADCASTQ 16(DX), Y10
+	VPBROADCASTQ 24(DX), Y11
+	VPBROADCASTQ 32(DX), Y12
+	VPBROADCASTQ 40(DX), Y13
+	VPBROADCASTQ 48(DX), Y14
+	VPBROADCASTQ 56(DX), Y15
+
+	MOVQ R8, DI
+	LEAQ 0(R11), SI
+	MOVQ R12, CX
+
+pair0:
+	VMOVDQU 0(DI), Y0
+	VMOVDQU 64(DI), Y1
+	VMOVDQU        0(SI), Y2
+	VMOVDQU        64(SI), Y3
+	VGF2P8AFFINEQB $0, Y8, Y2, Y4
+	VGF2P8AFFINEQB $0, Y9, Y3, Y5
+	VPXOR          Y4, Y0, Y0
+	VPXOR          Y5, Y0, Y0
+	VGF2P8AFFINEQB $0, Y10, Y2, Y4
+	VGF2P8AFFINEQB $0, Y11, Y3, Y5
+	VPXOR          Y4, Y1, Y1
+	VPXOR          Y5, Y1, Y1
+	VMOVDQU        128(SI), Y2
+	VMOVDQU        192(SI), Y3
+	VGF2P8AFFINEQB $0, Y12, Y2, Y4
+	VGF2P8AFFINEQB $0, Y13, Y3, Y5
+	VPXOR          Y4, Y0, Y0
+	VPXOR          Y5, Y0, Y0
+	VGF2P8AFFINEQB $0, Y14, Y2, Y4
+	VGF2P8AFFINEQB $0, Y15, Y3, Y5
+	VPXOR          Y4, Y1, Y1
+	VPXOR          Y5, Y1, Y1
+	VMOVDQU Y0, 0(DI)
+	VMOVDQU Y1, 64(DI)
+
+	VMOVDQU 32(DI), Y0
+	VMOVDQU 96(DI), Y1
+	VMOVDQU        32(SI), Y2
+	VMOVDQU        96(SI), Y3
+	VGF2P8AFFINEQB $0, Y8, Y2, Y4
+	VGF2P8AFFINEQB $0, Y9, Y3, Y5
+	VPXOR          Y4, Y0, Y0
+	VPXOR          Y5, Y0, Y0
+	VGF2P8AFFINEQB $0, Y10, Y2, Y4
+	VGF2P8AFFINEQB $0, Y11, Y3, Y5
+	VPXOR          Y4, Y1, Y1
+	VPXOR          Y5, Y1, Y1
+	VMOVDQU        160(SI), Y2
+	VMOVDQU        224(SI), Y3
+	VGF2P8AFFINEQB $0, Y12, Y2, Y4
+	VGF2P8AFFINEQB $0, Y13, Y3, Y5
+	VPXOR          Y4, Y0, Y0
+	VPXOR          Y5, Y0, Y0
+	VGF2P8AFFINEQB $0, Y14, Y2, Y4
+	VGF2P8AFFINEQB $0, Y15, Y3, Y5
+	VPXOR          Y4, Y1, Y1
+	VPXOR          Y5, Y1, Y1
+	VMOVDQU Y0, 32(DI)
+	VMOVDQU Y1, 96(DI)
+
+	ADDQ $768, SI
+	ADDQ $128, DI
+	SUBQ $128, CX
+	JNZ  pair0
+
+	VPBROADCASTQ 64(DX), Y8
+	VPBROADCASTQ 72(DX), Y9
+	VPBROADCASTQ 80(DX), Y10
+	VPBROADCASTQ 88(DX), Y11
+	VPBROADCASTQ 96(DX), Y12
+	VPBROADCASTQ 104(DX), Y13
+	VPBROADCASTQ 112(DX), Y14
+	VPBROADCASTQ 120(DX), Y15
+
+	MOVQ R8, DI
+	LEAQ 256(R11), SI
+	MOVQ R12, CX
+
+pair1:
+	VMOVDQU 0(DI), Y0
+	VMOVDQU 64(DI), Y1
+	VMOVDQU        0(SI), Y2
+	VMOVDQU        64(SI), Y3
+	VGF2P8AFFINEQB $0, Y8, Y2, Y4
+	VGF2P8AFFINEQB $0, Y9, Y3, Y5
+	VPXOR          Y4, Y0, Y0
+	VPXOR          Y5, Y0, Y0
+	VGF2P8AFFINEQB $0, Y10, Y2, Y4
+	VGF2P8AFFINEQB $0, Y11, Y3, Y5
+	VPXOR          Y4, Y1, Y1
+	VPXOR          Y5, Y1, Y1
+	VMOVDQU        128(SI), Y2
+	VMOVDQU        192(SI), Y3
+	VGF2P8AFFINEQB $0, Y12, Y2, Y4
+	VGF2P8AFFINEQB $0, Y13, Y3, Y5
+	VPXOR          Y4, Y0, Y0
+	VPXOR          Y5, Y0, Y0
+	VGF2P8AFFINEQB $0, Y14, Y2, Y4
+	VGF2P8AFFINEQB $0, Y15, Y3, Y5
+	VPXOR          Y4, Y1, Y1
+	VPXOR          Y5, Y1, Y1
+	VMOVDQU Y0, 0(DI)
+	VMOVDQU Y1, 64(DI)
+
+	VMOVDQU 32(DI), Y0
+	VMOVDQU 96(DI), Y1
+	VMOVDQU        32(SI), Y2
+	VMOVDQU        96(SI), Y3
+	VGF2P8AFFINEQB $0, Y8, Y2, Y4
+	VGF2P8AFFINEQB $0, Y9, Y3, Y5
+	VPXOR          Y4, Y0, Y0
+	VPXOR          Y5, Y0, Y0
+	VGF2P8AFFINEQB $0, Y10, Y2, Y4
+	VGF2P8AFFINEQB $0, Y11, Y3, Y5
+	VPXOR          Y4, Y1, Y1
+	VPXOR          Y5, Y1, Y1
+	VMOVDQU        160(SI), Y2
+	VMOVDQU        224(SI), Y3
+	VGF2P8AFFINEQB $0, Y12, Y2, Y4
+	VGF2P8AFFINEQB $0, Y13, Y3, Y5
+	VPXOR          Y4, Y0, Y0
+	VPXOR          Y5, Y0, Y0
+	VGF2P8AFFINEQB $0, Y14, Y2, Y4
+	VGF2P8AFFINEQB $0, Y15, Y3, Y5
+	VPXOR          Y4, Y1, Y1
+	VPXOR          Y5, Y1, Y1
+	VMOVDQU Y0, 32(DI)
+	VMOVDQU Y1, 96(DI)
+
+	ADDQ $768, SI
+	ADDQ $128, DI
+	SUBQ $128, CX
+	JNZ  pair1
+
+	VPBROADCASTQ 128(DX), Y8
+	VPBROADCASTQ 136(DX), Y9
+	VPBROADCASTQ 144(DX), Y10
+	VPBROADCASTQ 152(DX), Y11
+	VPBROADCASTQ 160(DX), Y12
+	VPBROADCASTQ 168(DX), Y13
+	VPBROADCASTQ 176(DX), Y14
+	VPBROADCASTQ 184(DX), Y15
+
+	MOVQ R8, DI
+	LEAQ 512(R11), SI
+	MOVQ R12, CX
+
+pair2:
+	VMOVDQU 0(DI), Y0
+	VMOVDQU 64(DI), Y1
+	VMOVDQU        0(SI), Y2
+	VMOVDQU        64(SI), Y3
+	VGF2P8AFFINEQB $0, Y8, Y2, Y4
+	VGF2P8AFFINEQB $0, Y9, Y3, Y5
+	VPXOR          Y4, Y0, Y0
+	VPXOR          Y5, Y0, Y0
+	VGF2P8AFFINEQB $0, Y10, Y2, Y4
+	VGF2P8AFFINEQB $0, Y11, Y3, Y5
+	VPXOR          Y4, Y1, Y1
+	VPXOR          Y5, Y1, Y1
+	VMOVDQU        128(SI), Y2
+	VMOVDQU        192(SI), Y3
+	VGF2P8AFFINEQB $0, Y12, Y2, Y4
+	VGF2P8AFFINEQB $0, Y13, Y3, Y5
+	VPXOR          Y4, Y0, Y0
+	VPXOR          Y5, Y0, Y0
+	VGF2P8AFFINEQB $0, Y14, Y2, Y4
+	VGF2P8AFFINEQB $0, Y15, Y3, Y5
+	VPXOR          Y4, Y1, Y1
+	VPXOR          Y5, Y1, Y1
+	VMOVDQU Y0, 0(DI)
+	VMOVDQU Y1, 64(DI)
+
+	VMOVDQU 32(DI), Y0
+	VMOVDQU 96(DI), Y1
+	VMOVDQU        32(SI), Y2
+	VMOVDQU        96(SI), Y3
+	VGF2P8AFFINEQB $0, Y8, Y2, Y4
+	VGF2P8AFFINEQB $0, Y9, Y3, Y5
+	VPXOR          Y4, Y0, Y0
+	VPXOR          Y5, Y0, Y0
+	VGF2P8AFFINEQB $0, Y10, Y2, Y4
+	VGF2P8AFFINEQB $0, Y11, Y3, Y5
+	VPXOR          Y4, Y1, Y1
+	VPXOR          Y5, Y1, Y1
+	VMOVDQU        160(SI), Y2
+	VMOVDQU        224(SI), Y3
+	VGF2P8AFFINEQB $0, Y12, Y2, Y4
+	VGF2P8AFFINEQB $0, Y13, Y3, Y5
+	VPXOR          Y4, Y0, Y0
+	VPXOR          Y5, Y0, Y0
+	VGF2P8AFFINEQB $0, Y14, Y2, Y4
+	VGF2P8AFFINEQB $0, Y15, Y3, Y5
+	VPXOR          Y4, Y1, Y1
+	VPXOR          Y5, Y1, Y1
+	VMOVDQU Y0, 32(DI)
+	VMOVDQU Y1, 96(DI)
+
+	ADDQ $768, SI
+	ADDQ $128, DI
+	SUBQ $128, CX
+	JNZ  pair2
+
+	ADDQ R9, R8
+	ADDQ $192, DX
+	DECQ R10
+	JNZ  row2loop
 
 	VZEROUPPER
 	RET

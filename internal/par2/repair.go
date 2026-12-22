@@ -262,7 +262,7 @@ func (j *repairJob) plan(recovery []RecoverySlice, memory int64) error {
 func (j *repairJob) sizeBuffers(k int, avail int64) {
 	// What a batch costs per slice, beside two buffers.
 	table := int64(tableSize(j.kernel, 1, k))
-	want := int64(min(max(4*k, minBatch), maxBatch))
+	want := int64(min(max(2*k, minBatch), maxBatch))
 
 	if fit := (avail - int64(k)*j.size) / (2*j.size + table); fit >= 1 {
 		j.batch, j.chunk = int(min(fit, want)), j.size
