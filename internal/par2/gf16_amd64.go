@@ -28,7 +28,7 @@ func archKernels() []*kernel {
 	// HasAVX2 implies the OS saves YMM state, which the VEX-encoded GFNI
 	// kernel needs too.
 	if cpu.X86.HasAVX2 && cpuid7()&cpuidGFNI != 0 {
-		ks = append(ks, &kernel{name: "gfni", prepare: prepareAffine, mulAdd: blocks(64, true, mulAddGFNI), stripe: 8 << 10})
+		ks = append(ks, &kernel{name: "gfni", prepare: prepareAffine, mulAdd: blocks(64, true, mulAddGFNI), stripe: 16 << 10})
 	}
 
 	if cpu.X86.HasAVX2 {

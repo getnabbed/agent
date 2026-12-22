@@ -1,9 +1,13 @@
 package par2
 
 import (
+	"bytes"
+	"context"
 	"crypto/md5" //nolint:gosec // PAR2 is defined in terms of MD5.
+	"errors"
 	"math/rand/v2"
 	"testing"
+	"testing/iotest"
 )
 
 // Two streams fed in pieces of every size, alone and side by side, match
@@ -70,6 +74,40 @@ func TestMD5StreamsAtEveryShortLength(t *testing.T) {
 		if ga, gb := a.sum(), b.sum(); ga != want || gb != want {
 			t.Fatalf("%d bytes: got %x and %x, want %x", n, ga, gb, want)
 		}
+	}
+}
+
+// md5Two hashes two readers of different lengths, either of which may end
+// before its declared size.
+func TestMD5TwoMatchesStandardLibrary(t *testing.T) {
+	rng := rand.New(rand.NewPCG(19, 20))
+
+	for round := range 60 {
+		da, db := make([]byte, rng.IntN(3<<20)), make([]byte, rng.IntN(3<<20))
+		fill(rng, da)
+		fill(rng, db)
+
+		// Declared sizes: exact, shorter than the data, or longer.
+		sa, sb := len(da), len(db)
+		if round%3 == 1 {
+			sa, sb = rng.IntN(sa+1), sb+1000
+		}
+
+		sums, _, err := md5Two(context.Background(), bytes.NewReader(da), int64(sa), bytes.NewReader(db), int64(sb))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		wa, wb := md5.Sum(da[:min(sa, len(da))]), md5.Sum(db[:min(sb, len(db))]) //nolint:gosec // see import
+		if sums[0] != wa || sums[1] != wb {
+			t.Fatalf("round %d: got %x %x, want %x %x", round, sums[0], sums[1], wa, wb)
+		}
+	}
+
+	boom := errors.New("boom")
+
+	if _, failed, err := md5Two(context.Background(), bytes.NewReader(make([]byte, 10)), 10, iotest.ErrReader(boom), 10); !errors.Is(err, boom) || failed != 1 {
+		t.Fatalf("got %v from reader %d, want the second reader's error", err, failed)
 	}
 }
 

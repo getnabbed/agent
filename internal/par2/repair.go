@@ -1,7 +1,9 @@
 package par2
 
 import (
+	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -188,10 +190,7 @@ func Repair(ctx context.Context, root *os.Root, set *Set, rep *Report, o RepairO
 		}
 	}
 
-	// Each file's MD5 is one stream; the files are hashed side by side.
-	return forEach(ctx, len(fix), j.workers, func(ctx context.Context, i int) error {
-		return finish(ctx, root, fix[i].Found, fix[i].File)
-	})
+	return finishAll(ctx, root, fix, j.workers)
 }
 
 // plan chooses recovery slices for the lost slices, inverts their matrix
@@ -218,7 +217,7 @@ func (j *repairJob) plan(recovery []RecoverySlice, memory int64) error {
 		cols[m] = s.global
 	}
 
-	inv, chosen, err := solve(j.ctx, j.g, cols, rows)
+	inv, chosen, err := solve(j.ctx, j.g, j.kernel, j.workers, cols, rows)
 	if err != nil {
 		return err
 	}
@@ -270,62 +269,115 @@ func buffers(n int, size int64) [][]byte {
 // among rows and returns the inverse with the rows it used, in order.
 // Elimination is Gauss–Jordan in place: once column p is reduced it holds
 // the inverse's column p, so the matrix needs no identity beside it.
-func solve(ctx context.Context, g *field, cols []int, rows []RecoverySlice) ([][]uint16, []RecoverySlice, error) {
-	k := len(cols)
+//
+// Rows are kept as little-endian bytes so that the row operations, which
+// are the same multiply-and-add as repair itself, run on the same kernel
+// and, for a matrix large enough to be worth it, on every worker.
+func solve(ctx context.Context, g *field, k *kernel, workers int, cols []int, rows []RecoverySlice) ([][]uint16, []RecoverySlice, error) {
+	n := len(cols)
 
-	a := make([][]uint16, len(rows))
+	a := make([][]byte, len(rows))
 	for p, r := range rows {
-		a[p] = make([]uint16, k)
+		a[p] = make([]byte, 2*n)
 		for m, c := range cols {
-			a[p][m] = g.coefficient(c, r.Exponent)
+			binary.LittleEndian.PutUint16(a[p][2*m:], g.coefficient(c, r.Exponent))
 		}
 	}
 
 	order := slices.Clone(rows)
+	at := func(r, c int) uint16 { return binary.LittleEndian.Uint16(a[r][2*c:]) }
+	scaled := make([]byte, 2*n)
 
-	var t mulTable
+	// Below this many bytes of row operations per pivot, goroutines cost
+	// more than they save.
+	if len(a)*n < 1<<16 {
+		workers = 1
+	}
 
-	for p := range k {
+	for p := range n {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
 
 		piv := -1
 		for r := p; r < len(a); r++ {
-			if a[r][p] != 0 {
+			if at(r, p) != 0 {
 				piv = r
 				break
 			}
 		}
 
 		if piv < 0 {
-			return nil, nil, fmt.Errorf("%w: %d damaged slices, %d recovery slices tried", ErrSingular, k, len(rows))
+			return nil, nil, fmt.Errorf("%w: %d damaged slices, %d recovery slices tried", ErrSingular, n, len(rows))
 		}
 
 		a[p], a[piv] = a[piv], a[p]
 		order[p], order[piv] = order[piv], order[p]
 
-		inv := g.inv(a[p][p])
-		a[p][p] = 1
-		g.table(inv, &t)
+		// Scale the pivot row by 1/pivot, with a 1 in the pivot's place so
+		// that it ends up holding 1/pivot.
+		inv := g.inv(at(p, p))
+		binary.LittleEndian.PutUint16(a[p][2*p:], 1)
+		clear(scaled)
 
-		for i, w := range a[p] {
-			a[p][i] = t.lo[w&0xff] ^ t.hi[w>>8]
-		}
+		var t tables
 
-		for r := range a {
-			f := a[r][p]
+		mulAddRegion(k, scaled, a[p], inv, &t)
+		a[p], scaled = scaled, a[p]
+
+		reduce := func(r int, t *tables) {
+			f := at(r, p)
 			if r == p || f == 0 {
-				continue
+				return
 			}
 
-			a[r][p] = 0
-			g.table(f, &t)
-			mulAdd(a[r], a[p], &t)
+			binary.LittleEndian.PutUint16(a[r][2*p:], 0)
+			mulAddRegion(k, a[r], a[p], f, t)
+		}
+
+		if workers == 1 {
+			for r := range a {
+				reduce(r, &t)
+			}
+
+			continue
+		}
+
+		var (
+			wg   sync.WaitGroup
+			next atomic.Int64
+		)
+
+		for range workers {
+			wg.Go(func() {
+				var t tables
+
+				// A few rows at a time, so the counter is not contended.
+				for {
+					end := int(next.Add(8))
+					for r := end - 8; r < min(end, len(a)); r++ {
+						reduce(r, &t)
+					}
+
+					if end >= len(a) {
+						return
+					}
+				}
+			})
+		}
+
+		wg.Wait()
+	}
+
+	out := make([][]uint16, n)
+	for m := range out {
+		out[m] = make([]uint16, n)
+		for p := range out[m] {
+			out[m][p] = at(m, p)
 		}
 	}
 
-	return a[:k], order[:k], nil
+	return out, order[:n], nil
 }
 
 // pass rebuilds bytes [off, off+chunk) of every lost slice. With R_p the
@@ -640,38 +692,79 @@ func (j *repairJob) valid(s slot, off, n int64) int64 {
 	return max(min(n, inFile-off), 0)
 }
 
-// finish truncates a repaired file to its declared size, syncs it and
-// checks its MD5.
-func finish(ctx context.Context, root *os.Root, name string, file *File) error {
-	f, err := root.OpenFile(name, os.O_RDWR, 0)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", name, err)
+// finishAll truncates each repaired file to its declared size, syncs it and
+// checks its MD5. A file's MD5 is one stream, so files are hashed several
+// at a time, and two to a goroutine where md5Write2 pairs them.
+func finishAll(ctx context.Context, root *os.Root, fix []FileResult, workers int) error {
+	per := 1
+	if md5Paired {
+		per = 2
+
+		// Pair files of like size: the longer of a pair is hashed alone
+		// once the shorter ends.
+		fix = slices.Clone(fix)
+		slices.SortStableFunc(fix, func(a, b FileResult) int { return cmp.Compare(b.File.Size, a.File.Size) })
 	}
 
-	defer func() { _ = f.Close() }()
+	return forEach(ctx, (len(fix)+per-1)/per, workers, func(ctx context.Context, i int) error {
+		return finish(ctx, root, fix[per*i:min(per*i+per, len(fix))])
+	})
+}
 
-	if err := f.Truncate(file.Size); err != nil {
-		return fmt.Errorf("truncate %s: %w", name, err)
+// finish is finishAll for one or two files.
+func finish(ctx context.Context, root *os.Root, fix []FileResult) error {
+	files := make([]*os.File, len(fix))
+
+	for i, r := range fix {
+		f, err := root.OpenFile(r.Found, os.O_RDWR, 0)
+		if err != nil {
+			return fmt.Errorf("open %s: %w", r.Found, err)
+		}
+
+		defer func() { _ = f.Close() }()
+
+		if err := f.Truncate(r.File.Size); err != nil {
+			return fmt.Errorf("truncate %s: %w", r.Found, err)
+		}
+
+		if err := f.Sync(); err != nil {
+			return fmt.Errorf("sync %s: %w", r.Found, err)
+		}
+
+		files[i] = f
 	}
 
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync %s: %w", name, err)
+	var (
+		sums   [2][16]byte
+		failed int
+		err    error
+	)
+
+	if len(fix) == 2 {
+		sums, failed, err = md5Two(ctx, files[0], fix[0].File.Size, files[1], fix[1].File.Size)
+	} else {
+		_, sums[0], _, err = hashFile(ctx, files[0], fix[0].File.Size, hashBlock, nil)
 	}
 
-	_, sum, _, err := hashFile(ctx, f, file.Size, hashBlock, nil)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
-		return fmt.Errorf("read %s: %w", name, err)
+		return fmt.Errorf("read %s: %w", fix[failed].Found, err)
 	}
 
-	if sum != file.MD5 {
-		return fmt.Errorf("%w: %s", ErrMismatch, file.Name)
+	for i, r := range fix {
+		if sums[i] != r.File.MD5 {
+			return fmt.Errorf("%w: %s", ErrMismatch, r.File.Name)
+		}
+
+		if err := files[i].Close(); err != nil {
+			return err
+		}
 	}
 
-	return f.Close()
+	return nil
 }
 
 // maxHandles bounds the files one handles keeps open.

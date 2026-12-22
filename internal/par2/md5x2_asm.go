@@ -30,12 +30,6 @@ func (m *md5Stream) reset() {
 	m.len = 0
 }
 
-// md5Scratch absorbs the idle lane when only one stream has blocks.
-type md5Scratch struct {
-	s [4]uint32
-	x [64]byte
-}
-
 // md5Write2 appends pa to a and pb to b, hashing both at once for as many
 // blocks as both have. Either may be empty.
 func md5Write2(a *md5Stream, pa []byte, b *md5Stream, pb []byte) {
@@ -116,13 +110,13 @@ func (m *md5Stream) sum() (out [16]byte) {
 }
 
 // md5Block1 hashes whole blocks of one stream, on the two-lane routine with
-// the other lane idle: crypto/md5 cannot continue from a state. It is for
-// the odd block; long runs of one stream belong in crypto/md5.
+// the other lane hashing the same blocks into a state nobody reads:
+// crypto/md5 cannot continue from a state.
 func md5Block1(s *[4]uint32, p []byte) {
-	var idle md5Scratch
+	var idle [4]uint32
 
-	for ; len(p) >= 64; p = p[64:] {
-		md5Block2(s, &p[0], &idle.s, &idle.x[0], 1)
+	if n := len(p) / 64; n > 0 {
+		md5Block2(s, &p[0], &idle, &p[0], n)
 	}
 }
 

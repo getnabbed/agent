@@ -2,6 +2,7 @@ package par2
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"math/bits"
@@ -298,6 +299,54 @@ func BenchmarkPrepare(b *testing.B) {
 			for b.Loop() {
 				c += 7
 				k.prepare(c, &tab)
+			}
+		})
+	}
+}
+
+// BenchmarkCombine is repair's inner work: 16 input slices of 768,000 bytes
+// combined into 28 accumulators, as for a 1 GiB set with 2% of its slices
+// lost. The rate counts every multiplication's bytes. "flat" is the same
+// work done a whole slice at a time, the way repair started out.
+func BenchmarkCombine(b *testing.B) {
+	const size, nin, nout = 768000, 16, 28
+
+	rng := rand.New(rand.NewPCG(9, 10))
+	ins, outs := buffers(nin, size), buffers(nout, size)
+
+	for _, in := range ins {
+		fill(rng, in)
+	}
+
+	coef := make([]uint16, nin*nout)
+	for i := range coef {
+		coef[i] = uint16(2 + rng.IntN(65000))
+	}
+
+	for _, k := range kernels {
+		for _, workers := range []int{1, defaultWorkers()} {
+			b.Run(fmt.Sprintf("%s/workers=%d", k.name, workers), func(b *testing.B) {
+				b.SetBytes(size * nin * nout)
+
+				for b.Loop() {
+					if err := combine(context.Background(), k, outs, ins, coef, workers); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+
+		b.Run(k.name+"/flat", func(b *testing.B) {
+			b.SetBytes(size * nin * nout)
+
+			var t tables
+
+			for b.Loop() {
+				for i, in := range ins {
+					for o, out := range outs {
+						mulAddRegion(k, out, in, coef[o*nin+i], &t)
+					}
+				}
 			}
 		})
 	}

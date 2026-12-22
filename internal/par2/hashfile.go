@@ -44,7 +44,16 @@ var md5Paired = hasMD5Block2
 
 func planHash(sliceSize int64, sliced bool) hashPlan {
 	p := hashPlan{per: int(max(1, hashBlock/sliceSize)), blocks: 3}
-	if int64(p.per)*sliceSize > 4*hashBlock || (sliced && md5Paired) {
+
+	switch {
+	case sliced && md5Paired:
+		// hashState.finish reads one block at a time, of two slices when
+		// one alone is larger than hashBlock.
+		p.blocks = 1
+		if p.per == 1 && 2*sliceSize <= hashMemory/4 {
+			p.per = 2
+		}
+	case int64(p.per)*sliceSize > 4*hashBlock:
 		p.blocks = 1
 	}
 
@@ -173,6 +182,51 @@ func hashFile(ctx context.Context, r io.Reader, size, sliceSize int64, want []Sl
 	return nil, whole, true, nil
 }
 
+// md5Two returns the MD5s of the first sizeA bytes of a and the first sizeB
+// bytes of b, hashed side by side. A reader that ends early is hashed as
+// far as it goes. With an error it returns which reader failed, 0 or 1.
+func md5Two(ctx context.Context, a io.Reader, sizeA int64, b io.Reader, sizeB int64) (sums [2][16]byte, failed int, err error) {
+	var (
+		x, y       md5Stream
+		bufA, bufB = make([]byte, hashBlock), make([]byte, hashBlock)
+	)
+
+	x.reset()
+	y.reset()
+
+	fill := func(r io.Reader, buf []byte, left *int64) ([]byte, error) {
+		n, err := io.ReadFull(r, buf[:min(int64(len(buf)), *left)])
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			*left = int64(n)
+			err = nil
+		}
+
+		*left -= int64(n)
+
+		return buf[:n], err
+	}
+
+	for sizeA > 0 || sizeB > 0 {
+		if err := ctx.Err(); err != nil {
+			return sums, 0, err
+		}
+
+		pa, err := fill(a, bufA, &sizeA)
+		if err != nil {
+			return sums, 0, err
+		}
+
+		pb, err := fill(b, bufB, &sizeB)
+		if err != nil {
+			return sums, 1, err
+		}
+
+		md5Write2(&x, pa, &y, pb)
+	}
+
+	return [2][16]byte{x.sum(), y.sum()}, 0, nil
+}
+
 // hashState is the hashing of a file in progress, in file order: the
 // file's own MD5 and its slices', the two side by side where that is
 // faster. It is a plain value up to clone, so a file hashed while it was
@@ -209,6 +263,19 @@ func (st *hashState) absorb(data []byte, valid int, sliceSize int64, skipFile bo
 		st.off += int64(take)
 
 		switch {
+		case skipFile && int64(take) == sliceSize && int64(len(data)-at) >= 2*sliceSize && hasMD5Block2:
+			// Two whole slices side by side.
+			var a, b md5Stream
+
+			a.reset()
+			b.reset()
+			md5Write2(&a, piece, &b, data[at+take:at+2*take])
+
+			st.sums = append(st.sums, a.sum(), b.sum())
+			st.off += int64(take)
+			at += 2 * take
+
+			continue
 		case skipFile && int64(take) == sliceSize && hasMD5Block2:
 			// A whole slice alone is crypto/md5's to hash.
 			st.sums = append(st.sums, md5.Sum(piece)) //nolint:gosec // see import
@@ -264,8 +331,15 @@ func (st *hashState) finish(ctx context.Context, r io.Reader, size, sliceSize in
 			return nil, whole, false, err
 		}
 
-		// To the end of the slice st.off is in, then whole slices.
-		n := min(end-st.off, max(sliceSize, hashBlock/sliceSize*sliceSize)-st.off%sliceSize)
+		// To the end of the slice st.off is in, then whole slices: about
+		// hashBlock of them, and two rather than one so that they can be
+		// hashed side by side, unless they are very large.
+		block := max(sliceSize, hashBlock/sliceSize*sliceSize)
+		if block == sliceSize && 2*sliceSize <= hashMemory/4 {
+			block = 2 * sliceSize
+		}
+
+		n := min(end-st.off, block-st.off%sliceSize)
 		if int64(cap(buf)) < n {
 			buf = make([]byte, n)
 		}
