@@ -188,8 +188,9 @@ func kernelRelease() string {
 // kernelAtLeast reports whether release is version major.minor or later.
 // A release it cannot read counts as older.
 //
-// copy_file_range before Linux 5.3 could report success having copied
-// nothing or the wrong bytes (see copy_file_range(2), VERSIONS).
+// copy_file_range was reworked in Linux 5.3 (see copy_file_range(2),
+// VERSIONS), and Go's own library does not call it on kernels before that
+// (go.dev/issue/42400). Neither does this package.
 func kernelAtLeast(release string, major, minor int) bool {
 	parts := strings.SplitN(release, ".", 3)
 	if len(parts) < 2 {

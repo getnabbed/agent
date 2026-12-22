@@ -15,7 +15,8 @@ var kernelRungs []rung
 // within one volume. The clone shares the download's blocks until either
 // changes. The call fails if name exists, link or not, and follows nothing
 // at that name. The clone belongs to this process's user, as a new file
-// would.
+// would, and has the download's mode, extended attributes and ACL, as a
+// renamed or hard-linked download has. The caller sets the mode.
 func cloneNew(in *os.File, d *folder, name string) error {
 	rc, err := in.SyscallConn()
 	if err != nil {

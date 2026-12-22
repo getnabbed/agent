@@ -149,7 +149,8 @@ and a real fault such as a full disk is reported by the last one.
   the name exists), through the open folder. The permissions, the sync,
   the no-replace rename and the folder sync follow as for any copy. The
   copy ends where the download ends when read, not at the size it had at
-  the start. A clone is dated now, like a copy.
+  the start. A clone is dated now, like a copy. On macOS it keeps the
+  download's extended attributes and ACL, as a rename or a hard link does.
 - **Not done:** holes in a sparse download are filled in the copy, except
   by a clone. Block cloning on Windows (ReFS) is not used.
 
