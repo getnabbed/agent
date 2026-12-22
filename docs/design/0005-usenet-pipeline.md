@@ -197,14 +197,66 @@ much damage PAR2 can repair, and that comes from parsing the index file.
 - **At most 128 articles in flight** across every download, however many
   connections the sources allow between them (up to 32 sources of 100).
   An article in flight holds its raw body and decoded data, typically
-  under 2 MiB together. A download starts at most 128 workers. A worker
-  takes a transfer slot only once it holds a connection, so a busy or down
-  provider never holds slots that another provider's downloads could use.
+  under 2 MiB together. A download uses at most 128 connections of one
+  provider. A transfer slot is taken only with a connection in hand, so a
+  busy or down provider never holds slots that another provider's
+  downloads could use. Requests sent ahead (below) hold no slot: their
+  replies wait in the socket.
 - **Route.** Each article is tried on the job's own source, then the other
   primary providers, then backups, in configuration order. A provider is
   skipped for an article when it answers 430 (not found) or serves a copy
   that fails its CRC or contradicts the NZB. Connection errors are retried
   up to three times on the same provider first.
+- **Scheduling.** Each provider in the route has a queue of the articles
+  to ask it for, and up to its connection limit of goroutines that each
+  hold one connection. New articles go to the first provider in NZB
+  order; an article another provider could not supply, or that a failed
+  connection left unanswered, goes before them. An article is in one
+  place at a time (the work list, one queue, or one connection's requests
+  in flight), which is what keeps any from being lost or written twice.
+  Decoding and writing happen on the connection's goroutine; with
+  requests sent ahead the provider keeps sending into the socket buffer
+  meanwhile.
+- **Pipelining.** A connection keeps several `BODY` requests in flight and
+  reads the replies in the order it asked (RFC 3977 section 3.5). On a
+  provider 20–60 ms away, waiting for each reply before asking for the
+  next article leaves the connection idle for a round trip per article.
+  - *Depth.* Two by default: the article being read and the next, as
+    SABnzbd's "articles per request". While replies still keep
+    connections waiting for longer than an eighth of the time an article
+    takes to arrive, the pool adds one, up to 8. `pipeline=N` in the
+    provider URL fixes it (1 to 16; 1 turns pipelining off).
+  - *What is never sent ahead.* The greeting is read first, and
+    `AUTHINFO USER`/`PASS` wait for each reply (RFC 4643 section 2.3.1).
+    The client sends no `MODE READER` or `STARTTLS`. `QUIT` is not sent
+    behind unanswered requests; the socket is closed.
+  - *A failed connection.* Every request without a complete reply is
+    asked again, and only those. The error counts against the oldest one
+    only, the article whose reply was due: after three it moves to the
+    next provider. That article is asked for first on the next
+    connection, so a provider that ends connections after so many
+    commands cannot use up an article's three tries. A 430, or a damaged article, moves that article on
+    and leaves the requests around it alone. An idle connection that
+    fails on first use was most likely closed by the provider and counts
+    against nothing.
+  - *Providers that cannot do it.* Until a provider has answered a
+    request sent ahead, one connection sends one pair and nothing after
+    it, with 15 s for the second reply; the others send one request at a
+    time. A provider that drops, refuses or hangs up on the pair gets one
+    request at a time for five minutes, doubling up to a day each time it
+    fails again. Three failures with requests in flight, more than two
+    seconds apart and with no run of 100 good replies between them, do
+    the same to a provider that worked before. A 222 reply names its
+    article; one that names another than was asked for, with requests
+    behind it, means a request was dropped, and the connection is closed.
+    A provider that drops requests and names no article in its replies
+    can only be caught by the first pair.
+  - *Stopping.* A cancelled or failed run closes connections with
+    requests in flight. The stop-early rule fires at the reply that
+    crosses the line; up to depth−1 requests may already have been sent.
+- **Sharing.** A download that holds connections while another waits for
+  one gives each up after 16 articles, once its requests in flight are
+  answered, and the pool keeps it for those already waiting.
 - **Backups** (`backup=true`) are block accounts billed per byte. They are
   used only to fill gaps, never because a primary is down.
 - **Failures.**
@@ -221,6 +273,12 @@ much damage PAR2 can repair, and that comes from parsing the index file.
   message decides.
 - **Idle connections** close after 60 seconds: providers count them against
   the account, which would block the user's other clients.
+- **Checkpoint.** Every 5 seconds the files written since the last time are
+  fsynced, then the checkpoint is written, fsynced and renamed into
+  place, so it never claims data that is not on disk. The lock on the
+  table of open files is not held during the syncs, so connections keep
+  writing through a slow one. A file is closed once all its articles are
+  fetched and it has been synced.
 
 ## Configuration
 
@@ -232,6 +290,8 @@ priority order:
 nntps://user:pass@news.example.com:563?connections=20
 nntps://user:pass@block.example.net:563?connections=8&backup=true
 ```
+
+`pipeline=N` sets the requests one connection keeps in flight (1–16).
 
 `PutSource` and `RemoveSource` (design 0006) call `Engine.SetProvider` and
 `RemoveProvider`.
