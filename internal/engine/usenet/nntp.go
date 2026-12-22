@@ -18,6 +18,20 @@ import (
 // maxArticleBytes bounds a raw article body before decoding.
 const maxArticleBytes = 24 << 20
 
+const (
+	// defaultPipeline is how many article requests a connection has in
+	// flight when the provider's URL does not say: the one being read and
+	// one sent ahead, so the provider starts on the next article while the
+	// last bytes of this one are still on their way. SABnzbd's "articles
+	// per request" has the same default.
+	defaultPipeline = 2
+	// maxPipeline bounds a configured depth. Requests are about 60 bytes
+	// and at most maxTextBytes each, so a full pipeline always fits the
+	// socket buffers and sending never waits on the provider reading
+	// (RFC 3977 section 3.5 on deadlock).
+	maxPipeline = 16
+)
+
 var (
 	// ErrArticleNotFound is NNTP 430: the provider does not have it.
 	ErrArticleNotFound = errors.New("nntp: article not found")
@@ -36,6 +50,10 @@ type Provider struct {
 	// Backup providers are used only for articles the primaries lack or
 	// serve damaged, as with block accounts billed per byte.
 	Backup bool
+	// Pipeline is how many article requests one connection may have in
+	// flight, from 1 (each waits for the reply before it) to maxPipeline.
+	// Zero means defaultPipeline.
+	Pipeline int
 	// TLSConfig overrides the default verification, for tests.
 	TLSConfig *tls.Config
 	// Dial, when set, opens the TCP connection, for example through the
@@ -72,7 +90,9 @@ func (p Provider) LogValue() slog.Value {
 	)
 }
 
-// ParseProviderURL parses nntps://user:pass@host:563?connections=8.
+// ParseProviderURL parses nntps://user:pass@host:563?connections=8. The
+// query may also set backup=true and pipeline=N, the article requests one
+// connection has in flight (1 turns pipelining off).
 func ParseProviderURL(raw string) (Provider, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -116,6 +136,12 @@ func ParseProviderURL(raw string) (Provider, error) {
 		}
 	}
 
+	if n := u.Query().Get("pipeline"); n != "" {
+		if p.Pipeline, err = strconv.Atoi(n); err != nil || p.Pipeline < 1 || p.Pipeline > maxPipeline {
+			return Provider{}, fmt.Errorf("pipeline must be 1-%d", maxPipeline)
+		}
+	}
+
 	if b := u.Query().Get("backup"); b != "" {
 		if p.Backup, err = strconv.ParseBool(b); err != nil {
 			return Provider{}, errors.New("backup must be true or false")
@@ -130,7 +156,30 @@ type conn struct {
 	nc      net.Conn
 	tp      *textproto.Conn
 	timeout time.Duration
+
+	// ahead holds the commands sent by sendBody whose replies have not
+	// been read, oldest first. cmd reads the reply to the oldest instead
+	// of sending its command again.
+	ahead []string
+	// probeWait, when positive, shortens the wait for a reply to a command
+	// sent ahead, while the pool is finding out whether the provider
+	// answers such commands at all.
+	probeWait time.Duration
+	// reused is set by the pool when it hands out the connection after it
+	// sat idle: the provider may have closed it since.
+	reused bool
 }
+
+var (
+	// errOutOfOrder means a command was issued while replies to other
+	// commands were still due. It is a bug in the caller, not in the
+	// provider.
+	errOutOfOrder = errors.New("nntp: command out of order with those sent ahead")
+	// errOutOfStep means the provider answered a request sent ahead with
+	// another article: it dropped a request, and its replies no longer
+	// match what was asked.
+	errOutOfStep = errors.New("nntp: reply is for another article than the one asked for")
+)
 
 // dial connects, reads the greeting and authenticates.
 func dial(ctx context.Context, p Provider, timeout time.Duration) (*conn, error) {
@@ -212,7 +261,15 @@ func (c *conn) handshake(p Provider) error {
 	return nil
 }
 
+// cmd sends a command and reads the first line of its reply. If commands
+// were sent ahead with sendBody, it reads the reply to the oldest of them
+// instead, and the command must be that one: a provider answers in the
+// order it was asked (RFC 3977 section 3.5).
 func (c *conn) cmd(format string, args ...any) (int, string, error) {
+	if len(c.ahead) > 0 {
+		return c.reply(fmt.Sprintf(format, args...))
+	}
+
 	c.deadline()
 
 	id, err := c.tp.Cmd(format, args...)
@@ -230,6 +287,87 @@ func (c *conn) cmd(format string, args ...any) (int, string, error) {
 	}
 
 	return code, msg, err
+}
+
+// sendBody queues the command that body(messageID) sends, without waiting
+// for the replies to earlier ones; flush sends what is queued. Each call
+// must be followed, in the same order, by a body call that reads its reply.
+//
+// Only article requests are sent ahead. AUTHINFO (RFC 4643 section 2.3.1),
+// MODE READER and STARTTLS must not be pipelined, and the handshake sends
+// its commands one at a time before any request. Message ids come from the
+// NZB parser, which drops any that could end the line.
+func (c *conn) sendBody(messageID string) {
+	line := fmt.Sprintf("BODY <%s>", messageID)
+	c.ahead = append(c.ahead, line)
+
+	// The writer keeps the first error for flush to return.
+	_, _ = c.tp.W.WriteString(line)
+	_, _ = c.tp.W.WriteString("\r\n")
+}
+
+// flush sends the commands queued by sendBody in one write.
+func (c *conn) flush() error {
+	c.deadline()
+
+	return c.tp.W.Flush()
+}
+
+// reply reads the first line of the reply to the oldest command sent
+// ahead, which must be line.
+func (c *conn) reply(line string) (int, string, error) {
+	if c.ahead[0] != line {
+		// The line may hold a password; never quote it.
+		return 0, "", errOutOfOrder
+	}
+
+	// A provider that drops a request answers this one with the reply to a
+	// later one, which can only be in flight if something is behind this.
+	behind := len(c.ahead) > 1
+	c.ahead = c.ahead[1:]
+
+	wait := c.timeout
+	if c.probeWait > 0 {
+		wait = min(wait, c.probeWait)
+	}
+
+	_ = c.nc.SetDeadline(time.Now().Add(wait))
+
+	code, msg, err := c.tp.ReadCodeLine(0)
+	var protoErr *textproto.Error
+	if errors.As(err, &protoErr) {
+		return protoErr.Code, protoErr.Msg, nil
+	}
+
+	if err == nil && behind && code/100 == 2 && !sameArticle(line, msg) {
+		return 0, "", errOutOfStep
+	}
+
+	return code, msg, err
+}
+
+// sameArticle reports whether a 2xx reply names the article the command
+// asked for. Replies read "222 0 <message-id>" (RFC 3977 section 6.2.3);
+// one that names no article cannot be checked and passes.
+func sameArticle(command, reply string) bool {
+	asked, got := bracketed(command), bracketed(reply)
+
+	return got == "" || strings.EqualFold(asked, got)
+}
+
+// bracketed returns the first <...> of s, or "".
+func bracketed(s string) string {
+	i := strings.IndexByte(s, '<')
+	if i < 0 {
+		return ""
+	}
+
+	j := strings.IndexByte(s[i:], '>')
+	if j < 0 {
+		return ""
+	}
+
+	return s[i : i+j+1]
 }
 
 // body fetches an article body, dot-unstuffed and size-capped.
@@ -267,7 +405,12 @@ func (c *conn) deadline() { _ = c.nc.SetDeadline(time.Now().Add(c.timeout)) }
 
 func (c *conn) close() error {
 	_ = c.nc.SetDeadline(time.Now().Add(2 * time.Second))
-	_, _ = c.tp.Cmd("QUIT")
+
+	// With replies still due, the provider would send them all before it
+	// reached a QUIT.
+	if len(c.ahead) == 0 {
+		_, _ = c.tp.Cmd("QUIT")
+	}
 
 	return c.tp.Close()
 }

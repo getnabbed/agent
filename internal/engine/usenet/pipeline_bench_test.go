@@ -55,20 +55,23 @@ var benchRelease = sync.OnceValue(func() (r struct {
 })
 
 // BenchmarkDownload downloads the benchmark release from the in-process
-// fake server over loopback, with a simulated round-trip time. MB/s is of
+// fake server over loopback, with a simulated round-trip time, sending one
+// request at a time (depth=1) and with requests sent ahead. MB/s is of
 // decoded data. Set TMPDIR to a memory file system to keep the disk out of
 // the measurement.
 func BenchmarkDownload(b *testing.B) {
 	for _, rtt := range []time.Duration{0, 20 * time.Millisecond, 50 * time.Millisecond} {
 		for _, conns := range []int{4, 20} {
-			b.Run(fmt.Sprintf("rtt=%s/conns=%d", rtt, conns), func(b *testing.B) {
-				benchDownload(b, rtt, conns)
-			})
+			for _, depth := range []int{1, defaultPipeline, 4, 8} {
+				b.Run(fmt.Sprintf("rtt=%s/conns=%d/depth=%d", rtt, conns, depth), func(b *testing.B) {
+					benchDownload(b, rtt, conns, depth)
+				})
+			}
 		}
 	}
 }
 
-func benchDownload(b *testing.B, rtt time.Duration, conns int) {
+func benchDownload(b *testing.B, rtt time.Duration, conns, depth int) {
 	rel := benchRelease()
 
 	s := newFakeNNTP(b, "", "")
@@ -81,6 +84,8 @@ func benchDownload(b *testing.B, rtt time.Duration, conns int) {
 	b.SetBytes(int64(len(rel.data)))
 	b.ResetTimer()
 
+	var cpu time.Duration
+
 	for range b.N {
 		b.StopTimer()
 
@@ -90,11 +95,15 @@ func benchDownload(b *testing.B, rtt time.Duration, conns int) {
 		}
 
 		e := New(slog.New(slog.DiscardHandler))
-		e.SetProvider("p0", s.provider("", "", conns))
+		p := s.provider("", "", conns)
+		p.Pipeline = depth
+		e.SetProvider("p0", p)
 
 		b.StartTimer()
 
+		cpu0 := cpuTime()
 		res, err := e.Download(context.Background(), engine.Job{ID: "bench", Dir: dir, PayloadPath: filepath.Join(dir, "payload.nzb")}, nil)
+		cpu += cpuTime() - cpu0
 
 		b.StopTimer()
 
@@ -112,4 +121,8 @@ func benchDownload(b *testing.B, rtt time.Duration, conns int) {
 
 		b.StartTimer()
 	}
+
+	// CPU time of client and fake server together: on a busy machine it
+	// says more than the wall clock.
+	b.ReportMetric(cpu.Seconds()/float64(b.N), "cpu-s/op")
 }

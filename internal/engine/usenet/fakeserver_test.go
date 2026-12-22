@@ -37,9 +37,9 @@ const (
 
 // Ways a fake server fails to handle pipelined commands.
 const (
-	// pipeDiscard throws away whatever the client sent before a reply was
-	// finished, as RFC 3977 section 3.5 lets a server do after a command
-	// that must not be pipelined.
+	// pipeDiscard throws away whatever the client sent behind a command
+	// before the reply to it, as RFC 3977 section 3.5 lets a server do
+	// after a command that must not be pipelined.
 	pipeDiscard = iota + 1
 	// pipeClose closes the connection when a command arrives with another
 	// already behind it.
@@ -68,17 +68,24 @@ type fakeNNTP struct {
 	// rtt delays every byte by half of it in each direction.
 	rtt time.Duration
 	// noPipe is pipeDiscard or pipeClose for a server that cannot take
-	// pipelined commands.
-	noPipe int
+	// pipelined commands; noPipeAfter, when positive, makes it one only
+	// after that many BODY commands in all. noEcho leaves the message id
+	// out of 222 replies.
+	noPipe      int
+	noPipeAfter int64
+	noEcho      bool
 	// errAfter, when positive, answers every BODY after that many on one
 	// connection with "502 command limit reached".
 	errAfter int
 	// faults holds the faults still to inject for each message id.
 	faults map[string][]fault
 	// requests counts BODY commands and served complete 222 replies, per
-	// message id.
+	// message id. order lists the ids as they were asked for.
 	requests map[string]int
 	served   map[string]int
+	order    []string
+	// conns holds the connections being served.
+	conns map[net.Conn]struct{}
 	// ahead is the most commands seen waiting behind the one being
 	// answered: a lower bound on the client's pipeline depth, less one.
 	ahead int
@@ -104,6 +111,7 @@ func newFakeNNTP(t testing.TB, user, pass string) *fakeNNTP {
 		ln: ln, user: user, pass: pass,
 		articles: map[string][]byte{}, wire: map[string]wireBody{},
 		faults: map[string][]fault{}, requests: map[string]int{}, served: map[string]int{},
+		conns:   map[net.Conn]struct{}{},
 		stalled: make(chan struct{}),
 	}
 
@@ -156,6 +164,33 @@ func (s *fakeNNTP) counts(id string) (requests, served int) {
 	return s.requests[id], s.served[id]
 }
 
+// asked returns the message ids in the order they were asked for.
+func (s *fakeNNTP) asked() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return append([]string(nil), s.order...)
+}
+
+// dropConns closes every connection from the server's side, as a provider
+// does with connections it finds idle.
+func (s *fakeNNTP) dropConns() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for c := range s.conns {
+		_ = c.Close()
+	}
+}
+
+// activeConns returns how many connections are being served.
+func (s *fakeNNTP) activeConns() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.active
+}
+
 // maxAhead returns the most commands seen waiting behind another.
 func (s *fakeNNTP) maxAhead() int {
 	s.mu.Lock()
@@ -171,6 +206,7 @@ func (s *fakeNNTP) lookup(id string) ([]byte, bool, fault) {
 	defer s.mu.Unlock()
 
 	s.requests[id]++
+	s.order = append(s.order, id)
 
 	var f fault
 	if q := s.faults[id]; len(q) > 0 {
@@ -235,6 +271,7 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 	if !full {
 		s.active++
 		s.peak = max(s.peak, s.active)
+		s.conns[nc] = struct{}{}
 	}
 	s.mu.Unlock()
 
@@ -246,6 +283,7 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 	defer func() {
 		s.mu.Lock()
 		s.active--
+		delete(s.conns, nc)
 		s.mu.Unlock()
 	}()
 
@@ -278,7 +316,7 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 			s.ahead = max(s.ahead, ahead)
 			s.mu.Unlock()
 
-			if s.noPipe == pipeClose {
+			if s.noPipe == pipeClose && s.bodies.Load() >= s.noPipeAfter {
 				return
 			}
 		}
@@ -313,8 +351,11 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 				continue
 			}
 
-			s.bodies.Add(1)
 			commands++
+
+			if s.bodies.Add(1) > s.noPipeAfter && s.noPipe == pipeDiscard {
+				discardInput(nc, dc, tp)
+			}
 
 			id := strings.Trim(arg, "<>")
 			body, ok, f := s.lookup(id)
@@ -355,6 +396,10 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 			if !ok {
 				_ = tp.PrintfLine("430 no such article")
 			} else {
+				if s.noEcho {
+					arg = "body follows"
+				}
+
 				_, _ = tp.W.WriteString("222 0 " + arg + "\r\n")
 				_, _ = tp.W.Write(body)
 
@@ -363,10 +408,6 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 					s.served[id]++
 					s.mu.Unlock()
 				}
-			}
-
-			if s.noPipe == pipeDiscard {
-				discardInput(nc, dc, tp)
 			}
 		case "QUIT":
 			_ = tp.PrintfLine("205 bye")
@@ -387,7 +428,7 @@ func peekBuffered(tp *textproto.Conn) []byte {
 
 // discardInput throws away everything the client has sent so far.
 func discardInput(nc net.Conn, dc *delayConn, tp *textproto.Conn) {
-	// Give commands sent together with the one just answered time to land.
+	// Give commands sent together with the one being answered time to land.
 	time.Sleep(20 * time.Millisecond)
 
 	if dc != nil {

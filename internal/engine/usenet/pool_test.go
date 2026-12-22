@@ -290,7 +290,12 @@ func TestReplacedProviderFailsRetryableNotMissing(t *testing.T) {
 	e.SetProvider("p0", s.provider("", "", 1)) // closes the pool in route
 
 	d := &download{e: e, route: route}
-	err := d.fetch(context.Background(), workItem{segment: Segment{MessageID: "a.bin-1@test"}})
+
+	ctx, fatal := context.WithCancelCause(context.Background())
+	defer fatal(nil)
+
+	d.fetchAll(ctx, fatal, []workItem{{segment: Segment{MessageID: "a.bin-1@test"}}})
+	err := context.Cause(ctx)
 
 	var f *engine.Failure
 	if !errors.As(err, &f) || !f.Retryable {
