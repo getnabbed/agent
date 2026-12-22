@@ -31,14 +31,21 @@ var yencKept = func() (t [256]uint8) {
 func yencBlocksNEON(dst, src *byte, blocks int) (done, nDst, nCR int)
 
 func decodeNEON(dst, src []byte, pos int) (nSrc, nDst, nCR int) {
-	blocks := min((len(src)-pos)/16, neonMaxBlocks)
-	if blocks == 0 {
-		return 0, 0, 0
+	for {
+		blocks := min((len(src)-pos-nSrc)/16, neonMaxBlocks)
+		if blocks == 0 {
+			break
+		}
+
+		done, d, cr := yencBlocksNEON(&dst[nDst], &src[pos+nSrc], blocks)
+		nSrc, nDst, nCR = nSrc+done*16, nDst+d, nCR+cr
+
+		if done < blocks {
+			break
+		}
 	}
 
-	done, nDst, nCR := yencBlocksNEON(&dst[0], &src[pos], blocks)
-
-	return done * 16, nDst, nCR
+	return nSrc, nDst, nCR
 }
 
 func init() {

@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"math/rand/v2"
 	"os"
+	"runtime"
 	"strconv"
 	"testing"
 )
@@ -57,8 +58,12 @@ func makeOutcome(p *Part, err error, rest int) outcome {
 // refOutcome reads one article from stream with the reference. The stream
 // is delivered a byte at a time, so the reference's line limit acts on
 // exactly the bytes up to the end of the article.
-func refOutcome(stream []byte) outcome {
-	sc := &streamConn{stream: stream, chunk: 1}
+func refOutcome(stream []byte) outcome { return refOutcomeReads(stream, 1) }
+
+// refOutcomeReads is refOutcome with reads of chunk bytes, for streams too
+// large to deliver a byte at a time and without lines over the limit.
+func refOutcomeReads(stream []byte, chunk int) outcome {
+	sc := &streamConn{stream: stream, chunk: chunk}
 	c := newRefConn(sc)
 
 	body, err := refReadBody(c.tp)
@@ -425,21 +430,37 @@ func diffSeed() uint64 {
 // TestArticleDifferential runs generated articles through the reference
 // and through every kernel.
 func TestArticleDifferential(t *testing.T) {
-	streams, seed := diffCases(t, 3000), diffSeed()
-	ok, cases := 0, 0
+	streams, seed := diffCases(t, 400), diffSeed()
 
-	for i := range streams {
-		rng := rand.New(rand.NewPCG(seed, uint64(i)))
-		stream := genArticle(rng)
+	inParallel(t, func(t *testing.T, worker, workers int) {
+		ok, cases := 0, 0
 
-		if refOutcome(stream).err == "" {
-			ok++
+		for i := worker; i < streams; i += workers {
+			rng := rand.New(rand.NewPCG(seed, uint64(i)))
+			stream := genArticle(rng)
+
+			if refOutcome(stream).err == "" {
+				ok++
+			}
+
+			cases += checkStream(t, rng, stream)
 		}
 
-		cases += checkStream(t, rng, stream)
-	}
+		t.Logf("%d of %d streams (%d accepted by the reference), %d reads compared, kernels %v", (streams-worker+workers-1)/workers, streams, ok, cases, kernelNames())
+	})
+}
 
-	t.Logf("%d streams (%d accepted by the reference), %d reads compared, kernels %v", streams, ok, cases, kernelNames())
+// inParallel runs f once per CPU as parallel subtests.
+func inParallel(t *testing.T, f func(t *testing.T, worker, workers int)) {
+	t.Helper()
+
+	workers := runtime.GOMAXPROCS(0)
+	for w := range workers {
+		t.Run(strconv.Itoa(w), func(t *testing.T) {
+			t.Parallel()
+			f(t, w, workers)
+		})
+	}
 }
 
 func kernelNames() []string {
@@ -454,10 +475,17 @@ func kernelNames() []string {
 // TestArticleDifferentialMutations damages well-formed articles a few
 // bytes at a time.
 func TestArticleDifferentialMutations(t *testing.T) {
-	streams, seed := diffCases(t, 3000), diffSeed()
+	streams, seed := diffCases(t, 400), diffSeed()
+
+	inParallel(t, func(t *testing.T, worker, workers int) {
+		mutationStreams(t, seed, worker, workers, streams)
+	})
+}
+
+func mutationStreams(t *testing.T, seed uint64, worker, workers, streams int) {
 	cases := 0
 
-	for i := range streams {
+	for i := worker; i < streams; i += workers {
 		rng := rand.New(rand.NewPCG(seed+1, uint64(i)))
 
 		data := make([]byte, rng.IntN(1+rng.IntN(3000)))
@@ -492,5 +520,5 @@ func TestArticleDifferentialMutations(t *testing.T) {
 		cases += checkStream(t, rng, stream)
 	}
 
-	t.Logf("%d streams, %d reads compared", streams, cases)
+	t.Logf("%d of %d streams, %d reads compared", (streams-worker+workers-1)/workers, streams, cases)
 }

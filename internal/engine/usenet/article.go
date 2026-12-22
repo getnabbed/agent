@@ -43,8 +43,8 @@ const (
 )
 
 const (
-	// yencLineBuf is the line buffer of the reference decoder, which
-	// refuses a longer line before =ybegin.
+	// yencLineBuf is the line buffer of the reference decoder. A line that
+	// fills it is refused before =ybegin and ends the decoding after it.
 	yencLineBuf = 64 << 10
 	// partBufBytes is the capacity a pooled part starts with. Posters use
 	// parts of about 700 KB.
@@ -99,7 +99,7 @@ type articleReader struct {
 	mode uint8
 	st   lineState
 
-	// lineLen counts the unstuffed bytes of the current line before =ybegin.
+	// lineLen counts the unstuffed bytes of the current line.
 	lineLen int
 	// line collects a header line.
 	line []byte
@@ -217,16 +217,20 @@ func (a *articleReader) feed(b []byte) int {
 
 // feedData decodes data-line bytes from b[i:] and returns the new offset.
 func (a *articleReader) feedData(b []byte, i int) int {
+	// A kernel does not count line lengths, so it gets no more bytes than
+	// the current line can take without filling the reference's line buffer.
 	k := a.kern
-	if k == nil || i < 2 || len(b)-i < k.minLen || a.st != inferState(b[i-2], b[i-1]) {
+	end := min(len(b), i+yencLineBuf-1-a.lineLen)
+
+	if k == nil || i < 2 || end-i < k.minLen || a.st != inferState(b[i-2], b[i-1]) {
 		a.raw(b[i])
 
 		return i + 1
 	}
 
-	d := a.room(len(b) - i + kernelRoom)
+	d := a.room(end - i + kernelRoom)
 
-	nSrc, nDst, nCR := k.decode(d[len(d):cap(d)], b, i)
+	nSrc, nDst, nCR := k.decode(d[len(d):cap(d)], b[:end], i)
 	if nSrc == 0 {
 		// Something the kernel leaves alone is next: go byte by byte past it.
 		for end := min(len(b), i+k.skip); i < end && a.mode == modeData; i++ {
@@ -236,7 +240,19 @@ func (a *articleReader) feedData(b []byte, i int) int {
 		return i
 	}
 
+	// The current line now starts after the last LF consumed. A final CR
+	// is not part of it yet.
+	if lf := bytes.LastIndexByte(b[i:i+nSrc], '\n'); lf >= 0 {
+		a.lineLen = nSrc - 1 - lf
+	} else {
+		a.lineLen += nSrc
+	}
+
 	i += nSrc
+	if b[i-1] == '\r' {
+		a.lineLen--
+	}
+
 	a.part.Data = d[:len(d)+nDst]
 	a.unstuffed += nSrc - nCR
 	a.st = inferState(b[i-2], b[i-1])
@@ -388,16 +404,31 @@ func (a *articleReader) begin(line []byte) {
 
 // dataByte decodes one unstuffed byte of the data lines.
 func (a *articleReader) dataByte(c byte) {
-	st := &a.st
-
-	switch c {
-	case '\n':
+	if c == '\n' {
 		// CRs before the line end and an escape with nothing after it are dropped.
-		st.start, st.esc, st.eqStart, st.crRun = true, false, false, 0
+		a.st.start, a.st.esc, a.st.eqStart, a.st.crRun = true, false, false, 0
+		a.lineLen = 0
 		a.checkSize()
 
 		return
-	case '\r':
+	}
+
+	a.lineLen++
+	a.dataLineByte(c)
+
+	// The reference decodes a line that fills its buffer as far as the
+	// buffer goes, without the CRs and the escape at its end, and stops.
+	if a.lineLen == yencLineBuf && a.mode == modeData {
+		a.checkSize()
+		a.fail(errors.New("yenc: truncated article, no =yend"))
+	}
+}
+
+// dataLineByte decodes one byte of a data line other than its LF.
+func (a *articleReader) dataLineByte(c byte) {
+	st := &a.st
+
+	if c == '\r' {
 		st.start, st.eqStart = false, false
 		st.crRun++
 
@@ -450,22 +481,31 @@ func (a *articleReader) dataByte(c byte) {
 	}
 }
 
-// lineByte collects a line that starts with "=y" and acts on it at its end,
+// lineByte collects a line that starts with "=y", to act on it at its end
 // as the reference decoder does with a whole line.
 func (a *articleReader) lineByte(c byte) {
-	if c != '\n' {
-		if len(a.line) >= maxLineBytes {
-			a.err = errLineTooLong
-			return
-		}
-
-		a.line = append(a.line, c)
-
+	if c == '\n' {
+		a.controlLine()
 		return
 	}
 
+	a.line = append(a.line, c)
+
+	// The reference acts on a line that fills its buffer as if it ended
+	// there, and stops.
+	if len(a.line) == yencLineBuf {
+		a.controlLine()
+
+		if !a.ended {
+			a.fail(errors.New("yenc: truncated article, no =yend"))
+		}
+	}
+}
+
+// controlLine acts on the collected line.
+func (a *articleReader) controlLine() {
 	line := bytes.TrimRight(a.line, "\r\n")
-	a.mode = modeData
+	a.mode, a.lineLen = modeData, 0
 	a.st.start, a.st.esc, a.st.eqStart, a.st.crRun = true, false, false, 0
 
 	switch {

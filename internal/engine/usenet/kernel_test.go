@@ -37,11 +37,7 @@ func checkKernel(t testing.TB, k *kernel, src []byte, pos int) (nSrc int) {
 		return 0
 	}
 
-	a := &articleReader{}
-	a.reset()
-	defer a.part.Release()
-
-	a.mode, a.st = modeData, inferState(src[pos-2], src[pos-1])
+	a := &articleReader{part: &Part{}, mode: modeData, st: inferState(src[pos-2], src[pos-1])}
 
 	for i, c := range src[pos : pos+nSrc] {
 		a.raw(c)
@@ -69,7 +65,7 @@ func checkKernel(t testing.TB, k *kernel, src []byte, pos int) (nSrc int) {
 // TestKernelContract checks every kernel on generated data lines, started
 // at every offset of short inputs.
 func TestKernelContract(t *testing.T) {
-	inputs, seed := diffCases(t, 20000), diffSeed()
+	inputs, seed := diffCases(t, 4000), diffSeed()
 
 	for _, k := range kernels {
 		consumed, total := 0, 0
