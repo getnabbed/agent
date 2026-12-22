@@ -33,6 +33,25 @@ func mulAddReference(dst, src []byte, c uint16) {
 	}
 }
 
+// stride is the step through the multipliers: all of them, or every fifth
+// under the race detector.
+func stride() int {
+	if raceBuild {
+		return 5
+	}
+
+	return 1
+}
+
+// rounds is n, or a fifth of it under the race detector.
+func rounds(n int) int {
+	if raceBuild {
+		return max(1, n/5)
+	}
+
+	return n
+}
+
 // useKernel makes k the active kernel for the rest of the test.
 func useKernel(t *testing.T, k *kernel) {
 	t.Helper()
@@ -133,7 +152,7 @@ func TestKernelsMatchReferenceForEveryMultiplier(t *testing.T) {
 
 		var tab tables
 
-		for c := range 1 << 16 {
+		for c := 0; c < 1<<16; c += stride() {
 			n := lengths[c%len(lengths)]
 			so, do := c>>4&7, c>>7&7
 
@@ -192,7 +211,7 @@ func TestKernelsMatchReferenceOnLongBuffers(t *testing.T) {
 
 		var tab tables
 
-		for round := range 200 {
+		for round := range rounds(200) {
 			n := 2 * rng.IntN(70000)
 			c := uint16(rng.Uint32())
 

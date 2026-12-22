@@ -348,7 +348,7 @@ func TestHashFileMatchesReference(t *testing.T) {
 
 		rng := rand.New(rand.NewPCG(21, 22))
 
-		for round := range 150 {
+		for round := range rounds(150) {
 			sliceSize := 4 * (1 + rng.Int64N(40))
 			if round%4 == 0 {
 				sliceSize = 4 * (1 + rng.Int64N(100000))

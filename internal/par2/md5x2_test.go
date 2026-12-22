@@ -82,7 +82,7 @@ func TestMD5StreamsAtEveryShortLength(t *testing.T) {
 func TestMD5TwoMatchesStandardLibrary(t *testing.T) {
 	rng := rand.New(rand.NewPCG(19, 20))
 
-	for round := range 60 {
+	for round := range rounds(60) {
 		da, db := make([]byte, rng.IntN(3<<20)), make([]byte, rng.IntN(3<<20))
 		fill(rng, da)
 		fill(rng, db)

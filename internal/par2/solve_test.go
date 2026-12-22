@@ -83,9 +83,9 @@ func TestSolveMatchesReference(t *testing.T) {
 	eachKernel(t, func(t *testing.T, k *kernel) {
 		rng := rand.New(rand.NewPCG(51, 52))
 
-		for round := range 40 {
+		for round := range rounds(40) {
 			n := 1 + rng.IntN(40)
-			if round%10 == 9 {
+			if round%10 == 9 && !raceBuild {
 				n = 300
 			}
 
