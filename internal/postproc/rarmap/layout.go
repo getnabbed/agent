@@ -292,6 +292,10 @@ func (l *Layout) build(chains []*chain, dirs []string, partial bool) (*Mapping, 
 			return nil, notEligible("%q carries no CRC32 to check the result against", c.name)
 		}
 
+		if c.ended && c.size == 0 && c.hasCRC && c.crc != 0 {
+			return nil, notEligible("%q is empty but carries CRC32 %08x", c.name, c.crc)
+		}
+
 		fi, seen := index[c.name]
 
 		// In a partial mapping one file may show as several runs: its

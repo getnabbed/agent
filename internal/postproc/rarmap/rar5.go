@@ -340,7 +340,14 @@ func file5(v *Volume, h *header5) error {
 
 			fb.HasBLAKE2 = true
 			copy(fb.BLAKE2[:], sum)
-		case extra5Time, extra5Owner:
+		case extra5Time:
+			if !timeRecord5(r.data) {
+				v.disqualify("%q has a malformed time record", fb.Name)
+			}
+		case extra5Owner:
+			if !ownerRecord5(r.data) {
+				v.disqualify("%q has a malformed owner record", fb.Name)
+			}
 		case extra5Version:
 			v.disqualify("%q has a file version", fb.Name)
 		case extra5Redirect:
@@ -358,6 +365,70 @@ func file5(v *Volume, h *header5) error {
 	v.addMeta(h.off, h.size)
 
 	return nil
+}
+
+// timeRecord5 checks the layout of a file time record: flags, then each
+// present time as four bytes of Unix time or eight of Windows FILETIME,
+// then four bytes of nanoseconds for each when the times are Unix times
+// with nanosecond precision. Nothing in it matters to the mapping; a
+// record that does not add up means the header is not what it seems.
+func timeRecord5(b buf5) bool {
+	const (
+		unix  = 0x01
+		mtime = 0x02
+		ctime = 0x04
+		atime = 0x08
+		nanos = 0x10
+	)
+
+	flags := b.vint()
+
+	var present int64
+
+	for _, f := range []uint64{mtime, ctime, atime} {
+		if flags&f != 0 {
+			present++
+		}
+	}
+
+	width := int64(8)
+	if flags&unix != 0 {
+		width = 4
+	}
+
+	_ = b.bytes(present * width)
+
+	if flags&unix != 0 && flags&nanos != 0 {
+		for range present {
+			// The top two bits are reserved.
+			if b.uint32()&0x3fffffff >= 1e9 {
+				return false
+			}
+		}
+	}
+
+	return !b.bad && b.empty() && flags&^(unix|mtime|ctime|atime|nanos) == 0
+}
+
+// ownerRecord5 checks the layout of a Unix owner record: flags, then the
+// user name, the group name, the user ID and the group ID, each present
+// if its flag is set.
+func ownerRecord5(b buf5) bool {
+	flags := b.vint()
+
+	for _, f := range []uint64{0x01, 0x02} {
+		if flags&f != 0 {
+			_ = b.bytes(b.size())
+		}
+	}
+
+	for _, f := range []uint64{0x04, 0x08} {
+		if flags&f != 0 {
+			_ = b.vint()
+		}
+	}
+
+	return !b.bad && b.empty() && flags&^0x0f == 0
 }
 
 // fileFields5 reads the fields file and service headers share.

@@ -44,6 +44,7 @@ const (
 	file4Salt        = 0x0400
 	file4Version     = 0x0800
 	file4ExtTime     = 0x1000
+	file4Known       = 0x1fff | flag4AddSize
 
 	end4NextVolume = 0x0001
 	end4DataCRC    = 0x0002
@@ -281,6 +282,10 @@ func file4(s *source, v *Volume, h *header4) (int64, error) {
 
 	if h.flags&file4Version != 0 {
 		v.disqualify("file version at offset %d", h.off)
+	}
+
+	if h.flags&^file4Known != 0 {
+		v.disqualify("file header flags 0x%04x at offset %d", h.flags, h.off)
 	}
 
 	if host == host4Unix && !fb.Dir && attr&0xf000 != 0x8000 {
