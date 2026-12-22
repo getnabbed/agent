@@ -191,7 +191,7 @@ func (c rarCase) isFixture(bin rarBin) bool {
 
 // build makes the case's set with rar in a fresh directory and returns
 // the volumes and the files that went in.
-func (c rarCase) build(t testing.TB, bin rarBin, f rarFormat) (vols, want map[string][]byte, dirs []string) {
+func (c rarCase) build(t testing.TB, bin rarBin, f rarFormat) (vols, want map[string][]byte) {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -215,7 +215,6 @@ func (c rarCase) build(t testing.TB, bin rarBin, f rarFormat) (vols, want map[st
 		switch in.size {
 		case -1:
 			err = os.MkdirAll(p, 0o755)
-			dirs = append(dirs, in.path)
 		case -2: // compressible text
 			err = os.WriteFile(p, []byte(strings.Repeat("the quick brown fox jumps over the lazy dog\n", 300)), 0o644)
 		case -3:
@@ -264,7 +263,7 @@ func (c rarCase) build(t testing.TB, bin rarBin, f rarFormat) (vols, want map[st
 		t.Fatalf("%s %v: %v\n%s", bin.label, args, err, msg)
 	}
 
-	return readDir(t, out), want, dirs
+	return readDir(t, out), want
 }
 
 func readDir(t testing.TB, dir string) map[string][]byte {
@@ -307,7 +306,7 @@ type fixtureWant struct {
 	Dirs  []string          `json:"dirs,omitempty"`
 }
 
-func (c rarCase) applies(bin rarBin, f rarFormat) bool {
+func (c rarCase) applies(f rarFormat) bool {
 	return c.only == 0 || c.only == f.format
 }
 
@@ -336,12 +335,12 @@ func TestRarMatrix(t *testing.T) {
 	for _, bin := range bins {
 		for _, f := range bin.formats {
 			for _, c := range rarCases {
-				if !c.applies(bin, f) {
+				if !c.applies(f) {
 					continue
 				}
 
 				t.Run(fmt.Sprintf("%s/%v/%s", bin.label, f.format, c.name), func(t *testing.T) {
-					vols, want, _ := c.build(t, bin, f)
+					vols, want := c.build(t, bin, f)
 					fw := fixtureWant{
 						Program:  bin.label,
 						Args:     strings.Join(append([]string{"a", "-m0", "-v" + c.volume, f.flag}, c.args...), " "),
@@ -535,8 +534,8 @@ func checkUnrar(t *testing.T, vols, want map[string][]byte) {
 // that somewhere a file ends exactly where a volume ends, and checks every
 // set on the way.
 func TestRarBoundaries(t *testing.T) {
-	if testing.Short() {
-		t.Skip("sweeps hundreds of sets")
+	if testing.Short() || os.Getenv("RARMAP_RAR_DIR") == "" {
+		t.Skip("sweeps hundreds of sets; runs with RARMAP_RAR_DIR set")
 	}
 
 	for _, bin := range rarBins(t) {
@@ -548,7 +547,7 @@ func TestRarBoundaries(t *testing.T) {
 
 				for size := 600; size < 1150; size++ {
 					c := rarCase{inputs: []input{{"a.mkv", size}, {"b.mkv", 333}}, volume: "500b"}
-					vols, want, _ := c.build(t, bin, f)
+					vols, want := c.build(t, bin, f)
 
 					m, _ := checkSet(t, vols, want, uint64(size), false)
 					if t.Failed() {

@@ -684,3 +684,44 @@ func TestLimits(t *testing.T) {
 		t.Fatalf("fixture has %d files for %d volumes", len(names), len(p.vols))
 	}
 }
+
+// TestConcurrentSplit writes every volume from its own goroutines, as the
+// engine's workers do. A mapping is read-only once resolved, so this must
+// be free of data races and give the same files.
+func TestConcurrentSplit(t *testing.T) {
+	p, m, err := resolveSet(fixture(t, "several-files-rar700-rar5"), rand.New(rand.NewPCG(1, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := newStores(m)
+	for vol, data := range p.data {
+		if err := m.Split(vol, 0, data, want.write(vol)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got := newStores(m)
+	errs := make(chan error)
+	workers := 0
+
+	for vol, data := range p.data {
+		for _, a := range articles(int64(len(data)), 100, rand.New(rand.NewPCG(uint64(vol), 2))) {
+			workers++
+
+			go func() {
+				errs <- m.Split(vol, a.Off, data[a.Off:a.End()], got.write(vol))
+			}()
+		}
+	}
+
+	for range workers {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if !got.equal(want) {
+		t.Fatal("files written concurrently differ")
+	}
+}

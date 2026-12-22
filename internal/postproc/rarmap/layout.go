@@ -27,12 +27,14 @@ type Layout struct {
 	format Format
 	vols   map[int]*Volume
 	blocks int
+	hi     int // highest volume number added, -1 for none
+	end    int // number of the set's last volume, -1 while unknown
 	err    error
 }
 
 // NewLayout returns an empty layout.
 func NewLayout() *Layout {
-	return &Layout{vols: map[int]*Volume{}}
+	return &Layout{vols: map[int]*Volume{}, hi: -1, end: -1}
 }
 
 // Add records the volume v. It fails, wrapping ErrNotEligible, if v is
@@ -74,14 +76,20 @@ func (l *Layout) add(v *Volume) error {
 		return notEligible("more than %d file blocks in the set", MaxSetBlocks)
 	}
 
-	for n, other := range l.vols {
-		if (other.Last && v.Number > n) || (v.Last && n > v.Number) || (other.Last && v.Last) {
-			return notEligible("volume %d follows the last volume", max(n, v.Number))
-		}
+	switch {
+	case l.end >= 0 && (v.Last || v.Number > l.end):
+		return notEligible("volume %d follows the last volume, %d", v.Number, l.end)
+	case v.Last && v.Number < l.hi:
+		return notEligible("volume %d follows the last volume, %d", l.hi, v.Number)
+	}
+
+	if v.Last {
+		l.end = v.Number
 	}
 
 	l.format = v.Format
 	l.blocks += len(v.Files)
+	l.hi = max(l.hi, v.Number)
 	l.vols[v.Number] = v
 
 	return nil
@@ -101,37 +109,19 @@ func (l *Layout) Len() int { return len(l.vols) }
 // Has reports whether volume number n has been added.
 func (l *Layout) Has(n int) bool { return l.vols[n] != nil }
 
-// span returns the highest volume number added and whether that volume
-// is the set's last.
-func (l *Layout) span() (hi int, last bool) {
-	hi = -1
-
-	for n, v := range l.vols {
-		if n > hi {
-			hi, last = n, v.Last
-		}
-	}
-
-	return hi, last
-}
-
 // Complete reports whether every volume of the set has been added: the
 // last volume is known and so is every number below it.
 func (l *Layout) Complete() bool {
-	hi, last := l.span()
-
-	return l.err == nil && last && len(l.vols) == hi+1
+	return l.err == nil && l.end >= 0 && len(l.vols) == l.end+1
 }
 
 // Missing lists the volume numbers below the highest one added that have
 // not been added. More volumes may follow the highest unless it is the
 // set's last, which Complete accounts for.
 func (l *Layout) Missing() []int {
-	hi, _ := l.span()
-
 	var out []int
 
-	for n := range hi {
+	for n := range l.hi {
 		if l.vols[n] == nil {
 			out = append(out, n)
 		}
@@ -196,15 +186,13 @@ type part struct {
 }
 
 func (l *Layout) resolve(partial bool) (*Mapping, error) {
-	hi, _ := l.span()
-
 	var (
 		chains []*chain
 		open   *chain
 		dirs   []string
 	)
 
-	for n := 0; n <= hi; n++ {
+	for n := 0; n <= l.hi; n++ {
 		v := l.vols[n]
 		if v == nil {
 			open = nil
@@ -224,7 +212,7 @@ func (l *Layout) resolve(partial bool) (*Mapping, error) {
 				return nil, notEligible("volume %d: %q continues past the last volume", n, fb.Name)
 			case fb.SplitBefore && n == 0:
 				return nil, notEligible("volume 0: %q continues from a volume before the first", fb.Name)
-			case open != nil && !(first && fb.SplitBefore):
+			case open != nil && (!first || !fb.SplitBefore):
 				return nil, notEligible("volume %d: %q is not continued", n, open.name)
 			case open == nil && fb.SplitBefore && l.vols[n-1] != nil:
 				return nil, notEligible("volume %d: %q continues a file volume %d did not leave open", n, fb.Name, n-1)
@@ -267,7 +255,6 @@ func (l *Layout) resolve(partial bool) (*Mapping, error) {
 
 // build turns the chains into a mapping.
 func (l *Layout) build(chains []*chain, dirs []string, partial bool) (*Mapping, error) {
-	hi, _ := l.span()
 	m := &Mapping{Version: MappingVersion, Format: l.format, Partial: partial, Dirs: dirs}
 	index := map[string]int{}
 
@@ -351,7 +338,7 @@ func (l *Layout) build(chains []*chain, dirs []string, partial bool) (*Mapping, 
 		}
 	}
 
-	m.Volumes = make([]VolumeMap, hi+1)
+	m.Volumes = make([]VolumeMap, l.hi+1)
 
 	for n := range m.Volumes {
 		vm := &m.Volumes[n]
@@ -451,7 +438,5 @@ func (vm *VolumeMap) addSidecar(off, n int64) {
 
 // String describes the layout for logs.
 func (l *Layout) String() string {
-	hi, last := l.span()
-
-	return fmt.Sprintf("rar layout: %d volumes known, highest %d, last known %v", len(l.vols), hi, last)
+	return fmt.Sprintf("rar layout: %d volumes known, highest %d, last %d", len(l.vols), l.hi, l.end)
 }

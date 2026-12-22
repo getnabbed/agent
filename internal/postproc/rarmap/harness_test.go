@@ -245,16 +245,43 @@ func checkSet(t *testing.T, vols map[string][]byte, want map[string][]byte, seed
 		ref = &extracted{files: want, dirs: m.Dirs}
 	}
 
-	// Rebuild through Split, article by article, out of order.
+	// Rebuild through Split, article by article, out of order, keeping a
+	// tally of the CRC of every piece written to a final file.
 	st := newStores(m)
+	tallies := make([]*Tally, len(m.Files))
+
+	for i := range tallies {
+		tallies[i] = m.NewTally(i)
+
+		if damaged, complete := tallies[i].Check(); complete != (m.Files[i].Size == 0) || damaged != nil {
+			t.Fatalf("empty tally of %q: damaged %v, complete %v", m.Files[i].Name, damaged, complete)
+		}
+	}
 
 	for _, vol := range rng.Perm(len(p.data)) {
 		mean := 1 + rng.IntN(max(1, len(p.data[vol])/3))
 
 		for _, a := range articles(int64(len(p.data[vol])), mean, rng) {
-			if err := m.Split(vol, a.Off, p.data[vol][a.Off:a.End()], st.write(vol)); err != nil {
+			err := m.Split(vol, a.Off, p.data[vol][a.Off:a.End()], func(file int, at int64, b []byte) error {
+				if file != Sidecar {
+					tallies[file].Add(at, int64(len(b)), crc32.ChecksumIEEE(b))
+				}
+
+				return st.write(vol)(file, at, b)
+			})
+			if err != nil {
 				t.Fatalf("split volume %d at %d: %v", vol, a.Off, err)
 			}
+		}
+	}
+
+	for i, tally := range tallies {
+		if damaged, complete := tally.Check(); !complete || damaged != nil {
+			t.Fatalf("tally of %q: damaged %v, complete %v; want nil, true", m.Files[i].Name, damaged, complete)
+		}
+
+		if len(tally.pieces) != len(m.Files[i].Extents) {
+			t.Fatalf("tally of %q kept %d pieces for %d extents", m.Files[i].Name, len(tally.pieces), len(m.Files[i].Extents))
 		}
 	}
 
@@ -307,7 +334,7 @@ func checkSet(t *testing.T, vols map[string][]byte, want map[string][]byte, seed
 	checkCheckpoint(t, m)
 	checkHeads(t, p)
 	checkPartial(t, p, m, rng)
-	checkCorruption(t, p, m, st, rng)
+	checkCorruption(t, m, st, rng)
 
 	return m, st
 }
@@ -521,7 +548,7 @@ func checkPartial(t *testing.T, p *parsed, full *Mapping, rng *rand.Rand) {
 }
 
 // checkCorruption proves CheckFile names the damaged volume.
-func checkCorruption(t *testing.T, p *parsed, m *Mapping, st *stores, rng *rand.Rand) {
+func checkCorruption(t *testing.T, m *Mapping, st *stores, rng *rand.Rand) {
 	t.Helper()
 
 	for i, f := range m.Files {
@@ -548,6 +575,25 @@ func checkCorruption(t *testing.T, p *parsed, m *Mapping, st *stores, rng *rand.
 
 		if f.Extents[len(f.Extents)-1].Volume != want && len(damaged) != 1 {
 			t.Fatalf("CheckFile(%q) = %v, want only volume %d", f.Name, damaged, want)
+		}
+
+		// The tally, fed the same damaged bytes, must say the same.
+		tally := m.NewTally(i)
+		for _, e := range f.Extents {
+			for _, a := range articles(e.Len, 1+int(e.Len/2), rng) {
+				tally.Add(e.FileOff+a.Off, a.Len, crc32.ChecksumIEEE(data[e.FileOff+a.Off:e.FileOff+a.End()]))
+			}
+		}
+
+		if got, complete := tally.Check(); !complete || !slices.Equal(got, damaged) {
+			t.Fatalf("tally of damaged %q = %v, complete %v; CheckFile says %v", f.Name, got, complete, damaged)
+		}
+
+		// Writing a piece twice spoils it.
+		tally.Add(at, 1, 0)
+
+		if _, complete := tally.Check(); complete {
+			t.Fatalf("tally of %q still complete after an overlapping piece", f.Name)
 		}
 	}
 }
