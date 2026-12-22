@@ -530,3 +530,61 @@ func checkUnrar(t *testing.T, vols, want map[string][]byte) {
 		}
 	}
 }
+
+// TestRarBoundaries sweeps file sizes across a whole volume's worth, so
+// that somewhere a file ends exactly where a volume ends, and checks every
+// set on the way.
+func TestRarBoundaries(t *testing.T) {
+	if testing.Short() {
+		t.Skip("sweeps hundreds of sets")
+	}
+
+	for _, bin := range rarBins(t) {
+		for _, f := range bin.formats {
+			t.Run(fmt.Sprintf("%s/%v", bin.label, f.format), func(t *testing.T) {
+				t.Parallel()
+
+				exact, empty := 0, 0
+
+				for size := 600; size < 1150; size++ {
+					c := rarCase{inputs: []input{{"a.mkv", size}, {"b.mkv", 333}}, volume: "500b"}
+					vols, want, _ := c.build(t, bin, f)
+
+					m, _ := checkSet(t, vols, want, uint64(size), false)
+					if t.Failed() {
+						t.Fatalf("size %d failed", size)
+					}
+
+					p, err := parseSet(vols)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					for n, v := range p.vols {
+						// A file that ends with its volume shows in one of
+						// two ways. RAR 4 writers leave the volume's last
+						// block uncontinued. RAR 5 writers start the next
+						// file there anyway, with an empty first part.
+						if k := len(v.Files); n < len(p.vols)-1 && k > 0 && !v.Files[k-1].SplitAfter {
+							exact++
+						}
+
+						for _, fb := range v.Files {
+							if (fb.SplitBefore || fb.SplitAfter) && fb.PackedSize == 0 {
+								empty++
+							}
+						}
+					}
+
+					_ = m
+				}
+
+				t.Logf("%d volumes ended exactly with a file, %d split files had an empty part", exact, empty)
+
+				if exact+empty == 0 {
+					t.Fatal("the sweep never put a file's end on a volume's end")
+				}
+			})
+		}
+	}
+}
