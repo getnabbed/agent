@@ -41,9 +41,10 @@ type task struct {
 // driver holds one connection and keeps up to the pool's pipeline depth of
 // requests in flight on it, reading the replies in the order it asked. An
 // article belongs to exactly one place at a time: the work list, one
-// provider's queue, or one connection's requests in flight. It leaves the
-// last only by being written, by moving to the next provider, or, when the
-// connection fails before its reply is complete, by going back on the
+// provider's queue, or one driver, as a request in flight on its
+// connection or as the one to ask for first on its next. It leaves a
+// driver only by being written, by moving to the next provider, or, when
+// the connection fails before its reply is complete, by going back on the
 // queue. So no article is lost and none is written twice.
 type sched struct {
 	d     *download
@@ -216,7 +217,11 @@ func (s *sched) driver(i int) {
 
 	pl := s.d.route[i]
 
-	for s.stay(i) {
+	// again is the article whose reply was due when the last connection
+	// failed. The driver keeps it and asks for it first on the next one.
+	var again *task
+
+	for again != nil || s.stay(i) {
 		s.getting[i].Add(1)
 		c, err := pl.get(s.wait)
 		s.getting[i].Add(-1)
@@ -229,7 +234,12 @@ func (s *sched) driver(i int) {
 		if err != nil {
 			// The provider cannot be used now. One article moves on, as if
 			// it had asked for the connection itself; the next asks again.
-			if t := s.take(i); t != nil {
+			t := again
+			if again = nil; t == nil {
+				t = s.take(i)
+			}
+
+			if t != nil {
 				s.failed(t, pl, err)
 			}
 
@@ -248,7 +258,9 @@ func (s *sched) driver(i int) {
 			return
 		}
 
-		reuse, yield := s.pipeline(pl, i, c)
+		var reuse, yield bool
+
+		reuse, yield, again = s.pipeline(pl, i, c, again)
 
 		release()
 
@@ -260,12 +272,13 @@ func (s *sched) driver(i int) {
 	}
 }
 
-// pipeline fetches provider i's articles on c: it keeps up to the pool's
-// depth of requests in flight and reads their replies in order, until no
-// article is waiting, the connection fails, or another download should
-// have the connection. reuse reports whether c is still usable; yield,
-// that it was given up for another download.
-func (s *sched) pipeline(pl *pool, i int, c *conn) (reuse, yield bool) {
+// pipeline fetches provider i's articles on c, first before any other:
+// it keeps up to the pool's depth of requests in flight and reads their
+// replies in order, until no article is waiting, the connection fails, or
+// another download should have the connection. reuse reports whether c is
+// still usable; yield, that it was given up for another download; again
+// is the article to ask for first on the driver's next connection.
+func (s *sched) pipeline(pl *pool, i int, c *conn, first *task) (reuse, yield bool, again *task) {
 	// Closing the socket unblocks a read stuck on a cancelled run.
 	stop := context.AfterFunc(s.ctx, func() { _ = c.nc.Close() })
 	defer func() { reuse = stop() && reuse }()
@@ -279,7 +292,7 @@ func (s *sched) pipeline(pl *pool, i int, c *conn) (reuse, yield bool) {
 		// A run that has ended asks for nothing more, not even while its
 		// connections are still being closed.
 		if s.ctx.Err() != nil {
-			return false, false
+			return false, false, nil
 		}
 
 		depth, probeWait := pl.pipeDepth(c)
@@ -299,7 +312,11 @@ func (s *sched) pipeline(pl *pool, i int, c *conn) (reuse, yield bool) {
 		sent := false
 
 		for len(flight) < depth {
-			t := s.take(i)
+			t := first
+			if first = nil; t == nil {
+				t = s.take(i)
+			}
+
 			if t == nil {
 				break
 			}
@@ -311,7 +328,7 @@ func (s *sched) pipeline(pl *pool, i int, c *conn) (reuse, yield bool) {
 		}
 
 		if len(flight) == 0 {
-			return true, yield
+			return true, yield, nil
 		}
 
 		var err error
@@ -351,12 +368,11 @@ func (s *sched) pipeline(pl *pool, i int, c *conn) (reuse, yield bool) {
 			s.failed(t, pl, err)
 		case errors.As(err, &de):
 			s.fatal(engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "write: %v", de.err))
-			return false, false
+			return false, false, nil
 		case s.ctx.Err() != nil:
-			return false, false
+			return false, false, nil
 		default:
-			s.broken(pl, i, c, flight, replies, err)
-			return false, false
+			return false, false, s.broken(pl, i, c, flight, replies, err)
 		}
 
 		flight = flight[1:]
@@ -383,7 +399,13 @@ func (s *sched) contended(pl *pool, i int) bool {
 // round for ever. An idle connection that fails on first use is the
 // exception: the provider most likely closed it in the meantime, which
 // says nothing about the article, and each such connection fails once.
-func (s *sched) broken(pl *pool, i int, c *conn, flight []*task, replies int, err error) {
+//
+// The oldest article is returned, unless it moved on, for the driver to
+// ask for first on its next connection. On the queue it could become the
+// request at which another worn connection fails, and so use up its
+// attempts on a provider that ends connections after so many commands
+// without ever being the cause. The others go back on the queue.
+func (s *sched) broken(pl *pool, i int, c *conn, flight []*task, replies int, err error) *task {
 	head := flight[0]
 	stale := c.reused && replies == 0
 
@@ -398,13 +420,16 @@ func (s *sched) broken(pl *pool, i int, c *conn, flight []*task, replies int, er
 		head.attempts++
 	}
 
-	if head.attempts >= segmentAttempts {
-		flight = flight[1:]
+	s.requeue(i, flight[1:])
 
+	if head.attempts >= segmentAttempts {
 		s.failed(head, pl, err)
+		return nil
 	}
 
-	s.requeue(i, flight)
+	head.ahead = false
+
+	return head
 }
 
 // wrote finishes an article that pl supplied.

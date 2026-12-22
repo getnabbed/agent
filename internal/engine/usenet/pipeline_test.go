@@ -618,7 +618,7 @@ func TestPipelineProviderErrorsAfterSeveralCommands(t *testing.T) {
 			s := newFakeNNTP(t, "", "")
 			s.errAfter = 5
 
-			job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(80_000)}, 2_000, nil)
+			job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(400_000)}, 2_000, nil)
 
 			res, err := pipeEngine(t, 0, piped(s, 2, depth)).Download(context.Background(), job, nil)
 			if err != nil {
@@ -627,6 +627,59 @@ func TestPipelineProviderErrorsAfterSeveralCommands(t *testing.T) {
 
 			checkOnce(t, job, res, files)
 		})
+	}
+}
+
+// The article whose reply was due when a connection failed stays with the
+// driver, to be asked for first on its next connection, and only it is
+// charged. The others go back on the queue in their order.
+func TestBrokenConnectionKeepsTheArticleThatWasDue(t *testing.T) {
+	srv := newFakeNNTP(t, "", "")
+	e := pipeEngine(t, 0, piped(srv, 1, 4), piped(srv, 1, 4))
+	route := e.route("")
+
+	// closed keeps the scheduler from starting drivers for what is queued.
+	s := &sched{d: &download{e: e, route: route}, queue: make([][]*task, len(route)), drivers: make([]int, len(route)), closed: true}
+
+	flight := []*task{
+		{it: workItem{segment: Segment{MessageID: partID(1)}}},
+		{it: workItem{segment: Segment{MessageID: partID(2)}}, ahead: true},
+		{it: workItem{segment: Segment{MessageID: partID(3)}}, ahead: true},
+	}
+	lost := errors.New("connection lost")
+
+	again := s.broken(route[0], 0, &conn{}, flight, 0, lost)
+	if again != flight[0] || again.attempts != 1 {
+		t.Fatalf("got %+v kept, want the oldest article with one attempt used", again)
+	}
+
+	if q := s.queue[0]; len(q) != 2 || q[0] != flight[1] || q[1] != flight[2] || q[0].attempts+q[1].attempts != 0 || q[0].ahead || q[1].ahead {
+		t.Fatalf("got queue %+v, want the two articles behind it, in order and with no attempt used", q)
+	}
+
+	// An idle connection that fails on its first use is held against
+	// nothing.
+	if again = s.broken(route[0], 0, &conn{reused: true}, []*task{again}, 0, lost); again != flight[0] || again.attempts != 1 {
+		t.Fatalf("got %+v kept after a stale connection, want the article with still one attempt used", again)
+	}
+
+	for n := 2; n < segmentAttempts; n++ {
+		if again = s.broken(route[0], 0, &conn{}, []*task{again}, 0, lost); again != flight[0] || again.attempts != n {
+			t.Fatalf("got %+v kept, want the article with %d attempts used", again, n)
+		}
+	}
+
+	// The last attempt moves it to the next provider.
+	if again = s.broken(route[0], 0, &conn{}, []*task{again}, 0, lost); again != nil {
+		t.Fatalf("got %+v kept after %d attempts, want none", again, segmentAttempts)
+	}
+
+	if q := s.queue[1]; len(q) != 1 || q[0] != flight[0] || q[0].at != 1 || q[0].attempts != 0 {
+		t.Fatalf("got next provider's queue %+v, want the article that used up its attempts", q)
+	}
+
+	if len(s.queue[0]) != 2 {
+		t.Fatalf("got %d articles queued for the first provider, want the same 2", len(s.queue[0]))
 	}
 }
 

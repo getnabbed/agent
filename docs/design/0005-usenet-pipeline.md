@@ -208,7 +208,9 @@ much damage PAR2 can repair, and that comes from parsing the index file.
   - *A failed connection.* Every request without a complete reply is
     asked again, and only those. The error counts against the oldest one
     only, the article whose reply was due: after three it moves to the
-    next provider. A 430, or a damaged article, moves that article on
+    next provider. That article is asked for first on the next
+    connection, so a provider that ends connections after so many
+    commands cannot use up an article's three tries. A 430, or a damaged article, moves that article on
     and leaves the requests around it alone. An idle connection that
     fails on first use was most likely closed by the provider and counts
     against nothing.

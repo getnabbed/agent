@@ -84,6 +84,9 @@ type fakeNNTP struct {
 	requests map[string]int
 	served   map[string]int
 	order    []string
+	// replying is held shared while a reply is written and counted, so
+	// counts can wait for the replies a client has already read in full.
+	replying sync.RWMutex
 	// conns holds the connections being served.
 	conns map[net.Conn]struct{}
 	// ahead is the most commands seen waiting behind the one being
@@ -158,6 +161,10 @@ func (s *fakeNNTP) inject(id string, faults ...fault) {
 // counts returns how often id was asked for and how often it was served
 // in full.
 func (s *fakeNNTP) counts(id string) (requests, served int) {
+	// A client can have read a whole reply before its handler counts it.
+	s.replying.Lock()
+	defer s.replying.Unlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -403,11 +410,15 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 				_, _ = tp.W.WriteString("222 0 " + arg + "\r\n")
 				_, _ = tp.W.Write(body)
 
+				s.replying.RLock()
+
 				if err := tp.W.Flush(); err == nil {
 					s.mu.Lock()
 					s.served[id]++
 					s.mu.Unlock()
 				}
+
+				s.replying.RUnlock()
 			}
 		case "QUIT":
 			_ = tp.PrintfLine("205 bye")
