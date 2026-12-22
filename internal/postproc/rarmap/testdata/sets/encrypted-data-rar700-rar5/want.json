@@ -1,0 +1,6 @@
+{
+  "program": "rar700",
+  "args": "a -m0 -v700b  -psecret",
+  "eligible": false,
+  "reason": "\"movie.mkv\" is encrypted"
+}

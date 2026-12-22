@@ -1,0 +1,6 @@
+{
+  "program": "rar420",
+  "args": "a -m0 -v700b  -hpsecret",
+  "eligible": false,
+  "reason": "encrypted headers"
+}

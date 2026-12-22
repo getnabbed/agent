@@ -1,0 +1,6 @@
+{
+  "program": "rar700",
+  "args": "a -m0 -v700b  -htb",
+  "eligible": false,
+  "reason": "\"a.mkv\" carries no CRC32 to check the result against"
+}
