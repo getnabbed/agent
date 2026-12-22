@@ -727,14 +727,14 @@ func TestFailedMoveAcrossFileSystemsKeepsTheDownload(t *testing.T) {
 		wantFile(t, src, data)
 	})
 
-	// The disk takes no more than the first 12 MiB, from any rung.
+	// The disk takes no more than a chunk and a half, from any rung.
 	for _, name := range []string{rungSendfile, rungReadWrite} {
 		t.Run("write fails partway by "+name, func(t *testing.T) {
 			forceRung(t, name)
 
 			p, media, src, data := acrossSetup(t, 3*kernelChunk, true)
 
-			limitFileSize(t, 12<<20)
+			limitFileSize(t, kernelChunk+kernelChunk/2)
 
 			_, err := p.Place(context.Background(), Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: pb.ImportMode_IMPORT_MODE_MOVE})
 			if !errors.Is(err, unix.EFBIG) {
@@ -799,7 +799,7 @@ func limitFileSize(t *testing.T, n uint64) {
 
 // A kernel copy checks for cancellation between chunks, so a cancelled
 // import stops within one chunk however slow the disk. Here each chunk
-// takes 50 ms, a disk writing 160 MB/s.
+// takes 50 ms, a disk writing 80 MB/s.
 func TestCancelStopsAKernelCopyWithinAChunk(t *testing.T) {
 	for _, name := range []string{rungCopyFileRange, rungSendfile} {
 		t.Run(name, func(t *testing.T) {

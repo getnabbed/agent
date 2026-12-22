@@ -31,8 +31,9 @@ const (
 	copyBufSize = 1 << 20
 	// kernelChunk is how much one kernel copy call is asked to move. The
 	// call cannot be interrupted, so the chunk bounds how long a cancelled
-	// import keeps going: under a second at 10 MB/s.
-	kernelChunk = 8 << 20
+	// import keeps copying: under half a second at 10 MB/s. Chunks from
+	// 1 MiB to 128 MiB measured alike.
+	kernelChunk = 4 << 20
 )
 
 // Names of the rungs every platform has, as copyFile reports them.

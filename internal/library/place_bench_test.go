@@ -103,9 +103,92 @@ func BenchmarkPlaceCopy(b *testing.B) {
 	b.ReportMetric(cpu.Seconds()/float64(b.N), "cpu-s")
 }
 
+// TestPlaceCancelLatency measures how long a COPY placement between the
+// two benchmark folders keeps going after it is cancelled, partway through
+// the file. It takes the same variables as BenchmarkPlaceCopy and fails if
+// a cancelled copy takes more than a second to stop or leaves anything.
+func TestPlaceCancelLatency(t *testing.T) {
+	srcDir, dstDir := os.Getenv("NABBED_PLACE_BENCH_SRC"), os.Getenv("NABBED_PLACE_BENCH_DST")
+	if srcDir == "" || dstDir == "" {
+		t.Skip("set NABBED_PLACE_BENCH_SRC and NABBED_PLACE_BENCH_DST")
+	}
+
+	size := int64(4 << 30)
+	if s := os.Getenv("NABBED_PLACE_BENCH_SIZE"); s != "" {
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		size = n
+	}
+
+	src := benchSource(t, srcDir, size)
+
+	media := filepath.Join(dstDir, "nabbed-place-cancel")
+	if err := os.MkdirAll(media, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.RemoveAll(media) })
+
+	pol, _, err := NewPolicy([]string{media}, 0o644, 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var worst time.Duration
+
+	for _, after := range []time.Duration{50 * time.Millisecond, 200 * time.Millisecond, 500 * time.Millisecond, time.Second} {
+		if os.Getenv("NABBED_PLACE_BENCH_COLD") == "1" {
+			evict(t, src)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+
+		var cancelled time.Time
+
+		timer := time.AfterFunc(after, func() {
+			cancelled = time.Now()
+
+			cancel()
+		})
+
+		_, err := pol.Place(ctx, Placement{Src: src, Root: media, Rel: "cancel.mkv", Mode: pb.ImportMode_IMPORT_MODE_COPY})
+		returned := time.Now()
+
+		if timer.Stop() {
+			cancel()
+
+			t.Logf("the copy finished before %v; nothing to cancel", after)
+
+			_ = os.Remove(filepath.Join(media, "cancel.mkv"))
+
+			continue
+		}
+
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled after %v: got %v, want context.Canceled", after, err)
+		}
+
+		took := returned.Sub(cancelled)
+		worst = max(worst, took)
+
+		t.Logf("cancelled after %v: stopped %v later", after, took.Round(time.Millisecond))
+
+		if ents, _ := os.ReadDir(media); len(ents) != 0 {
+			t.Fatalf("cancelled after %v: got %d files left in the library", after, len(ents))
+		}
+	}
+
+	if worst > time.Second {
+		t.Fatalf("got %v to stop a cancelled copy, want under a second", worst)
+	}
+}
+
 // benchSource returns a file of size incompressible bytes in dir, made once
 // and reused by later runs.
-func benchSource(b *testing.B, dir string, size int64) string {
+func benchSource(b testing.TB, dir string, size int64) string {
 	b.Helper()
 
 	src := filepath.Join(dir, "nabbed-place-bench-"+strconv.FormatInt(size, 10)+".bin")
@@ -136,7 +219,7 @@ func benchSource(b *testing.B, dir string, size int64) string {
 
 // evict drops name's pages from the page cache, so the next read comes from
 // the disk. It affects no other file.
-func evict(b *testing.B, name string) {
+func evict(b testing.TB, name string) {
 	b.Helper()
 
 	f, err := os.Open(name)
