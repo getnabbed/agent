@@ -1,0 +1,178 @@
+package agentrun_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"log/slog"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/getnabbed/agent/bench/agentrun"
+	"github.com/getnabbed/agent/bench/gen"
+	"github.com/getnabbed/agent/bench/nntpd"
+)
+
+// TestPipelineOnGeneratedReleases generates a small release of each kind
+// with the real rar and par2 programs, serves it, and runs the agent's
+// whole pipeline on it: download, verify, repair, extract and import. The
+// imported file must be the payload, byte for byte.
+func TestPipelineOnGeneratedReleases(t *testing.T) {
+	for _, tool := range []string{"rar", "par2"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed; it is needed to generate releases", tool)
+		}
+	}
+
+	root := t.TempDir()
+	quiet := slog.New(slog.DiscardHandler)
+
+	cases := []struct {
+		name string
+		kind gen.Kind
+		// stages are stage names the report must list.
+		stages []string
+	}{
+		{"clean", gen.KindClean, []string{"download", "verify", "extract", "place"}},
+		{"repair", gen.KindRepair, []string{"download", "verify", "repair_fetch", "repair", "extract", "place"}},
+		{"obfuscated", gen.KindObfuscated, []string{"download", "verify", "extract", "place"}},
+	}
+
+	manifests := map[string]*gen.Manifest{}
+
+	for i, c := range cases {
+		m, err := gen.Generate(context.Background(), gen.Options{
+			Out: root, Name: c.name, Kind: c.kind, Size: 3<<20 + 12345, Seed: uint64(i) + 1,
+			VolumeBytes: 1 << 20, ArticleBytes: 64 << 10, Log: quiet,
+		})
+		if err != nil {
+			t.Fatalf("generate %s: %v", c.name, err)
+		}
+
+		manifests[c.name] = m
+	}
+
+	if m := manifests["repair"]; m.Posted.Dropped < 1 || m.Posted.Dropped > m.RecoveryBlocks/2 {
+		t.Fatalf("repair release withholds %d articles with %d recovery blocks", m.Posted.Dropped, m.RecoveryBlocks)
+	}
+
+	for posted, real := range manifests["obfuscated"].Names {
+		if filepath.Ext(real) == ".rar" && (filepath.Ext(posted) != "" || len(posted) != 32) {
+			t.Fatalf("obfuscated release posts %s as %q, want 32 hex digits with no extension", real, posted)
+		}
+	}
+
+	srv, err := nntpd.New(nntpd.Config{Dir: root, User: "bench", Pass: "bench", Log: quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = srv.Close() }()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go func() { _ = srv.Serve(ln) }()
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := manifests[c.name]
+			work := t.TempDir()
+			lib := filepath.Join(work, "library")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+
+			rep, err := agentrun.Run(ctx, agentrun.Options{
+				NZB: m.Posted.NZB, Title: c.name,
+				Providers: "nntp://bench:bench@" + ln.Addr().String() + "?connections=8",
+				WorkDir:   filepath.Join(work, "agent"), LibraryDir: lib,
+			})
+			if err != nil {
+				t.Fatalf("run: %v (report %+v)", err, rep)
+			}
+
+			if rep.State != "DONE" || len(rep.Files) != 1 {
+				t.Fatalf("got state %s and %d imported files, want DONE and 1", rep.State, len(rep.Files))
+			}
+
+			if int(rep.MissingArticles) != m.Posted.Dropped {
+				t.Fatalf("got %d missing articles, want %d", rep.MissingArticles, m.Posted.Dropped)
+			}
+
+			raw, err := os.ReadFile(filepath.Join(lib, filepath.FromSlash(rep.Files[0].Path)))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			sum := sha256.Sum256(raw)
+			if got, want := hex.EncodeToString(sum[:]), m.Expected[c.name+".mkv"]; got != want {
+				t.Fatalf("imported file has SHA-256 %s, want %s", got, want)
+			}
+
+			var names []string
+
+			total := 0.0
+
+			for _, s := range rep.Stages {
+				names = append(names, s.Name)
+				total += s.Seconds
+			}
+
+			for _, want := range c.stages {
+				if !slices.Contains(names, want) {
+					t.Fatalf("got stages %v, want %s among them", names, want)
+				}
+			}
+
+			if diff := total - rep.Seconds; diff > 0.01 || diff < -0.01 {
+				t.Fatalf("stages add up to %.3fs, the run took %.3fs", total, rep.Seconds)
+			}
+		})
+	}
+}
+
+// TestGenerateIsReproducible checks that a seed gives the same NZB and
+// expected output every time.
+func TestGenerateIsReproducible(t *testing.T) {
+	for _, tool := range []string{"rar", "par2"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed; it is needed to generate releases", tool)
+		}
+	}
+
+	var sums [2][3]string
+
+	for i := range sums {
+		root := t.TempDir()
+
+		m, err := gen.Generate(context.Background(), gen.Options{
+			Out: root, Name: "same", Kind: gen.KindRepair, Size: 2 << 20, Seed: 42,
+			VolumeBytes: 1 << 20, ArticleBytes: 64 << 10, Log: slog.New(slog.DiscardHandler),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for j, name := range []string{m.Posted.NZB, filepath.Join(root, "same", "articles.pack"), filepath.Join(root, "same", "expected.sha256")} {
+			raw, err := os.ReadFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			sum := sha256.Sum256(raw)
+			sums[i][j] = hex.EncodeToString(sum[:])
+		}
+	}
+
+	if sums[0] != sums[1] {
+		t.Fatalf("two runs with one seed differ:\n%v\n%v", sums[0], sums[1])
+	}
+}

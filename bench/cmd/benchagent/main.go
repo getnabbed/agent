@@ -1,0 +1,102 @@
+// Command benchagent runs the agent's download pipeline once, headless,
+// on one NZB, and prints a JSON report. benchrun starts it as a child so
+// that its CPU time and memory are the agent's alone. See bench/README.md.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"runtime"
+	"runtime/pprof"
+	"syscall"
+
+	"github.com/getnabbed/agent/bench/agentrun"
+)
+
+func main() { os.Exit(run()) }
+
+func run() int {
+	var (
+		o          agentrun.Options
+		cpuProfile string
+		memProfile string
+		logLevel   string
+		procs      int
+	)
+
+	flag.StringVar(&o.NZB, "nzb", "", "NZB file to download")
+	flag.StringVar(&o.Title, "title", "", "release title")
+	flag.StringVar(&o.Providers, "providers", os.Getenv("NABBED_NNTP"), "usenet providers as the agent's NABBED_NNTP takes them")
+	flag.BoolVar(&o.TLSInsecure, "tls-insecure", false, "accept the bench server's self-signed certificate")
+	flag.StringVar(&o.WorkDir, "work", "", "empty directory for the agent's state and downloads")
+	flag.StringVar(&o.LibraryDir, "library", "", "library root to import into")
+	flag.StringVar(&cpuProfile, "cpuprofile", "", "write a CPU profile here")
+	flag.StringVar(&memProfile, "memprofile", "", "write a heap profile here when the run ends")
+	flag.StringVar(&logLevel, "log-level", "warn", "debug, info, warn or error; logs go to stderr")
+	flag.IntVar(&procs, "procs", 0, "GOMAXPROCS; 0 keeps the default")
+	flag.Parse()
+
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(logLevel)); err != nil {
+		fmt.Fprintln(os.Stderr, "bad -log-level:", err)
+		return 2
+	}
+
+	o.Handler = slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})
+
+	if o.NZB == "" || o.WorkDir == "" || o.LibraryDir == "" || o.Providers == "" {
+		fmt.Fprintln(os.Stderr, "-nzb, -work, -library and -providers are required")
+		return 2
+	}
+
+	if procs > 0 {
+		runtime.GOMAXPROCS(procs)
+	}
+
+	if cpuProfile != "" {
+		f, err := os.Create(cpuProfile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "cpu profile:", err)
+			return 1
+		}
+
+		defer func() { _ = f.Close() }()
+
+		if err := pprof.StartCPUProfile(f); err != nil {
+			fmt.Fprintln(os.Stderr, "cpu profile:", err)
+			return 1
+		}
+
+		defer pprof.StopCPUProfile()
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	rep, err := agentrun.Run(ctx, o)
+
+	if memProfile != "" {
+		if f, ferr := os.Create(memProfile); ferr == nil {
+			_ = pprof.WriteHeapProfile(f)
+			_ = f.Close()
+		}
+	}
+
+	if rep != nil {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rep)
+	}
+
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "benchagent:", err)
+		return 1
+	}
+
+	return 0
+}
