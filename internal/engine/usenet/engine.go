@@ -87,6 +87,7 @@ func New(log *slog.Logger) *Engine {
 		log:        log.With("engine", "usenet"),
 		transfers:  make(chan struct{}, maxTransfers),
 		singlePass: os.Getenv(writeOnceEnv) != "0",
+		writeOnce:  os.Getenv(writeOnceEnv) != "0",
 		stop:       make(chan struct{}),
 		stopped:    make(chan struct{}),
 	}
@@ -573,6 +574,11 @@ func (d *download) run(ctx context.Context, progress func(engine.Progress)) (*en
 	}
 
 	d.fetchAll(ctx, cancel, work)
+
+	// Every article is written; what is left of hashing them is short.
+	if d.hasher != nil {
+		d.hasher.Wait()
+	}
 
 	close(stop)
 	bg.Wait()

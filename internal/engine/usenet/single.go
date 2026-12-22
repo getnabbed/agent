@@ -54,6 +54,10 @@ const (
 	// maxProofs bounds the finished downloads whose proof is kept for
 	// assembly, which normally takes it at once.
 	maxProofs = 8
+	// maxDirectFiles bounds the files of a RAR set written once: each
+	// stays open until the download ends. A release is one or a few
+	// large files; a set of thousands is extracted the ordinary way.
+	maxDirectFiles = 64
 )
 
 // span is where one probed article went in its file.
@@ -396,11 +400,11 @@ func (p *probe) classifyFile(i int) []workItem {
 	return nil
 }
 
-// covering returns the articles of file i that hold the range a parse
-// asked for, taking every article but the last to be as long as the
-// first, as posts are made. It reports false when one of them is not in
-// the NZB, or was asked for already: then it is missing, or it was not
-// where that rule put it.
+// covering returns the articles of file i, not asked for yet, that hold
+// the range a parse asked for, taking every article but the last to be as
+// long as the first, as posts are made. It reports false when one of them
+// is not in the NZB, or when all were asked for already: then one is
+// missing, or it was not where that rule put it.
 func (p *probe) covering(i int, need *rarmap.NeedError, partLen int64) ([]workItem, bool) {
 	if partLen <= 0 || need.Len <= 0 {
 		return nil, false
@@ -412,14 +416,16 @@ func (p *probe) covering(i int, need *rarmap.NeedError, partLen int64) ([]workIt
 
 	for k := need.Off / partLen; k <= (need.Off+need.Len-1)/partLen; k++ {
 		s := slices.IndexFunc(f.Segments, func(seg Segment) bool { return int64(seg.Number) == k+1 })
-		if s < 0 || p.asked[[2]int{i, s}] {
+		if s < 0 {
 			return nil, false
 		}
 
 		segs = append(segs, s)
 	}
 
-	return p.ask(i, segs...), true
+	more := p.ask(i, segs...)
+
+	return more, len(more) > 0
 }
 
 // sliceSize returns the slice size of the release's recovery set from the
@@ -565,6 +571,10 @@ func (p *probe) startDirect() {
 		p.refuse("%d files for %d volumes", len(p.volFile), len(m.Volumes))
 	}
 
+	if p.refused == "" && len(m.Files) > maxDirectFiles {
+		p.refuse("the set holds %d files, more than the %d kept open at once", len(m.Files), maxDirectFiles)
+	}
+
 	if p.refused != "" {
 		d.e.log.Info("rar set takes the ordinary path", "reason", p.refused)
 		return
@@ -593,7 +603,10 @@ func (p *probe) startHasher(sliceSize int64) {
 		return
 	}
 
+	// The goroutines that write are the ones that read the connections:
+	// they must not stop to hash a file's backlog.
 	d.hasher = par2.NewHasher(sliceSize, 0)
+	d.hasher.Detach()
 	d.feeds = make([]*par2.FileHasher, len(d.nzb.Files))
 	d.partLen = make([]int64, len(d.nzb.Files))
 

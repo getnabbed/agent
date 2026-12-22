@@ -41,9 +41,28 @@ type Hasher struct {
 	held      atomic.Int64
 	spare     sync.Pool
 
+	// detached makes Wrote leave held pieces to a goroutine; see Detach.
+	detached atomic.Bool
+	wg       sync.WaitGroup
+
 	mu    sync.Mutex
 	files map[string]*FileHasher
 }
+
+// Detach makes Wrote return as soon as it has hashed its own piece. The
+// held pieces that follow it are then hashed by a goroutine of the Hasher,
+// one per file at most, instead of by the caller. A downloader needs this
+// when the goroutine that calls Wrote is the one that reads a connection:
+// while it works through one file's backlog, the pieces other files wait
+// for sit unread behind it.
+//
+// After Detach, call Wait once the last piece has been handed over and
+// before Verify: a file still being hashed is read by Verify in full.
+func (h *Hasher) Detach() { h.detached.Store(true) }
+
+// Wait returns once every piece handed to the Hasher so far is hashed or
+// held behind a gap. It must not run alongside Wrote or Stored.
+func (h *Hasher) Wait() { h.wg.Wait() }
 
 // NewHasher returns a Hasher for files of a recovery set with the given
 // slice size (Set.SliceSize). It holds up to buffer bytes of pieces that
@@ -220,6 +239,25 @@ func (f *FileHasher) Wrote(off int64, p []byte) {
 	f.st.absorb(p, len(p), f.h.sliceSize, false)
 
 	f.mu.Lock()
+
+	// The pieces that follow on: here, or handed over with the file still
+	// marked busy.
+	if f.h.detached.Load() && len(f.pending) > 0 && f.pending[0].off == f.next {
+		f.h.wg.Add(1)
+		f.mu.Unlock()
+
+		go func() {
+			defer f.h.wg.Done()
+
+			f.mu.Lock()
+			f.drain()
+			f.busy = false
+			f.mu.Unlock()
+		}()
+
+		return
+	}
+
 	f.drain()
 	f.busy = false
 	f.mu.Unlock()

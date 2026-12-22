@@ -185,6 +185,107 @@ Extraction needs free space for a second copy of the release until clean-up
 runs. Deleting each RAR volume as soon as it has been read would avoid
 that, but it would make a failed extraction impossible to retry.
 
+### The single pass
+
+The stages above describe what is proven and in which order. For the
+common release they no longer run as separate passes over the data: a
+download that starts from nothing does the work of stages 2 to 5 while it
+writes, and assembly finds it done. `NABBED_USENET_WRITE_ONCE=0` turns all
+of it off and the stages run one after another as described; the tests run
+every case both ways and compare what comes out byte for byte
+(`internal/engine/usenet/once_test.go`).
+
+**The probe.** The download first fetches the first and the last article
+of every file. What they hold decides how the file is handled, whatever it
+is called:
+
+- A PAR2 file is known by its packet magic (`par2.Sniff`). One that
+  carries recovery slices is deferred like a volume named
+  `.volNN+MM.par2`; its block count, which its name does not give, is
+  estimated from its size (`Result.DeferredBlocks`). An index is fetched
+  in full at once. Assembly tells PAR2 files by content too, so a release
+  posted with every name obfuscated verifies, repairs and imports.
+- A RAR volume's headers are parsed (`internal/postproc/rarmap`). They sit
+  at both ends of a volume; when they reach further, the articles that
+  hold them are fetched next, for up to eight rounds.
+
+Probed articles are written to their files like any other, so the probe
+holds nothing in memory beyond the few articles it is parsing.
+
+**Hashing while writing.** The index gives the slice size, so every other
+file is fed to a `par2.Hasher` as its articles are written. MD5 runs in
+file order: an article ahead of its turn is copied into a 32 MiB buffer
+shared by all files, and beyond that it is read back from the file when
+its turn comes, so memory stays bounded however far hashing falls behind.
+Hashing a file's backlog runs on a goroutine of its own, never on one
+that reads a connection. Verification then continues from where the
+hashing got to: a complete file is not read at all, a file with a missing
+article is read from the gap on. What that proves is what reading proves,
+about the bytes handed to the file system rather than the bytes read back
+from it (see `par2.Hasher`).
+
+**Writing a stored RAR set once.** A stored file inside a RAR set is the
+volumes' payload laid end to end. When every volume's headers parse and
+`rarmap` resolves them into one complete mapping, each decoded article of
+a volume is split by that mapping: payload bytes go straight to their
+place in the file they belong to (`direct/f0`, `f1`, … in the work
+directory), the few bytes that are not payload to `direct/sidecar`. No
+volume file is written and nothing is extracted. The hasher is fed the
+same volume bytes, and the CRC32 of what goes into each file is tallied
+against the checksums in the RAR headers (`rarmap.Tally`).
+
+Assembly sees every volume, byte for byte, through
+`rarmap.VirtualVolume`:
+
+- PAR2 verifies the volumes, from the download's hashing or by reading
+  them, and repairs them in place (`par2.RepairOptions.Open`): a rebuilt
+  slice lands in the final file at its mapped place, and repair checks the
+  MD5 of every volume it rebuilt.
+- The RAR checksums of the files are checked too: from the tally when it
+  covers every byte, and by reading the files after a repair or a resume.
+  This is what extraction proves, and for a release without PAR2 files it
+  is the only proof.
+- The archive reader walks the headers, as extraction does, and each entry
+  goes through the same entry count, output budget and name sanitising:
+  names come from RAR headers and are not trusted. A file entry is not
+  copied; the file the download wrote is hard-linked into `extracted/`
+  under the entry's name. `extract.json` then lists the set's own files
+  for clean-up, so until clean-up runs a crash loses nothing, and import
+  is a rename.
+
+**When it is not used.** The set takes the ordinary path, unchanged, when
+it is compressed, encrypted, solid, or anything else `rarmap` does not
+call eligible; when it is 7z or ZIP; when a volume's headers cannot be
+fetched (its first or last article is missing) or fail their checksum;
+when two files claim one volume number; when it holds more than 64
+files; when the work directory cannot hard-link; and when the download is a resume of one that did not start
+this way. The decision is made once, before any payload is written.
+
+Assembly can also give the set up afterwards. If a file fails its RAR
+checksum after PAR2 has passed, if the archive reader lists anything the
+mapping does not account for (an entry, a size, a volume), or if a link
+fails, nothing is guessed: every volume is written out as the file it
+would have been, the set's own files are deleted, and assembly starts
+again the ordinary way, so the outcome, failures included, is the
+ordinary one. That costs a copy of the release and needs its space.
+
+**Resume and durability.** The checkpoint records the mapping, which NZB
+file is which volume, and a layout version. It is stored only after the
+probed articles have been copied into the final files and synced; until
+then the volumes' own files hold them, and a crash leaves an ordinary
+download. From then on the rule above holds for the final files and the
+sidecar as it does for volume files: they are fsynced before any
+checkpoint that speaks of their data. A resumed download writes into the
+same files. It has neither hashing nor tally, both lived in memory, so
+PAR2 and the RAR checksums are proven by reading. A checkpoint with
+another layout version, or one whose files are not all there in full, is
+not continued: the set's volumes are downloaded again as files.
+
+Not done: a set with a missing header article could still be written
+once in part (`rarmap.ResolvePartial`); today it takes the ordinary path
+as a whole. The final files live in the work directory, not yet on the
+library's file system, so import is a rename only when both are on one.
+
 An early availability check (`STAT` on a sample of articles before
 downloading) waits for stage 2. It is only useful once the agent knows how
 much damage PAR2 can repair, and that comes from parsing the index file.

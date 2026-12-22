@@ -112,11 +112,62 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 		return finish(root, m, log), nil
 	}
 
+	dv, err := openDirect(root, proof, log)
+	if err != nil {
+		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "open the rar set written once: %v", err)
+	}
+
+	if dv == nil {
+		return a.assemble(ctx, root, job, res, proof, nil, log)
+	}
+
+	defer dv.close()
+
+	// The set is handled as it was written, and the ordinary way if that
+	// turns out not to hold. Notes are kept aside until it is known which,
+	// so the ordinary way does not tell of the same things twice.
+	notes := job.Notes
+	job.Notes = &engine.Notes{}
+
+	err = dv.usable()
+	if err == nil {
+		var out *engine.Result
+
+		out, err = a.assemble(ctx, root, job, res, proof, dv, log)
+		if !errors.Is(err, errNotDirect) {
+			notes.Append(job.Notes.Drain())
+			return out, err
+		}
+	}
+
+	log.Info("extracting the rar set the ordinary way", "reason", err)
+
+	job.Notes = notes
+
+	if err := dv.materialise(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "write out the rar volumes: %v", err)
+	}
+
+	return a.assemble(ctx, root, job, res, nil, nil, log)
+}
+
+// assemble is Assemble once the work directory is open. dv is the RAR
+// set the download wrote once, or nil; with it, an error wrapping
+// errNotDirect asks for the set to be written out as volume files and
+// assembled again without it.
+func (a *Assembler) assemble(
+	ctx context.Context, root *os.Root, job engine.Job, res *engine.Result, proof *usenet.Proof, dv *directView, log *slog.Logger,
+) (*engine.Result, error) {
 	files, err := listFiles(root, res)
 	if err != nil {
 		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "list files: %v", err)
 	}
 
+	files = dv.with(files)
 	index, volumes, data := sortFiles(root, files)
 	par2Files := slices.Concat(index, volumes)
 
@@ -131,7 +182,7 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 			return nil, err
 		}
 
-		return a.unpack(ctx, root, job, files, par2Files, log)
+		return a.unpack(ctx, root, job, files, par2Files, dv, false, log)
 	}
 
 	p, set, err := readSet(root, index)
@@ -142,7 +193,7 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 			return nil, err
 		}
 
-		return a.unpack(ctx, root, job, files, par2Files, log)
+		return a.unpack(ctx, root, job, files, par2Files, dv, false, log)
 	}
 
 	dir := path.Dir(index[0])
@@ -164,7 +215,7 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 		hasher = proof.Hasher
 	}
 
-	rep, err := par2.Verify(ctx, root.FS(), set, data, par2.VerifyOptions{
+	rep, err := par2.Verify(ctx, dv.fsys(root), set, data, par2.VerifyOptions{
 		Target: func(f *par2.File) string { return targets[f] },
 		Hasher: hasher,
 	})
@@ -176,7 +227,7 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "verify: %v", err)
 	}
 
-	renamed := a.restoreNames(root, rep, targets, log)
+	renamed := a.restoreNames(root, dv, rep, targets, log)
 	if len(renamed) > 0 {
 		job.Notes.Info("name.restored", fmt.Sprintf("Restored %d obfuscated file names from PAR2", len(renamed)), "count", len(renamed))
 	}
@@ -193,7 +244,7 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 	if rep.Complete() {
 		log.Info("par2 verification passed", "files", len(rep.Files), "renamed", len(renamed))
 		job.Notes.Info("par2.verified", fmt.Sprintf("PAR2 verified %d files", len(rep.Files)), "files", len(rep.Files))
-		return a.unpack(ctx, root, job, current, par2Files, log)
+		return a.unpack(ctx, root, job, current, par2Files, dv, false, log)
 	}
 
 	// Repair works on the files where they are now.
@@ -208,6 +259,11 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 		targets: targets, volumes: volumes, log: log,
 	}
 
+	// Volumes written once are repaired where their bytes are.
+	if dv != nil {
+		r.open = dv.repairOpen
+	}
+
 	if err := r.run(ctx); err != nil {
 		return nil, err
 	}
@@ -218,9 +274,10 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "list files: %v", err)
 	}
 
+	files = dv.with(files)
 	index, volumes, _ = sortFiles(root, files)
 
-	return a.unpack(ctx, root, job, files, slices.Concat(index, volumes), log)
+	return a.unpack(ctx, root, job, files, slices.Concat(index, volumes), dv, true, log)
 }
 
 // sortFiles sorts the downloaded files into PAR2 index files, PAR2
@@ -301,8 +358,12 @@ func withoutPar2(res *engine.Result) error {
 }
 
 // restoreNames renames files found under another name to their recovery-set
-// name, when that name is free. It returns old path to new path.
-func (a *Assembler) restoreNames(root *os.Root, rep *par2.Report, targets map[*par2.File]string, log *slog.Logger) map[string]string {
+// name, when that name is free. It returns old path to new path. A volume
+// of a set written once has no file to rename: it is known by the new
+// name from then on.
+func (a *Assembler) restoreNames(
+	root *os.Root, dv *directView, rep *par2.Report, targets map[*par2.File]string, log *slog.Logger,
+) map[string]string {
 	renamed := map[string]string{}
 
 	for _, r := range rep.Files {
@@ -323,7 +384,14 @@ func (a *Assembler) restoreNames(root *os.Root, rep *par2.Report, targets map[*p
 			continue
 		}
 
-		if err := root.Rename(r.Found, to); err != nil {
+		if _, taken := dv.volume(to); taken {
+			log.Warn("not restoring file name: the name is taken", "from", r.Found, "to", to)
+			continue
+		}
+
+		if n, ok := dv.volume(r.Found); ok {
+			dv.names[n] = to
+		} else if err := root.Rename(r.Found, to); err != nil {
 			log.Warn("restore file name", "from", r.Found, "to", to, "err", err)
 			continue
 		}

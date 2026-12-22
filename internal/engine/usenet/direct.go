@@ -333,6 +333,17 @@ func (d *download) setupDirect(m *rarmap.Mapping, files []int) (err error) {
 		}
 	}
 
+	// Assembly puts the files in place by linking them, so that a crash
+	// loses nothing. A file system without links is not written once.
+	probe := path.Join(directDir, "link")
+	if err := d.root.Link(storePath(storeKey(rarmap.Sidecar)), probe); err != nil {
+		return fmt.Errorf("the work directory cannot link files: %w", err)
+	}
+
+	if err := d.root.Remove(probe); err != nil {
+		return err
+	}
+
 	r.tallies = make([]*rarmap.Tally, len(m.Files))
 	for k := range r.tallies {
 		r.tallies[k] = m.NewTally(k)
@@ -393,7 +404,8 @@ func (d *download) copyIn(r *directRun, n, i int) error {
 // createStore makes the file with the given key, size bytes long, and
 // puts it in the file table.
 func (d *download) createStore(key int, size int64) error {
-	f, err := d.root.OpenFile(storePath(key), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+	// The mode extraction gives the files it writes.
+	f, err := d.root.OpenFile(storePath(key), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o640)
 	if err != nil {
 		return err
 	}

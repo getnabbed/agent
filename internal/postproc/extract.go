@@ -92,7 +92,7 @@ var (
 // findArchives returns the first volume of each archive among files, by
 // name, confirmed by the file's signature. Later volumes are found by the
 // readers.
-func findArchives(root *os.Root, files []string, log *slog.Logger) []archive {
+func findArchives(fsys fs.FS, files []string, log *slog.Logger) []archive {
 	var out []archive
 
 	for _, f := range files {
@@ -123,7 +123,7 @@ func findArchives(root *os.Root, files []string, log *slog.Logger) []archive {
 			continue
 		}
 
-		if !hasMagic(root, f, k) {
+		if !hasMagic(fsys, f, k) {
 			log.Warn("not extracting: file does not look like its extension says", "file", f, "kind", k)
 			continue
 		}
@@ -134,8 +134,8 @@ func findArchives(root *os.Root, files []string, log *slog.Logger) []archive {
 	return out
 }
 
-func hasMagic(root *os.Root, name string, k kind) bool {
-	f, err := root.Open(name)
+func hasMagic(fsys fs.FS, name string, k kind) bool {
+	f, err := fsys.Open(name)
 	if err != nil {
 		return false
 	}
@@ -161,6 +161,9 @@ func hasMagic(root *os.Root, name string, k kind) bool {
 type extractor struct {
 	ctx  context.Context
 	root *os.Root
+	// fsys is where archives are read from: the work directory, with the
+	// volumes of a set written once in it as files.
+	fsys fs.FS
 	log  *slog.Logger
 	// files are the job's data files, where multi-volume archives find
 	// their volumes.
@@ -347,7 +350,27 @@ func writeMarker(root *os.Root, m *marker) error {
 // unpack extracts the archives among files into extractDir, then deletes
 // the archives and par2 files. It returns the assembled result: extracted
 // files plus downloaded files that were neither archives nor PAR2.
-func (a *Assembler) unpack(ctx context.Context, root *os.Root, job engine.Job, files, par2Files []string, log *slog.Logger) (*engine.Result, error) {
+//
+// dv is the RAR set the download wrote once, or nil. Its files are
+// checked against the RAR checksums and linked into extractDir instead of
+// extracted; repaired says PAR2 repair has written to them.
+func (a *Assembler) unpack(
+	ctx context.Context, root *os.Root, job engine.Job, files, par2Files []string, dv *directView, repaired bool, log *slog.Logger,
+) (*engine.Result, error) {
+	if dv != nil {
+		if err := dv.prove(ctx, repaired); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+
+			if errors.Is(err, errNotDirect) {
+				return nil, err
+			}
+
+			return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "check the rar set written once: %v", err)
+		}
+	}
+
 	var data []string
 	for _, f := range files {
 		if !slices.Contains(par2Files, f) {
@@ -357,8 +380,8 @@ func (a *Assembler) unpack(ctx context.Context, root *os.Root, job engine.Job, f
 
 	var input int64
 	for _, f := range data {
-		if fi, err := root.Stat(f); err == nil {
-			input += fi.Size()
+		if size, ok := dv.size(root, f); ok {
+			input += size
 		}
 	}
 
@@ -371,6 +394,7 @@ func (a *Assembler) unpack(ctx context.Context, root *os.Root, job engine.Job, f
 	x := &extractor{
 		ctx:     ctx,
 		root:    root,
+		fsys:    dv.fsys(root),
 		log:     log,
 		budget:  2*input + a.slack(),
 		entries: a.maxEntries(),
@@ -394,12 +418,26 @@ func (a *Assembler) unpack(ctx context.Context, root *os.Root, job engine.Job, f
 	}
 
 	x.files = data
-	archives := findArchives(root, data, log)
+	archives := findArchives(x.fsys, data, log)
 
 	remove := slices.Concat(par2Files, pieces)
 
 	for _, arc := range archives {
-		volumes, err := a.extractOne(ctx, x, arc, log)
+		var (
+			volumes []string
+			err     error
+		)
+
+		if _, direct := dv.volume(arc.name); direct && arc.kind == kindRAR {
+			volumes, err = x.rarDirect(dv, arc.name)
+		} else {
+			volumes, err = a.extractOne(ctx, x, arc, log)
+		}
+
+		if errors.Is(err, errNotDirect) {
+			return nil, err
+		}
+
 		if err != nil {
 			return nil, classify(ctx, arc, err)
 		}
@@ -408,6 +446,18 @@ func (a *Assembler) unpack(ctx context.Context, root *os.Root, job engine.Job, f
 		job.Notes.Info("extract.done", fmt.Sprintf("Extracted %s (%s, %d volumes)", path.Base(arc.name), arc.kind, len(volumes)),
 			"archive", path.Base(arc.name), "kind", arc.kind, "volumes", len(volumes))
 		remove = append(remove, volumes...)
+	}
+
+	if dv != nil {
+		// A set no archive of the release led to is not extracted the
+		// ordinary way either; what becomes of it then is not for this
+		// path to decide.
+		if !dv.done {
+			return nil, notDirect("no archive of the release is the set written once")
+		}
+
+		dv.close()
+		remove = append(remove, dv.leftovers()...)
 	}
 
 	m := &marker{Remove: remove}
