@@ -454,6 +454,32 @@ func TestPipelineProbeNeedsNoArticleNames(t *testing.T) {
 	}
 }
 
+// On a link with a long round trip and articles that arrive fast, the pool
+// deepens the pipeline by itself.
+func TestPipelineDeepensOnALongRoundTrip(t *testing.T) {
+	s := newFakeNNTP(t, "", "")
+	s.rtt = 30 * time.Millisecond
+
+	job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(400_000)}, 2_000, nil)
+
+	e := pipeEngine(t, 0, s.provider("", "", 2))
+
+	res, err := e.Download(context.Background(), job, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	checkOnce(t, job, res, files)
+
+	if d := e.pool("p0").pipe.depth; d <= defaultPipeline || d > maxAutoPipeline {
+		t.Fatalf("got depth %d after 200 articles at a 30 ms round trip, want it raised, to at most %d", d, maxAutoPipeline)
+	}
+
+	if ahead := s.maxAhead(); ahead < defaultPipeline {
+		t.Fatalf("got %d commands waiting behind another at most, want more than the default sends", ahead)
+	}
+}
+
 // The pool's view of the provider: one connection probes, a proven
 // provider gets the full depth, and repeated failures turn it off for a
 // while.
@@ -478,7 +504,7 @@ func TestPipeStateMachine(t *testing.T) {
 		t.Fatalf("got depth %d after the prober left, want 2", d)
 	}
 
-	pl.pipeOK()
+	pl.pipeOK(0, 0)
 
 	for _, c := range []*conn{a, b} {
 		if d, wait := pl.pipeDepth(c); d != 6 || wait != 0 {
@@ -522,11 +548,59 @@ func TestPipeStateMachine(t *testing.T) {
 	// A long run of good replies forgives earlier strikes.
 	pl.pipe = pipeState{depth: 6, proven: true, strikes: 2, offFor: pipeOffMin}
 	for range pipeCleanRun {
-		pl.pipeOK()
+		pl.pipeOK(0, 0)
 	}
 
 	if pl.pipe.strikes != 0 || pl.pipe.offFor != 0 {
 		t.Fatalf("got %d strikes, off for %v after %d good replies, want both cleared", pl.pipe.strikes, pl.pipe.offFor, pipeCleanRun)
+	}
+
+	// Left to choose, the pool deepens the pipeline while replies keep the
+	// connections waiting, and no further than maxAutoPipeline.
+	p.Pipeline = 0
+	pl = newPool(p, time.Minute, slog.New(slog.DiscardHandler))
+
+	for range pipeSample {
+		pl.pipeOK(time.Millisecond, 10*time.Millisecond)
+	}
+
+	if pl.pipe.depth != defaultPipeline {
+		t.Fatalf("got depth %d after replies that came at once, want %d", pl.pipe.depth, defaultPipeline)
+	}
+
+	// A wait that is short against the time the article takes is no reason
+	// either: on a slow link the round trip hardly matters.
+	for range pipeSample {
+		pl.pipeOK(40*time.Millisecond, time.Second)
+	}
+
+	if pl.pipe.depth != defaultPipeline {
+		t.Fatalf("got depth %d on a slow link, want %d", pl.pipe.depth, defaultPipeline)
+	}
+
+	for i := range 20 * pipeSample {
+		wait := time.Millisecond
+		if i%3 == 0 {
+			wait = 40 * time.Millisecond
+		}
+
+		pl.pipeOK(wait, 10*time.Millisecond)
+	}
+
+	if d, _ := pl.pipeDepth(a); d != maxAutoPipeline {
+		t.Fatalf("got depth %d after many replies that kept connections waiting, want %d", d, maxAutoPipeline)
+	}
+
+	// A depth the user set stays.
+	p.Pipeline = 3
+	pl = newPool(p, time.Minute, slog.New(slog.DiscardHandler))
+
+	for range 4 * pipeSample {
+		pl.pipeOK(40*time.Millisecond, 10*time.Millisecond)
+	}
+
+	if pl.pipe.depth != 3 {
+		t.Fatalf("got depth %d with pipeline=3, want it kept", pl.pipe.depth)
 	}
 
 	// Depth 1 never pipelines.
@@ -673,7 +747,7 @@ func TestPipelineStopsEarlyBeyondRepair(t *testing.T) {
 				"movie.mkv":           randBytes(400_000),
 				"movie.par2":          randBytes(1_000),
 				"movie.vol00+01.par2": randBytes(3_000),
-			}, 10_000, dropAll("movie.mkv", 400_000, 10_000))
+			}, 8_000, dropAll("movie.mkv", 400_000, 8_000))
 
 			_, err := pipeEngine(t, 0, piped(s, 1, depth)).Download(context.Background(), job, nil)
 

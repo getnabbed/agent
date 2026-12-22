@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/getnabbed/agent/internal/engine"
 	"github.com/getnabbed/agent/internal/netguard"
@@ -328,9 +329,11 @@ func (s *sched) pipeline(pl *pool, i int, c *conn) (reuse, yield bool) {
 
 			var body []byte
 
+			start := time.Now()
+
 			body, err = c.body(t.it.segment.MessageID)
 			if t.ahead && (err == nil || errors.Is(err, ErrArticleNotFound)) {
-				pl.pipeOK()
+				pl.pipeOK(c.replyWait, time.Since(start)-c.replyWait)
 			}
 
 			if err == nil {

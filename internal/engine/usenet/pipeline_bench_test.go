@@ -56,14 +56,20 @@ var benchRelease = sync.OnceValue(func() (r struct {
 
 // BenchmarkDownload downloads the benchmark release from the in-process
 // fake server over loopback, with a simulated round-trip time, sending one
-// request at a time (depth=1) and with requests sent ahead. MB/s is of
+// request at a time (depth=1), with the default left to the pool
+// (depth=auto), and with fixed numbers of requests in flight. MB/s is of
 // decoded data. Set TMPDIR to a memory file system to keep the disk out of
 // the measurement.
 func BenchmarkDownload(b *testing.B) {
 	for _, rtt := range []time.Duration{0, 20 * time.Millisecond, 50 * time.Millisecond} {
 		for _, conns := range []int{4, 20} {
-			for _, depth := range []int{1, defaultPipeline, 4, 8} {
-				b.Run(fmt.Sprintf("rtt=%s/conns=%d/depth=%d", rtt, conns, depth), func(b *testing.B) {
+			for _, depth := range []int{1, 0, 2, 4, 8} {
+				name := fmt.Sprintf("rtt=%s/conns=%d/depth=%d", rtt, conns, depth)
+				if depth == 0 {
+					name = fmt.Sprintf("rtt=%s/conns=%d/depth=auto", rtt, conns)
+				}
+
+				b.Run(name, func(b *testing.B) {
 					benchDownload(b, rtt, conns, depth)
 				})
 			}

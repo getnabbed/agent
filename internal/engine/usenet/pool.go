@@ -38,6 +38,33 @@ const (
 	// pipeOffMin, doubling up to pipeOffMax each time it fails again.
 	pipeOffMin = 5 * time.Minute
 	pipeOffMax = 24 * time.Hour
+
+	// A reply to a request sent ahead should already be arriving when the
+	// one before it has been read. When the connection had to wait for it
+	// longer than dryWait plus an eighth of the time the article then took
+	// to arrive, the pipeline ran dry: the round trip is long against the
+	// time an article takes, and a deeper pipeline would hide it. When a
+	// quarter of pipeSample replies in a row were like that, the pool adds
+	// one to its depth.
+	dryWait    = 2 * time.Millisecond
+	pipeSample = 32
+)
+
+const (
+	// defaultPipeline is how many article requests a connection has in
+	// flight when the provider's URL does not say: the one being read and
+	// one sent ahead, so the provider starts on the next article while the
+	// last bytes of this one are still on their way. SABnzbd's "articles
+	// per request" has the same default. From there the pool deepens the
+	// pipeline, up to maxAutoPipeline, while replies still keep the
+	// connections waiting: see pool.pipeOK.
+	defaultPipeline = 2
+	maxAutoPipeline = 8
+	// maxPipeline bounds a configured depth. Requests are about 60 bytes
+	// and at most maxTextBytes each, so a full pipeline always fits the
+	// socket buffers and sending never waits on the provider reading
+	// (RFC 3977 section 3.5 on deadlock).
+	maxPipeline = 16
 )
 
 var (
@@ -97,8 +124,12 @@ type pool struct {
 // first, and a provider that then fails gets one request at a time.
 type pipeState struct {
 	// depth is the most requests in flight on one connection; 1 turns
-	// pipelining off.
-	depth int
+	// pipelining off. auto lets the pool raise it up to maxAutoPipeline;
+	// dry and wet count the replies of the current sample that did and did
+	// not keep a connection waiting.
+	depth    int
+	auto     bool
+	dry, wet int
 	// proven is set once the provider has answered a request sent ahead.
 	// Until then only prober sends any.
 	proven bool
@@ -126,12 +157,12 @@ func newPool(p Provider, timeout time.Duration, log *slog.Logger) *pool {
 		backoff: dialBackoff,
 		changed: make(chan struct{}),
 
-		pipe:      pipeState{depth: defaultPipeline},
+		pipe:      pipeState{depth: defaultPipeline, auto: true},
 		probeWait: min(probeTimeout, timeout),
 	}
 
 	if p.Pipeline > 0 {
-		pl.pipe.depth = min(p.Pipeline, maxPipeline)
+		pl.pipe.depth, pl.pipe.auto = min(p.Pipeline, maxPipeline), false
 	}
 
 	pl.dial = func(ctx context.Context) (*conn, error) { return dial(ctx, p, timeout) }
@@ -397,8 +428,10 @@ func (pl *pool) pipeDepth(c *conn) (int, time.Duration) {
 	return 1, 0
 }
 
-// pipeOK records that the provider answered a request sent ahead.
-func (pl *pool) pipeOK() {
+// pipeOK records that the provider answered a request sent ahead. wait is
+// how long the reply took to start arriving once the connection was ready
+// for it, and took how long the rest of it then needed.
+func (pl *pool) pipeOK(wait, took time.Duration) {
 	pl.mu.Lock()
 	defer pl.mu.Unlock()
 
@@ -408,6 +441,27 @@ func (pl *pool) pipeOK() {
 	if ps.clean++; ps.clean >= pipeCleanRun {
 		ps.strikes, ps.offFor = 0, 0
 	}
+
+	if !ps.auto || ps.depth >= maxAutoPipeline {
+		return
+	}
+
+	if wait > dryWait+took/8 {
+		ps.dry++
+	} else {
+		ps.wet++
+	}
+
+	if ps.dry+ps.wet < pipeSample {
+		return
+	}
+
+	if 4*ps.dry >= pipeSample {
+		ps.depth++
+		pl.log.Debug("usenet connections wait for replies; sending requests further ahead", "depth", ps.depth)
+	}
+
+	ps.dry, ps.wet = 0, 0
 }
 
 // pipeFailed records that c failed with requests sent ahead. A provider

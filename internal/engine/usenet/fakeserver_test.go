@@ -486,7 +486,7 @@ func newDelayConn(nc net.Conn, d time.Duration) *delayConn {
 
 			n, err := nc.Read(buf)
 			if n > 0 {
-				c.in.push(buf[:n], nil)
+				_ = c.in.push(buf[:n], nil)
 			}
 
 			if err != nil {
