@@ -55,6 +55,23 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
    piece hash in transit is not taken as proof of the PAR2 set's data. A
    CRC that is present but unreadable counts as a mismatch, as in other
    decoders, and the article is tried on the next provider.
+   - **Hashing.** Each file is read once. MD5 is serial within a stream,
+     so the file's MD5 and its slices' MD5s are computed side by side on
+     one core by a two-lane MD5 in assembly (amd64, arm64; elsewhere on
+     two goroutines with the standard library's), and files are hashed in
+     parallel.
+   - **Hashing while writing (in `par2`, not yet used by the engine).**
+     `par2.Hasher` takes each piece the downloader writes, in any order,
+     and hashes the file in file order, holding pieces that arrive early
+     (32 MiB across files by default). `Verify` then continues from it: a
+     file whose pieces all arrived is not read back, a file with a gap is
+     read from the gap on, and a file with any byte written twice is read
+     in full. This proves the same MD5s as reading back, of the bytes
+     handed to the file system rather than the bytes later read from it,
+     so damage on the way to or on the disk is not seen. PAR2's per-slice
+     CRC32 could be combined from pieces in any order without holding
+     them, but 32 bits against accidents is weaker than what verification
+     gives today, so it is not used as proof.
    An obfuscated file whose first 16 KiB is damaged is found by its exact
    size and any slice that still matches. A file with the right content
    and the wrong length only needs truncating. All files verifying moves
@@ -79,6 +96,15 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
      repair takes more passes rather than more memory. A test-only
      encoder reproduces par2cmdline's recovery slices byte for byte, and
      par2cmdline verifies our repaired fixtures.
+   - **Speed.** Multiplying a slice by a constant uses split 4-bit
+     tables in vector registers, chosen at run time: NEON on arm64;
+     GFNI, AVX2 or SSSE3 on amd64; a portable table kernel elsewhere
+     (32-bit ARM included). The scalar code remains as the reference
+     every kernel is tested against. Present slices are read sixteen at
+     a time, a batch ahead of the arithmetic, and combined with the
+     accumulators in 8 KiB stripes on every core, so each accumulator
+     passes through the cache once per batch rather than once per slice.
+     Repaired files are then hashed in parallel.
    - **Writing.** Only rebuilt slices are written, in place, through
      `os.Root`. Missing files are created under their recovery-set names
      and never over a file that appeared since verification. Each file is
@@ -98,8 +124,7 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
      - Without a fetcher, repairable damage fails `REPAIR`, retryable.
    - **Limits.** Blocks are found only at their own offsets in their own
      file: data shifted within a file, or one file's data under another's
-     name, is not searched for as par2cmdline does with `-N`. Decoding is
-     scalar and single-threaded.
+     name, is not searched for as par2cmdline does with `-N`.
 4. **Extract (done).** RAR (single and multi-volume, `.partN.rar` and
    `.rNN` naming), 7z (including `.7z.001` splits), ZIP and raw splits, into
    `extracted/` in the work directory. Torrents go through the same step.

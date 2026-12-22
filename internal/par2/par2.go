@@ -9,6 +9,12 @@
 // slices from the volume files where the parser found them rather than
 // holding them in memory. Design 0005 describes how the agent uses it.
 //
+// The arithmetic and the hashing have assembly for amd64 and arm64, chosen
+// at run time, and portable code for everything else; the scalar code the
+// package started with is kept as the reference the tests compare against.
+// A Hasher lets a downloader hash files as it writes them, so that Verify
+// need not read them back.
+//
 // All input is untrusted: packets are bounded in size, checked against their
 // MD5, and ignored when they belong to another recovery set. Repair bounds
 // its memory and refuses sets larger than PAR 2.0 allows.
@@ -23,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -108,13 +115,16 @@ type File struct {
 	Slices []Slice
 }
 
-// SliceCount is the number of slices the file occupies.
+// SliceCount is the number of slices the file occupies. A count too large
+// for a 32-bit int, far beyond what a recovery set may hold, is returned as
+// the largest one, so that it is refused on every platform rather than
+// wrapping round to something small.
 func (f *File) SliceCount(sliceSize int64) int {
 	if sliceSize <= 0 {
 		return 0
 	}
 
-	return int((f.Size + sliceSize - 1) / sliceSize)
+	return int(min((f.Size+sliceSize-1)/sliceSize, math.MaxInt32))
 }
 
 // Slice is the checksum of one slice; the last slice of a file is hashed
