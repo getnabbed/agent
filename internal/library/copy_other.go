@@ -19,6 +19,3 @@ func cloneNew(*os.File, *folder, string) error { return errors.ErrUnsupported }
 
 // touch is for clones made by cloneNew.
 func touch(*os.File) {}
-
-// prepareFiles does nothing here.
-func prepareFiles(*copyState) {}

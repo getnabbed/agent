@@ -279,7 +279,6 @@ func TestAllKernelRungsFailing(t *testing.T) {
 				sys.clone = func(int, int) error { return errno }
 				sys.copyFileRange = func(int, *int64, int, *int64, int) (int, error) { return 0, errno }
 				sys.sendfile = func(int, int, *int64, int) (int, error) { return 0, errno }
-				sys.fallocate = func(int, uint32, int64, int64) error { return errno }
 			})
 
 			dst, by, err := copyOnce(t, src, dir)
@@ -397,28 +396,26 @@ func TestDownloadThatChangesSizeDuringTheCopy(t *testing.T) {
 
 				forceRung(t, name)
 
-				// The download changes just after its size was read: before
-				// the space is reserved, which every rung that moves bytes
-				// does first.
+				// The download changes just after its size was read: at the
+				// first system call of the first rung tried.
 				want := data[:kernelChunk/2]
 				if grow {
 					want = append(append([]byte{}, data...), "more bytes"...)
 				}
 
 				changed := false
+				first := map[string]string{rungCopyFileRange: rungCopyFileRange, rungSendfile: rungSendfile, rungReadWrite: rungSendfile}[name]
 
-				setSys(t, func() {
-					sys.fallocate = func(int, uint32, int64, int64) error {
-						if !changed {
-							changed = true
+				intercept(t, first, func() (bool, error) {
+					if !changed {
+						changed = true
 
-							if err := os.WriteFile(src, want, 0o600); err != nil {
-								t.Error(err)
-							}
+						if err := os.WriteFile(src, want, 0o600); err != nil {
+							t.Error(err)
 						}
-
-						return unix.EOPNOTSUPP
 					}
+
+					return name == rungReadWrite, unix.ENOSYS
 				})
 
 				dst, _, err := copyOnce(t, src, dir)
@@ -484,108 +481,6 @@ func TestKernelAtLeast(t *testing.T) {
 	if !sys.copyFileRangeOK() && kernelAtLeast(kernelRelease(), 5, 3) {
 		t.Errorf("copy_file_range is off on kernel %q", kernelRelease())
 	}
-}
-
-// Space is reserved once, for the whole of a copy that writes every byte,
-// and not at all for a clone or a small file. A file system that refuses
-// changes nothing: the reservation is a hint.
-func TestSpaceIsReservedForACopy(t *testing.T) {
-	dir := t.TempDir()
-	big, bigData := randomFile(t, dir, kernelChunk+99)
-
-	small := filepath.Join(dir, "small")
-	if err := os.WriteFile(small, bigData[:preallocMin-1], 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	type call struct {
-		mode   uint32
-		off, n int64
-	}
-
-	for _, name := range []string{rungCopyFileRange, rungSendfile, rungReadWrite} {
-		for _, refuse := range []error{nil, unix.EOPNOTSUPP, unix.ENOSYS, unix.ENOSPC, unix.EFBIG, unix.EINTR, unix.EIO, unix.EPERM} {
-			t.Run(fmt.Sprintf("%s/%v", name, refuse), func(t *testing.T) {
-				if name == rungCopyFileRange && !canCopyFileRange(t, dir, dir) {
-					t.Skipf("copy_file_range does not work in %s", dir)
-				}
-
-				forceRung(t, name)
-
-				var calls []call
-
-				orig := sys.fallocate
-
-				setSys(t, func() {
-					sys.fallocate = func(fd int, mode uint32, off, n int64) error {
-						calls = append(calls, call{mode, off, n})
-
-						if refuse != nil {
-							return refuse
-						}
-
-						return orig(fd, mode, off, n)
-					}
-				})
-
-				dst, by, err := copyOnce(t, big, dir)
-				if err != nil || by != name {
-					t.Fatalf("got rungs %q, %v", by, err)
-				}
-
-				wantFile(t, dst, bigData)
-
-				want := call{unix.FALLOC_FL_KEEP_SIZE, 0, int64(len(bigData))}
-				if len(calls) != 1 || calls[0] != want {
-					t.Fatalf("got reservations %+v, want one of %+v", calls, want)
-				}
-
-				// Nothing stays reserved past the end of the file.
-				var st unix.Stat_t
-				if err := unix.Stat(dst, &st); err != nil {
-					t.Fatal(err)
-				}
-
-				if st.Size != int64(len(bigData)) || st.Blocks*512 > st.Size+1<<20 {
-					t.Fatalf("got size %d using %d bytes of disk, want %d", st.Size, st.Blocks*512, len(bigData))
-				}
-
-				calls = nil
-
-				if _, _, err := copyOnce(t, small, dir); err != nil || len(calls) != 0 {
-					t.Fatalf("got %v and reservations %+v for a small file, want none", err, calls)
-				}
-			})
-		}
-	}
-
-	// A clone writes nothing, so it reserves nothing.
-	reserved := false
-
-	setSys(t, func() {
-		sys.clone = func(out, _ int) error {
-			data, err := os.ReadFile(big)
-			if err != nil {
-				return err
-			}
-
-			_, err = unix.Pwrite(out, data, 0)
-
-			return err
-		}
-		sys.fallocate = func(int, uint32, int64, int64) error {
-			reserved = true
-
-			return nil
-		}
-	})
-
-	dst, by, err := copyOnce(t, big, dir)
-	if err != nil || by != rungClone || reserved {
-		t.Fatalf("got rungs %q, %v, reserved %v; want a clone and no reservation", by, err, reserved)
-	}
-
-	wantFile(t, dst, bigData)
 }
 
 // sparseFile makes a file of size bytes that is mostly holes, with data at
@@ -977,7 +872,12 @@ func TestKilledMidCopyLeavesOnlyAPartialFile(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestKilledMidCopyLeavesOnlyAPartialFile$")
 	cmd.Env = append(os.Environ(), "NABBED_TEST_PLACE_CRASH="+src+string(os.PathListSeparator)+media)
 
-	if err := cmd.Start(); err != nil {
+	err := cmd.Start()
+	if errors.Is(err, unix.ENOEXEC) {
+		t.Skipf("this test binary cannot start itself, as under an emulator: %v", err)
+	}
+
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -1183,5 +1083,5 @@ func freeBytes(t *testing.T, dir string) int64 {
 		t.Fatal(err)
 	}
 
-	return int64(st.Bfree) * st.Bsize
+	return int64(st.Bfree) * int64(st.Bsize) //nolint:unconvert // Bsize is 32 bits on some platforms
 }

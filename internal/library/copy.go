@@ -41,9 +41,6 @@ const (
 	rungReadWrite = "read-write"
 )
 
-// preallocMin is the smallest copy worth preparing the files for.
-const preallocMin = 1 << 20
-
 // copyBufs holds the read and write buffers. Tests swap it for a pool of
 // another size.
 var copyBufs = bufPool(copyBufSize)
@@ -65,9 +62,6 @@ type copyState struct {
 	// size is the download's size when the copy began. Kernel rungs copy up
 	// to it; the read and write loop then runs to the real end.
 	size int64
-	// prepared is set once the destination was readied for a copy that
-	// writes every byte.
-	prepared bool
 }
 
 // rung is one way of copying. It carries on from c.off and advances it by
@@ -152,8 +146,6 @@ func readWrite(ctx context.Context, c *copyState) error {
 		}
 	}
 
-	c.prepare()
-
 	bp, _ := copyBufs.Get().(*[]byte)
 	defer copyBufs.Put(bp)
 
@@ -185,18 +177,6 @@ func (c *copyState) step(buf []byte) (bool, error) {
 	}
 
 	return false, err
-}
-
-// prepare readies both files, once, for a copy that writes every remaining
-// byte. Small copies are not worth it.
-func (c *copyState) prepare() {
-	if c.prepared || c.size-c.off < preallocMin {
-		return
-	}
-
-	c.prepared = true
-
-	prepareFiles(c)
 }
 
 // hooks are the steps of a copy that tests replace, to force a path or a

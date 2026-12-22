@@ -37,7 +37,6 @@ var sys = struct {
 	clone         func(out, in int) error
 	copyFileRange func(in int, inOff *int64, out int, outOff *int64, n int) (int, error)
 	sendfile      func(out, in int, inOff *int64, n int) (int, error)
-	fallocate     func(fd int, mode uint32, off, n int64) error
 	// copyFileRangeOK reports whether the kernel's copy_file_range can be
 	// trusted.
 	copyFileRangeOK func() bool
@@ -47,7 +46,6 @@ var sys = struct {
 		return unix.CopyFileRange(in, inOff, out, outOff, n, 0)
 	},
 	sendfile:        unix.Sendfile,
-	fallocate:       unix.Fallocate,
 	copyFileRangeOK: sync.OnceValue(func() bool { return kernelAtLeast(kernelRelease(), 5, 3) }),
 }
 
@@ -90,8 +88,6 @@ func copyFileRangeRung(ctx context.Context, c *copyState) error {
 		return errors.ErrUnsupported
 	}
 
-	c.prepare()
-
 	return c.fds(func(in, out int) error {
 		for c.off < c.size {
 			if err := ctx.Err(); err != nil {
@@ -121,8 +117,6 @@ func copyFileRangeRung(ctx context.Context, c *copyState) error {
 // straight into the new file's, between any two file systems. The bytes
 // never enter this process.
 func sendfileRung(ctx context.Context, c *copyState) error {
-	c.prepare()
-
 	return c.fds(func(in, out int) error {
 		// sendfile writes at the new file's own offset.
 		if _, err := unix.Seek(out, c.off, io.SeekStart); err != nil {
@@ -148,20 +142,6 @@ func sendfileRung(ctx context.Context, c *copyState) error {
 
 			c.off += int64(n)
 		}
-
-		return nil
-	})
-}
-
-// prepareFiles reserves the space for the rest of the copy, so the new
-// file is laid out in one piece where the file system can, and asks for the
-// download to be read ahead further. Both are hints: a file system that
-// takes neither copies just the same, and a disk too full for the
-// reservation fails the copy when a write does.
-func prepareFiles(c *copyState) {
-	_ = c.fds(func(in, out int) error {
-		_ = unix.Fadvise(in, 0, 0, unix.FADV_SEQUENTIAL)
-		_ = sys.fallocate(out, unix.FALLOC_FL_KEEP_SIZE, c.off, c.size-c.off)
 
 		return nil
 	})

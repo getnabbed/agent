@@ -46,6 +46,3 @@ func touch(f *os.File) {
 
 	_ = rc.Control(func(fd uintptr) { _ = unix.Futimes(int(fd), nil) })
 }
-
-// prepareFiles does nothing on macOS.
-func prepareFiles(*copyState) {}
