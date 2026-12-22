@@ -812,10 +812,11 @@ func (d *download) fetchFrom(ctx context.Context, pl *pool, it workItem) error {
 		// Closing the socket unblocks a read stuck on a cancelled run.
 		stop := context.AfterFunc(ctx, func() { _ = c.nc.Close() })
 
-		var body []byte
-		body, err = c.body(it.segment.MessageID)
+		var part *Part
+		part, err = c.body(it.segment.MessageID)
 		if err == nil {
-			err = d.write(body, it)
+			err = d.write(part, it)
+			part.Release()
 		}
 
 		release()
@@ -848,13 +849,8 @@ func (e *diskError) Error() string { return e.err.Error() }
 
 func (e *diskError) Unwrap() error { return e.err }
 
-// write decodes one article and writes it at its offset.
-func (d *download) write(body []byte, it workItem) error {
-	part, err := DecodeYEnc(bytesReader(body))
-	if err != nil {
-		return fmt.Errorf("%w: %w", errDamaged, err)
-	}
-
+// write writes one decoded article at its offset.
+func (d *download) write(part *Part, it workItem) error {
 	if err := d.claimSize(it.file, part.FileSize); err != nil {
 		return fmt.Errorf("%w: %w", errDamaged, err)
 	}

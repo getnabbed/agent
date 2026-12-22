@@ -1,11 +1,12 @@
 package usenet
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/textproto"
@@ -15,8 +16,12 @@ import (
 	"time"
 )
 
-// maxArticleBytes bounds a raw article body before decoding.
+// maxArticleBytes bounds a dot-unstuffed article body before decoding.
 const maxArticleBytes = 24 << 20
+
+// readBufBytes is the size of a connection's read buffer. Articles are
+// decoded straight out of it, so it bounds how much one read can deliver.
+const readBufBytes = 64 << 10
 
 var (
 	// ErrArticleNotFound is NNTP 430: the provider does not have it.
@@ -130,6 +135,8 @@ type conn struct {
 	nc      net.Conn
 	tp      *textproto.Conn
 	timeout time.Duration
+	// articles decodes the bodies read from tp's buffer.
+	articles *articleReader
 }
 
 // dial connects, reads the greeting and authenticates.
@@ -163,7 +170,7 @@ func dial(ctx context.Context, p Provider, timeout time.Duration) (*conn, error)
 		nc = tc
 	}
 
-	c := &conn{nc: nc, tp: textproto.NewConn(&lineLimitConn{Conn: nc}), timeout: timeout}
+	c := newConn(nc, timeout)
 
 	if err := c.handshake(p); err != nil {
 		_ = c.close()
@@ -171,6 +178,17 @@ func dial(ctx context.Context, p Provider, timeout time.Duration) (*conn, error)
 	}
 
 	return c, nil
+}
+
+// newConn wraps a connected socket. Status lines and article bodies are
+// read through one large buffer over the line limit.
+func newConn(nc net.Conn, timeout time.Duration) *conn {
+	limited := &lineLimitConn{Conn: nc}
+
+	tp := textproto.NewConn(limited)
+	tp.R = bufio.NewReaderSize(limited, readBufBytes)
+
+	return &conn{nc: nc, tp: tp, timeout: timeout, articles: newArticleReader()}
 }
 
 func (c *conn) handshake(p Provider) error {
@@ -232,8 +250,10 @@ func (c *conn) cmd(format string, args ...any) (int, string, error) {
 	return code, msg, err
 }
 
-// body fetches an article body, dot-unstuffed and size-capped.
-func (c *conn) body(messageID string) ([]byte, error) {
+// body fetches an article and decodes it: dot-unstuffed, size-capped and
+// checked. An article that arrived whole but does not decode is returned
+// as errDamaged, and the connection stays usable.
+func (c *conn) body(messageID string) (*Part, error) {
 	code, msg, err := c.cmd("BODY <%s>", messageID)
 	if err != nil {
 		return nil, err
@@ -251,16 +271,7 @@ func (c *conn) body(messageID string) ([]byte, error) {
 
 	c.deadline()
 
-	data, err := io.ReadAll(io.LimitReader(c.tp.DotReader(), maxArticleBytes+1))
-	if err != nil {
-		return nil, err
-	}
-
-	if len(data) > maxArticleBytes {
-		return nil, errors.New("nntp: article too large")
-	}
-
-	return data, nil
+	return readArticle(c.tp.R, c.articles)
 }
 
 func (c *conn) deadline() { _ = c.nc.SetDeadline(time.Now().Add(c.timeout)) }
@@ -289,15 +300,32 @@ type lineLimitConn struct {
 func (c *lineLimitConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 
-	for _, b := range p[:n] {
-		if b == '\n' {
-			c.run = 0
-			continue
+	for b := p[:n]; len(b) > 0; {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			i = len(b)
 		}
 
-		c.run++
-		if c.run > maxLineBytes {
+		// b starts with i bytes that are not LF.
+		if i > 0 && c.run+i > maxLineBytes {
+			c.run = maxLineBytes + 1
 			return 0, errLineTooLong
+		}
+
+		if i == len(b) {
+			c.run += i
+			break
+		}
+
+		c.run = 0
+		b = b[i+1:]
+
+		// No line inside what is left can be too long: skip to the last one.
+		if len(b) <= maxLineBytes {
+			last := bytes.LastIndexByte(b, '\n')
+			c.run = len(b) - 1 - last
+
+			break
 		}
 	}
 

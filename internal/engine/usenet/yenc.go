@@ -22,6 +22,9 @@ type Part struct {
 	// FileSize is the whole file's size from =ybegin.
 	FileSize int64
 	Data     []byte
+
+	// pooled marks a part whose memory Release may hand to a later article.
+	pooled bool
 }
 
 // ErrYEncCRC is returned when a part's checksum does not match its data.

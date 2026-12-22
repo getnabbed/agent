@@ -93,7 +93,9 @@ func TestFullPoolResolvesTheCap(t *testing.T) {
 	e := notifyingEngine(t, n)
 	e.SetProvider("src-1", s.provider("", "", 2))
 
-	job, _ := buildJob(t, s, map[string][]byte{"a.bin": randBytes(80_000)}, 2_000, nil)
+	// Enough articles that the second worker starts while the first is
+	// still fetching: one connection alone finishes 40 in a few milliseconds.
+	job, _ := buildJob(t, s, map[string][]byte{"a.bin": randBytes(1_000_000)}, 2_000, nil)
 	if _, err := e.Download(context.Background(), job, nil); err != nil {
 		t.Fatal(err)
 	}
