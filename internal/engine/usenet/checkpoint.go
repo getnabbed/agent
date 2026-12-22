@@ -103,10 +103,28 @@ func (c *checkpoint) snapshot() ([]byte, error) {
 	return json.Marshal(c)
 }
 
-// write stores a snapshot taken earlier.
+// writeCheckpoint stores a snapshot taken earlier. The new file is synced
+// before it replaces the old one, so a power cut leaves one or the other,
+// never an empty file that would cost the whole download again.
 func writeCheckpoint(root *os.Root, name string, raw []byte) error {
 	tmp := name + ".tmp"
-	if err := root.WriteFile(tmp, raw, 0o600); err != nil {
+
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return err
+	}
+
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+
+	if err := f.Close(); err != nil {
 		return err
 	}
 

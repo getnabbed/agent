@@ -40,9 +40,9 @@ func yencDataLines(b *bytes.Buffer, data []byte, lineLen int) {
 	}
 }
 
-// dotStuff doubles a '.' at the start of every line, as an NNTP server
+// stuffDots doubles a '.' at the start of every line, as an NNTP server
 // does when it sends a body.
-func dotStuff(body []byte) []byte {
+func stuffDots(body []byte) []byte {
 	out := make([]byte, 0, len(body)+len(body)/64)
 	start := true
 
@@ -68,7 +68,7 @@ func wireArticle(name string, fileSize, begin int64, data []byte, part, total, l
 	yencDataLines(&b, data, lineLen)
 	fmt.Fprintf(&b, "=yend size=%d part=%d pcrc32=%08x\r\n", len(data), part, crc32.ChecksumIEEE(data))
 
-	return append(dotStuff(b.Bytes()), ".\r\n"...)
+	return append(stuffDots(b.Bytes()), ".\r\n"...)
 }
 
 // benchPayload is the article the benchmarks use: 716,800 bytes of random

@@ -95,11 +95,13 @@ its outputs in `internal/library/testdata/naming.json` and
    never by path, so a folder on the way that someone swaps for a link
    afterwards cannot redirect it. File modes are set through the open
    copy or the download's own path, never the library path.
-   - **MOVE:** rename. Across file systems, copy, then delete the download.
+   - **MOVE:** rename. Across file systems, copy, then delete the download,
+     and only once the copy and its folder are synced.
    - **COPY:** write a partial copy, created exclusively under a hidden,
      random name (`.<name>.<8 hex>.nabbed-partial`), sync it, then rename
      it into place. Nothing planted under that name is followed. A rerun
-     first removes partial copies of the same file left by a crash.
+     first removes partial copies of the same file left by a crash. How
+     the bytes get there is [the copy ladder](#the-copy-ladder).
    - **HARDLINK:** a link, falling back to a copy when links fail. A name
      already taken is a collision, not a reason to copy.
    - **AUTO:** torrents are hard-linked when on the same file system and
@@ -124,6 +126,33 @@ its outputs in `internal/library/testdata/naming.json` and
    return `ImportCompleted{download_id, root_id, files (relative to the
    root, extras included), quality}`. The manager queues it in the same
    transaction that moves the download to DONE.
+
+### The copy ladder
+
+A copy tries the cheapest method first (`internal/library/copy.go`). A
+method that fails, for any reason, hands on to the next at the byte it
+reached, so one the kernel or the file system lacks costs one failed call,
+and a real fault such as a full disk is reported by the last one.
+
+| Method | Where | What it does |
+|---|---|---|
+| clone | Linux `FICLONE`: btrfs, XFS, bcachefs, ZFS 2.2 and later. macOS `clonefile`: APFS. | The copy shares the download's blocks; nothing is written. One file system only, but that includes two btrfs subvolumes, where a rename or a hard link fails. |
+| `copy_file_range` | Linux 5.3 and later | The file system copies: on the server for NFS and SMB, by sharing blocks between ZFS datasets, inside the kernel otherwise. Since Linux 5.19 it refuses two file systems of different kinds. |
+| `sendfile` | Linux | The kernel copies between its own buffers, across any two file systems. |
+| read and write | everywhere | This process copies through a 1 MiB buffer. The only method on Windows, where `CopyFileEx` would copy by path instead of through the open folder. |
+
+- **Cancelling:** kernel copies run 4 MiB per call and the import's
+  cancellation is checked between calls, as it is between buffers. A
+  clone is one call; cancellation is checked before it.
+- **What stays the same:** every method writes into the same exclusively
+  created partial file (on macOS the clone call creates it, and fails if
+  the name exists), through the open folder. The permissions, the sync,
+  the no-replace rename and the folder sync follow as for any copy. The
+  copy ends where the download ends when read, not at the size it had at
+  the start. A clone is dated now, like a copy. On macOS it keeps the
+  download's extended attributes and ACL, as a rename or a hard link does.
+- **Not done:** holes in a sparse download are filled in the copy, except
+  by a clone. Block cloning on Windows (ReFS) is not used.
 
 **Reruns.** A rerun with `import.json` present reports the same files. A
 rerun after a crash partway through treats a missing download with a file

@@ -145,7 +145,7 @@ func TestKernelProgress(t *testing.T) {
 			return nSrc, nDst, nCR
 		}}
 
-		wire := dotStuff(enc.Bytes())
+		wire := stuffDots(enc.Bytes())
 		if n := a.feed(wire); n != len(wire) || !bytes.Equal(a.part.Data, payload) {
 			t.Fatalf("kernel %s: consumed %d of %d bytes, decoded data equal: %v", k.name, n, len(wire), bytes.Equal(a.part.Data, payload))
 		}

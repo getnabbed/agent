@@ -1,0 +1,12 @@
+{
+  "program": "rar393",
+  "args": "a -m0 -v900b  -r",
+  "eligible": true,
+  "files": {
+    "Fête du cinéma — 映画.mkv": "cd048d9312005fa15ff6e559c593cdbd67288cb9b5756caa6b1381cf319ae83d",
+    "dir-ü/ñ.nfo": "808384884795402679a6cff172a70474cbf8b98483d07c1b11be55705ba662ee"
+  },
+  "dirs": [
+    "dir-ü"
+  ]
+}

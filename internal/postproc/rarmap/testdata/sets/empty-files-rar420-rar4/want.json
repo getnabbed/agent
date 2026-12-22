@@ -1,0 +1,10 @@
+{
+  "program": "rar420",
+  "args": "a -m0 -v700b ",
+  "eligible": true,
+  "files": {
+    "a.mkv": "aa5ff70e45adaba9c8188e3cf75f2ad8ccb73006b8e9f49b21181ef493e3a96b",
+    "empty.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "z-empty.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}

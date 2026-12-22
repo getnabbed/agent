@@ -131,7 +131,7 @@ func BenchmarkDecode(b *testing.B) {
 
 	var enc bytes.Buffer
 	yencDataLines(&enc, payload, 128)
-	wire := dotStuff(enc.Bytes())
+	wire := stuffDots(enc.Bytes())
 
 	for _, k := range testKernels() {
 		b.Run("kernel="+kernelName(k), func(b *testing.B) {

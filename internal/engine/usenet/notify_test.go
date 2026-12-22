@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
+	"time"
 
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
@@ -59,6 +60,12 @@ func TestCappedConnectionsRaiseANotice(t *testing.T) {
 	s := newFakeNNTP(t, "", "")
 	s.limit(2)
 
+	// A round trip keeps the first connections waiting on the network, as
+	// a real provider does, so the others are tried while work remains.
+	// Without it two connections finish the 40 articles before a third is
+	// dialled.
+	s.rtt = 4 * time.Millisecond
+
 	n := &fakeNotifier{}
 	e := notifyingEngine(t, n)
 	e.SetProvider("src-1", s.provider("", "", 6))
@@ -89,13 +96,16 @@ func TestCappedConnectionsRaiseANotice(t *testing.T) {
 func TestFullPoolResolvesTheCap(t *testing.T) {
 	s := newFakeNNTP(t, "", "")
 
+	// A round trip keeps the first connection waiting on the network, so
+	// the second opens while work remains: one alone finishes the 40
+	// articles in a few milliseconds.
+	s.rtt = 4 * time.Millisecond
+
 	n := &fakeNotifier{}
 	e := notifyingEngine(t, n)
 	e.SetProvider("src-1", s.provider("", "", 2))
 
-	// Enough articles that the second worker starts while the first is
-	// still fetching: one connection alone finishes 40 in a few milliseconds.
-	job, _ := buildJob(t, s, map[string][]byte{"a.bin": randBytes(1_000_000)}, 2_000, nil)
+	job, _ := buildJob(t, s, map[string][]byte{"a.bin": randBytes(80_000)}, 2_000, nil)
 	if _, err := e.Download(context.Background(), job, nil); err != nil {
 		t.Fatal(err)
 	}

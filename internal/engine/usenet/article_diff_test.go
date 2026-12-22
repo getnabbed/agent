@@ -258,7 +258,7 @@ func genArticle(rng *rand.Rand) []byte {
 
 		body = b.Bytes()
 		if rng.IntN(4) > 0 {
-			body = dotStuff(body)
+			body = stuffDots(body)
 		}
 	default:
 		body = genSoup(rng, nil, rng.IntN(1+rng.IntN(1500)), []int{0, 1, 2, 5, 15, 40}[rng.IntN(6)])

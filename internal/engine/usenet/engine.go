@@ -7,13 +7,13 @@ import (
 	"log/slog"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/getnabbed/agent/internal/engine"
-	"github.com/getnabbed/agent/internal/netguard"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
@@ -28,9 +28,10 @@ const (
 	// maxTransfers bounds articles being fetched, decoded and written at
 	// once, across every download and whatever the sources' connection
 	// limits add up to (up to 32 sources of 100 connections are accepted).
-	// It is also the most workers one download starts. An article holds at
-	// most maxArticleBytes and maxPartBytes while in flight, and typically
-	// under 2 MiB.
+	// It is also the most connections of one provider a download uses. An
+	// article holds at most maxArticleBytes and maxPartBytes while in
+	// flight, and typically under 2 MiB. Requests sent ahead on a connection
+	// hold nothing here: their replies wait in the socket.
 	maxTransfers = 128
 )
 
@@ -300,18 +301,9 @@ func (e *Engine) FetchFiles(ctx context.Context, job engine.Job, names []string)
 func (e *Engine) start(ctx context.Context, job engine.Job, ckptName string, want func(name string) bool, progress func(engine.Progress), main bool) (*engine.Result, error) {
 	route := e.route(job.SourceID)
 
-	workers := 0
-	for _, pl := range route {
-		if !pl.p.Backup {
-			workers += max(pl.p.Connections, 1)
-		}
-	}
-
-	if workers == 0 {
+	if !slices.ContainsFunc(route, func(pl *pool) bool { return !pl.p.Backup }) {
 		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_CLIENT, false, "%v", ErrNoProvider)
 	}
-
-	workers = min(workers, maxTransfers)
 
 	root, err := os.OpenRoot(job.Dir)
 	if err != nil {
@@ -344,8 +336,8 @@ func (e *Engine) start(ctx context.Context, job engine.Job, ckptName string, wan
 	defer func() { _ = data.Close() }()
 
 	d := &download{
-		e: e, root: root, data: data, nzb: nzb, route: route, workers: workers, ckpt: ckpt, ckptName: ckptName, want: want,
-		files:  map[int]*os.File{},
+		e: e, root: root, data: data, nzb: nzb, route: route, ckpt: ckpt, ckptName: ckptName, want: want,
+		files:  map[int]*outFile{},
 		sizes:  map[int]int64{},
 		ids:    e.sourceIDs(route),
 		served: map[*pool]*atomic.Int64{},
@@ -419,19 +411,21 @@ func (e *Engine) readNZB(root *os.Root, payloadPath string) (*NZB, error) {
 
 // download is one run of one job.
 type download struct {
-	e       *Engine
-	root    *os.Root // work dir: payload and checkpoint
-	data    *os.Root // work dir/data: downloaded files only
-	nzb     *NZB
-	route   []*pool
-	workers int
-	ckpt    *checkpoint
+	e     *Engine
+	root  *os.Root // work dir: payload and checkpoint
+	data  *os.Root // work dir/data: downloaded files only
+	nzb   *NZB
+	route []*pool
+	ckpt  *checkpoint
 	// ckptName is the checkpoint file; want selects the NZB files to fetch.
 	ckptName string
 	want     func(name string) bool
 
+	// filesMu guards files, never a write or a sync: see outFile.
 	filesMu sync.Mutex
-	files   map[int]*os.File
+	files   map[int]*outFile
+	// flushMu makes flush one at a time.
+	flushMu sync.Mutex
 
 	sizesMu sync.Mutex
 	sizes   map[int]int64
@@ -494,19 +488,7 @@ func (d *download) run(ctx context.Context, progress func(engine.Progress)) (*en
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
-	items := make(chan workItem)
-	var wg sync.WaitGroup
-
-	workers := min(d.workers, max(len(work), 1))
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			d.worker(ctx, cancel, items)
-		}()
-	}
-
-	// Progress and checkpoint tickers run until the workers finish.
+	// Progress and checkpoint tickers run until every article is fetched.
 	stop := make(chan struct{})
 	var bg sync.WaitGroup
 
@@ -516,17 +498,8 @@ func (d *download) run(ctx context.Context, progress func(engine.Progress)) (*en
 		d.background(stop, total, progress)
 	}()
 
-feed:
-	for _, it := range work {
-		select {
-		case items <- it:
-		case <-ctx.Done():
-			break feed
-		}
-	}
+	d.fetchAll(ctx, cancel, work)
 
-	close(items)
-	wg.Wait()
 	close(stop)
 	bg.Wait()
 
@@ -615,32 +588,6 @@ func (d *download) noteRun(missing int) {
 	}
 }
 
-// worker processes segments until items is closed or the run is cancelled.
-// Connections come from the shared pools, one per article.
-func (d *download) worker(ctx context.Context, fatal context.CancelCauseFunc, items <-chan workItem) {
-	for it := range items {
-		err := d.fetch(ctx, it)
-		checked := d.checked.Add(1)
-
-		var f *engine.Failure
-		switch {
-		case err == nil:
-		case ctx.Err() != nil:
-			return
-		case errors.As(err, &f):
-			fatal(f)
-			return
-		default:
-			missing := d.missing.Add(1)
-
-			if f := d.beyondRepair(missing, d.missingBytes.Add(it.segment.Bytes), checked); f != nil {
-				fatal(f)
-				return
-			}
-		}
-	}
-}
-
 // beyondRepair returns a failure once a release download has lost more
 // article data than its PAR2 recovery volumes could restore, so a release
 // taken down from every provider fails in minutes, not after every article
@@ -711,67 +658,6 @@ func humanBytes(n int64) string {
 	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "kMGTPE"[exp])
 }
 
-// fetch tries the article on each provider in route order. It returns nil
-// when written, a *engine.Failure when the download cannot continue, or
-// another error when no provider could supply the article.
-func (d *download) fetch(ctx context.Context, it workItem) error {
-	var (
-		lastErr    error
-		primaryOK  bool
-		primaryErr error
-	)
-
-	for _, pl := range d.route {
-		err := d.fetchFrom(ctx, pl, it)
-		if err == nil {
-			d.served[pl].Add(1)
-			return nil
-		}
-
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-
-		var de *diskError
-		if errors.As(err, &de) {
-			return engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "write: %v", de.err)
-		}
-
-		switch {
-		case errors.Is(err, ErrAuth) && !pl.p.Backup:
-			return engine.Fail(pb.FailureClass_FAILURE_CLASS_CLIENT, false, "usenet provider %s rejected the credentials", pl.p.Host)
-		case errors.Is(err, netguard.ErrBlocked) && !pl.p.Backup:
-			return engine.Fail(pb.FailureClass_FAILURE_CLASS_CLIENT, false, "usenet provider %s is on a local network address, which sources from the web app may not use unless network.allowed_ranges in the agent's config allows it", pl.p.Host)
-		case errors.Is(err, ErrAuth), errors.Is(err, netguard.ErrBlocked), errors.Is(err, ErrProviderDown), errors.Is(err, errPoolClosed):
-			// Unusable provider: try the next. A down primary only fails the
-			// download once every primary is down.
-			if !pl.p.Backup {
-				primaryErr = err
-			}
-		default:
-			if !pl.p.Backup {
-				primaryOK = true
-			}
-
-			if errors.Is(err, errDamaged) {
-				d.e.log.Debug("damaged article; trying next provider", "message_id", it.segment.MessageID, "provider", pl.p.Host, "err", err)
-			}
-		}
-
-		lastErr = err
-	}
-
-	if !primaryOK && primaryErr != nil && d.allPrimariesDown() {
-		return engine.Fail(pb.FailureClass_FAILURE_CLASS_CLIENT, true, "cannot reach any usenet provider: %v", primaryErr)
-	}
-
-	if !errors.Is(lastErr, ErrArticleNotFound) {
-		d.e.log.Warn("giving up on article", "message_id", it.segment.MessageID, "err", lastErr)
-	}
-
-	return lastErr
-}
-
 func (d *download) allPrimariesDown() bool {
 	for _, pl := range d.route {
 		if !pl.p.Backup && !pl.down() {
@@ -785,62 +671,6 @@ func (d *download) allPrimariesDown() bool {
 // errDamaged marks an article that arrived but failed its checksum or
 // contradicts the NZB. Another provider may hold a good copy.
 var errDamaged = errors.New("damaged article")
-
-// fetchFrom fetches one article from one provider, retrying only errors
-// that leave the connection in an unknown state.
-func (d *download) fetchFrom(ctx context.Context, pl *pool, it workItem) error {
-	var err error
-
-	for range segmentAttempts {
-		var c *conn
-
-		c, err = pl.get(ctx)
-		if err != nil {
-			return err
-		}
-
-		// The transfer slot is taken with a connection in hand, never the
-		// other way round. Every slot holder then has a connection and is
-		// moving data, so the wait ends, and a busy or down provider cannot
-		// hold slots another download's provider could use.
-		var release func()
-		if release, err = d.e.transferSlot(ctx); err != nil {
-			pl.put(c, true)
-			return err
-		}
-
-		// Closing the socket unblocks a read stuck on a cancelled run.
-		stop := context.AfterFunc(ctx, func() { _ = c.nc.Close() })
-
-		var part *Part
-		part, err = c.body(it.segment.MessageID)
-		if err == nil {
-			err = d.write(part, it)
-			part.Release()
-		}
-
-		release()
-		pl.put(c, stop() && !isConnErr(err))
-
-		var de *diskError
-		switch {
-		case err == nil, errors.Is(err, ErrArticleNotFound), errors.Is(err, errDamaged), errors.As(err, &de):
-			return err
-		case ctx.Err() != nil:
-			return ctx.Err()
-		}
-	}
-
-	return err
-}
-
-// isConnErr reports whether err leaves the connection in an unknown state.
-// A missing or damaged article, or a local write error, does not.
-func isConnErr(err error) bool {
-	var de *diskError
-
-	return err != nil && !errors.Is(err, ErrArticleNotFound) && !errors.Is(err, errDamaged) && !errors.As(err, &de)
-}
 
 // diskError marks a local write failure, which no retry can fix.
 type diskError struct{ err error }
@@ -870,12 +700,51 @@ func (d *download) write(part *Part, it workItem) error {
 	return nil
 }
 
-func (d *download) file(i int) (*os.File, error) {
+// outFile is an open data file. Writers take it with file and give it
+// back with their one WriteAt or Truncate, so the lock on the file table is
+// never held across a write, and flush knows which files to sync and when
+// one may be closed.
+type outFile struct {
+	f *os.File
+	// users counts callers between file and the end of their write.
+	users atomic.Int32
+	// dirty is set after each write and cleared by the flush that syncs it.
+	dirty atomic.Bool
+	// done is set, under filesMu, once every article of the file is
+	// finished: flush closes the file after syncing it.
+	done bool
+}
+
+// WriteAt writes b at off and gives the file back.
+func (o *outFile) WriteAt(b []byte, off int64) (int, error) {
+	n, err := o.f.WriteAt(b, off)
+
+	// Dirty only once the data is written, so that the flush clearing the
+	// mark syncs after the write. See flush.
+	o.dirty.Store(true)
+	o.users.Add(-1)
+
+	return n, err
+}
+
+// Truncate sets the file's size and gives the file back.
+func (o *outFile) Truncate(size int64) error {
+	err := o.f.Truncate(size)
+
+	o.dirty.Store(true)
+	o.users.Add(-1)
+
+	return err
+}
+
+// file returns file i for one WriteAt or Truncate, opening it if needed.
+func (d *download) file(i int) (*outFile, error) {
 	d.filesMu.Lock()
 	defer d.filesMu.Unlock()
 
-	if f, ok := d.files[i]; ok {
-		return f, nil
+	if o, ok := d.files[i]; ok {
+		o.users.Add(1)
+		return o, nil
 	}
 
 	f, err := d.data.OpenFile(d.nzb.Files[i].Name, os.O_RDWR|os.O_CREATE, 0o644)
@@ -883,40 +752,119 @@ func (d *download) file(i int) (*os.File, error) {
 		return nil, err
 	}
 
-	d.files[i] = f
+	o := &outFile{f: f}
+	o.users.Add(1)
+	d.files[i] = o
 
-	return f, nil
+	return o, nil
 }
 
+// fileDone marks file i as having no articles left to fetch, so the next
+// flush closes it.
+func (d *download) fileDone(i int) {
+	d.filesMu.Lock()
+	defer d.filesMu.Unlock()
+
+	if o, ok := d.files[i]; ok {
+		o.done = true
+	}
+}
+
+// truncate sets file i's final size once its articles are fetched, and
+// closes it: with files closed as they complete, a release of thousands
+// never has them all open at once.
 func (d *download) truncate(i int, size int64) error {
 	f, err := d.file(i)
 	if err != nil {
 		return err
 	}
 
-	return f.Truncate(size)
+	if err := f.Truncate(size); err != nil {
+		return err
+	}
+
+	d.filesMu.Lock()
+	delete(d.files, i)
+	d.filesMu.Unlock()
+
+	return f.f.Close()
 }
 
-// flush snapshots the checkpoint, fsyncs open files, then stores the
-// snapshot. Every segment in the snapshot was written before the snapshot
-// and is therefore covered by the sync, so the checkpoint never claims data
-// that is not on disk.
+// flush snapshots the checkpoint, fsyncs the files written since the last
+// flush, then stores the snapshot. Every segment in the snapshot was
+// written, and its file marked dirty, before the snapshot. Either this
+// flush finds the mark and syncs the file, or an earlier flush cleared the
+// mark and synced after that. So the checkpoint never claims data that is
+// not on disk.
+//
+// The file table is locked only to list the files, never while syncing:
+// writers go on during a slow sync.
 func (d *download) flush() error {
+	d.flushMu.Lock()
+	defer d.flushMu.Unlock()
+
 	raw, err := d.ckpt.snapshot()
 	if err != nil {
 		return err
 	}
 
+	var dirty []*outFile
+
 	d.filesMu.Lock()
-	for _, f := range d.files {
-		if err := f.Sync(); err != nil {
-			d.filesMu.Unlock()
-			return err
+	for _, o := range d.files {
+		if o.dirty.Swap(false) {
+			dirty = append(dirty, o)
 		}
 	}
 	d.filesMu.Unlock()
 
-	return writeCheckpoint(d.root, d.ckptName, raw)
+	var failed error
+
+	for _, o := range dirty {
+		// After a failure the rest stay dirty for the next flush.
+		if failed != nil {
+			o.dirty.Store(true)
+			continue
+		}
+
+		if err := o.f.Sync(); err != nil {
+			o.dirty.Store(true)
+			failed = err
+		}
+	}
+
+	if failed != nil {
+		return failed
+	}
+
+	if err := writeCheckpoint(d.root, d.ckptName, raw); err != nil {
+		return err
+	}
+
+	return d.closeDone()
+}
+
+// closeDone closes the files that have no articles left to fetch and
+// nothing unsynced. Only flush calls it, so no sync is running.
+func (d *download) closeDone() error {
+	d.filesMu.Lock()
+	defer d.filesMu.Unlock()
+
+	var first error
+
+	for i, o := range d.files {
+		if !o.done || o.users.Load() != 0 || o.dirty.Load() {
+			continue
+		}
+
+		if err := o.f.Close(); err != nil && first == nil {
+			first = err
+		}
+
+		delete(d.files, i)
+	}
+
+	return first
 }
 
 func (d *download) closeFiles() error {
@@ -924,8 +872,8 @@ func (d *download) closeFiles() error {
 	defer d.filesMu.Unlock()
 
 	var first error
-	for i, f := range d.files {
-		if err := f.Close(); err != nil && first == nil {
+	for i, o := range d.files {
+		if err := o.f.Close(); err != nil && first == nil {
 			first = err
 		}
 
