@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"os"
+	"sync"
 )
 
 // A kernel decodes the common sequences of yEnc data lines as they arrive
@@ -59,17 +60,21 @@ func kernelByName(name string) (k *kernel, ok bool) {
 	return nil, false
 }
 
-var chosenKernel = func() *kernel {
-	k, ok := kernelByName(os.Getenv(yencEnv))
+// selectKernel returns the kernel a value of yencEnv names.
+func selectKernel(name string) *kernel {
+	k, ok := kernelByName(name)
 	if !ok {
 		// An unknown or unsupported name must not change results, only speed.
 		return portableKernel
 	}
 
 	return k
-}()
+}
 
-func activeKernel() *kernel { return chosenKernel }
+// activeKernel is the kernel the environment selects. It is chosen at the
+// first call and not when the package's variables are set: the
+// architecture files add their kernels in init functions, which run later.
+var activeKernel = sync.OnceValue(func() *kernel { return selectKernel(os.Getenv(yencEnv)) })
 
 const (
 	swarOnes  = 0x0101010101010101

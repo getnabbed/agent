@@ -3,7 +3,11 @@ package usenet
 import (
 	"bytes"
 	"math/rand/v2"
+	"os"
+	"runtime"
 	"testing"
+
+	"golang.org/x/sys/cpu"
 )
 
 // checkKernel calls kernel k on src from pos and checks its contract: what
@@ -157,5 +161,56 @@ func TestKernelProgress(t *testing.T) {
 		}
 
 		a.part.Release()
+	}
+}
+
+// TestKernelSelection checks which kernel a connection's reader gets: the
+// fastest one the CPU has unless the environment names another, and the
+// portable one for a name that is unknown here.
+func TestKernelSelection(t *testing.T) {
+	if got := selectKernel(""); got != kernels[0] {
+		t.Fatalf("got kernel %s by default, want the fastest, %s", kernelName(got), kernels[0].name)
+	}
+
+	if got := selectKernel("auto"); got != kernels[0] {
+		t.Fatalf("got kernel %s for auto, want the fastest, %s", kernelName(got), kernels[0].name)
+	}
+
+	if got := selectKernel("scalar"); got != nil {
+		t.Fatalf("got kernel %s for scalar, want none", got.name)
+	}
+
+	for _, name := range []string{"portable", "no such kernel"} {
+		if got := selectKernel(name); got != portableKernel {
+			t.Fatalf("got kernel %s for %q, want portable", kernelName(got), name)
+		}
+	}
+
+	for _, k := range kernels {
+		if got := selectKernel(k.name); got != k {
+			t.Fatalf("got kernel %s for %q", kernelName(got), k.name)
+		}
+	}
+
+	// The vector kernels must be in the list by the time one is chosen.
+	fastest := "portable"
+
+	switch {
+	case runtime.GOARCH == "arm64":
+		fastest = "neon"
+	case runtime.GOARCH == "amd64" && cpu.X86.HasAVX2 && cpu.X86.HasPOPCNT:
+		fastest = "avx2"
+	case runtime.GOARCH == "amd64" && cpu.X86.HasSSSE3 && cpu.X86.HasSSE41 && cpu.X86.HasPOPCNT:
+		fastest = "sse4"
+	}
+
+	if kernels[0].name != fastest {
+		t.Fatalf("got %s as the fastest kernel on this CPU, want %s", kernels[0].name, fastest)
+	}
+
+	// What a new connection decodes with is what the environment selects.
+	want := selectKernel(os.Getenv(yencEnv))
+	if got := newArticleReader().kern; got != want {
+		t.Fatalf("got kernel %s in a new reader, want %s", kernelName(got), kernelName(want))
 	}
 }
