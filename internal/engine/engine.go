@@ -59,6 +59,10 @@ type Result struct {
 	// Deferred lists files deliberately not downloaded, such as PAR2
 	// recovery volumes fetched only if repair needs them.
 	Deferred []string `json:"deferred,omitempty"`
+	// DeferredBlocks gives, for a deferred recovery volume whose name does
+	// not say, about how many recovery blocks it holds. The figure is an
+	// estimate from the volume's size.
+	DeferredBlocks map[string]int `json:"deferred_blocks,omitempty"`
 	// Stats summarise the transfer, for DownloadUpdate.stats.
 	Stats *Stats `json:"stats,omitempty"`
 }

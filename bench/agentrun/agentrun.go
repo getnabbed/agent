@@ -395,6 +395,25 @@ func stages(start, end time.Time, at map[pb.DownloadState]time.Time, marks map[s
 	t, ok = state(download.Importing)
 	add("place", t, ok)
 
+	// A state change is timed when its event is read, a little after it
+	// happened, and a log message when it is written. With an assembly
+	// that takes milliseconds a message can so carry an earlier time than
+	// the state it was logged in. Stages follow one another: none begins
+	// before the one ahead of it.
+	latest := start
+
+	for i := range points {
+		if !points[i].ok {
+			continue
+		}
+
+		if points[i].t.Before(latest) {
+			points[i].t = latest
+		}
+
+		latest = points[i].t
+	}
+
 	var out []Stage
 
 	for i, p := range points {

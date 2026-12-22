@@ -20,6 +20,10 @@ const (
 type checkpoint struct {
 	mu    sync.Mutex
 	Files map[int]*fileState `json:"files"`
+	// Direct describes the RAR set being written straight into the files
+	// it holds, if any; see direct.go. The segments of its volumes are on
+	// disk in those files, not in volume files.
+	Direct *directState `json:"direct,omitempty"`
 }
 
 type fileState struct {
@@ -129,4 +133,28 @@ func writeCheckpoint(root *os.Root, name string, raw []byte) error {
 	}
 
 	return root.Rename(tmp, name)
+}
+
+// forget drops what is known of a file, so its articles are fetched again.
+func (c *checkpoint) forget(file int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	delete(c.Files, file)
+}
+
+// setDirect replaces the description of the set written once.
+func (c *checkpoint) setDirect(s *directState) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.Direct = s
+}
+
+// direct returns the description of the set written once, or nil.
+func (c *checkpoint) direct() *directState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.Direct
 }

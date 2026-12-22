@@ -30,6 +30,8 @@ type repair struct {
 	volumes []string // volumes already in the work directory
 	log     *slog.Logger
 	fetched int // recovery volumes fetched for this repair
+	// open, if set, opens the files repair reads and rebuilds.
+	open func(name string, flag int, perm os.FileMode) (par2.RepairFile, error)
 }
 
 func (r *repair) run(ctx context.Context) error {
@@ -75,6 +77,7 @@ func (r *repair) run(ctx context.Context) error {
 		Target:   func(f *par2.File) string { return r.targets[f] },
 		Memory:   r.a.RepairMemory,
 		Progress: r.a.repairProgress,
+		Open:     r.open,
 	})
 	if err != nil {
 		return classifyRepair(ctx, err)
@@ -212,6 +215,11 @@ func (r *repair) candidates(tried map[string]bool) []volume {
 
 	for _, name := range r.res.Deferred {
 		n, ok := par2.VolumeBlocks(name)
+		if !ok {
+			// A volume known by its content: the download estimated it.
+			n, ok = r.res.DeferredBlocks[name]
+		}
+
 		if !ok || tried[name] || have[name] >= n {
 			continue
 		}

@@ -27,6 +27,10 @@ import (
 // maxIndexBytes bounds one PAR2 index file. Real ones are kilobytes.
 const maxIndexBytes = 32 << 20
 
+// sniffBytes is how much of a file's start is read to tell a PAR2 file by
+// its content.
+const sniffBytes = 1 << 20
+
 // Assembler verifies downloads against their PAR2 recovery set, restores
 // obfuscated file names, repairs damaged and missing files, extracts RAR,
 // 7z and ZIP archives into extracted/, and then deletes the archives and
@@ -66,6 +70,22 @@ type Fetcher interface {
 	FetchFiles(ctx context.Context, job engine.Job, names []string) (*engine.Result, error)
 }
 
+// proofTaker is a Fetcher that remembers what a download it ran knew
+// about its files. The usenet engine is one.
+type proofTaker interface {
+	TakeProof(dir string) *usenet.Proof
+}
+
+// takeProof returns what the download knew about the files in the job's
+// work directory, or nil: then every file is read, as after a restart.
+func (a *Assembler) takeProof(job engine.Job) *usenet.Proof {
+	if t, ok := a.Fetcher.(proofTaker); ok {
+		return t.TakeProof(job.Dir)
+	}
+
+	return nil
+}
+
 // Assemble implements download.Assembler. It can run again on its own
 // output: files already renamed are found under their new names, and a
 // finished extraction is not repeated.
@@ -84,36 +104,85 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 
 	defer func() { _ = root.Close() }()
 
+	// Taken even when it will not be used: it describes the files as the
+	// download left them, and no later run may rely on it.
+	proof := a.takeProof(job)
+
 	if m, ok := readMarker(root); ok {
 		return finish(root, m, log), nil
 	}
 
+	dv, err := openDirect(root, proof, log)
+	if err != nil {
+		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "open the rar set written once: %v", err)
+	}
+
+	if dv == nil {
+		return a.assemble(ctx, root, job, res, proof, nil, log)
+	}
+
+	defer dv.close()
+
+	// The set is handled as it was written, and the ordinary way if that
+	// turns out not to hold. Notes are kept aside until it is known which,
+	// so the ordinary way does not tell of the same things twice.
+	notes := job.Notes
+	job.Notes = &engine.Notes{}
+
+	err = dv.usable()
+	if err == nil {
+		var out *engine.Result
+
+		out, err = a.assemble(ctx, root, job, res, proof, dv, log)
+		if !errors.Is(err, errNotDirect) {
+			notes.Append(job.Notes.Drain())
+			return out, err
+		}
+	}
+
+	log.Info("extracting the rar set the ordinary way", "reason", err)
+
+	job.Notes = notes
+
+	if err := dv.materialise(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "write out the rar volumes: %v", err)
+	}
+
+	return a.assemble(ctx, root, job, res, nil, nil, log)
+}
+
+// assemble is Assemble once the work directory is open. dv is the RAR
+// set the download wrote once, or nil; with it, an error wrapping
+// errNotDirect asks for the set to be written out as volume files and
+// assembled again without it.
+func (a *Assembler) assemble(
+	ctx context.Context, root *os.Root, job engine.Job, res *engine.Result, proof *usenet.Proof, dv *directView, log *slog.Logger,
+) (*engine.Result, error) {
 	files, err := listFiles(root, res)
 	if err != nil {
 		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "list files: %v", err)
 	}
 
-	var index, volumes, data []string
-	for _, f := range files {
-		switch {
-		case par2.IsVolume(f):
-			// Recovery volumes are only fetched for repair.
-			volumes = append(volumes, f)
-		case strings.EqualFold(path.Ext(f), ".par2"):
-			index = append(index, f)
-		default:
-			data = append(data, f)
-		}
-	}
-
+	files = dv.with(files)
+	index, volumes, data := sortFiles(root, files)
 	par2Files := slices.Concat(index, volumes)
+
+	// A release whose every PAR2 file carries recovery slices is described
+	// by any of them: the smallest stands in for the index.
+	if len(index) == 0 && len(volumes) > 0 {
+		index = []string{smallest(root, volumes)}
+	}
 
 	if len(index) == 0 {
 		if err := withoutPar2(res); err != nil {
 			return nil, err
 		}
 
-		return a.unpack(ctx, root, job, files, par2Files, log)
+		return a.unpack(ctx, root, job, files, par2Files, dv, false, log)
 	}
 
 	p, set, err := readSet(root, index)
@@ -124,7 +193,7 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 			return nil, err
 		}
 
-		return a.unpack(ctx, root, job, files, par2Files, log)
+		return a.unpack(ctx, root, job, files, par2Files, dv, false, log)
 	}
 
 	dir := path.Dir(index[0])
@@ -138,8 +207,17 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 	// Every protected file is hashed in full, even with no articles missing.
 	// A yEnc CRC is optional, and only proves an article arrived as its
 	// poster encoded it, not that it holds the data the PAR2 set describes.
-	rep, err := par2.Verify(ctx, root.FS(), set, data, par2.VerifyOptions{
+	//
+	// What the download hashed while it wrote the files counts as read: see
+	// par2.Hasher for what that proves.
+	var hasher *par2.Hasher
+	if proof != nil {
+		hasher = proof.Hasher
+	}
+
+	rep, err := par2.Verify(ctx, dv.fsys(root), set, data, par2.VerifyOptions{
 		Target: func(f *par2.File) string { return targets[f] },
+		Hasher: hasher,
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -149,7 +227,7 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "verify: %v", err)
 	}
 
-	renamed := a.restoreNames(root, rep, targets, log)
+	renamed := a.restoreNames(root, dv, rep, targets, log)
 	if len(renamed) > 0 {
 		job.Notes.Info("name.restored", fmt.Sprintf("Restored %d obfuscated file names from PAR2", len(renamed)), "count", len(renamed))
 	}
@@ -166,7 +244,7 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 	if rep.Complete() {
 		log.Info("par2 verification passed", "files", len(rep.Files), "renamed", len(renamed))
 		job.Notes.Info("par2.verified", fmt.Sprintf("PAR2 verified %d files", len(rep.Files)), "files", len(rep.Files))
-		return a.unpack(ctx, root, job, current, par2Files, log)
+		return a.unpack(ctx, root, job, current, par2Files, dv, false, log)
 	}
 
 	// Repair works on the files where they are now.
@@ -181,6 +259,11 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 		targets: targets, volumes: volumes, log: log,
 	}
 
+	// Volumes written once are repaired where their bytes are.
+	if dv != nil {
+		r.open = dv.repairOpen
+	}
+
 	if err := r.run(ctx); err != nil {
 		return nil, err
 	}
@@ -191,14 +274,76 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "list files: %v", err)
 	}
 
-	par2Files = par2Files[:0]
+	files = dv.with(files)
+	index, volumes, _ = sortFiles(root, files)
+
+	return a.unpack(ctx, root, job, files, slices.Concat(index, volumes), dv, true, log)
+}
+
+// sortFiles sorts the downloaded files into PAR2 index files, PAR2
+// recovery volumes and the rest. A PAR2 file is known by its name or by
+// its content: obfuscated posts name them like any other file.
+func sortFiles(root *os.Root, files []string) (index, volumes, data []string) {
 	for _, f := range files {
-		if strings.EqualFold(path.Ext(f), ".par2") {
-			par2Files = append(par2Files, f)
+		switch {
+		case par2.IsVolume(f):
+			// Recovery volumes are only fetched for repair.
+			volumes = append(volumes, f)
+		case strings.EqualFold(path.Ext(f), ".par2"):
+			index = append(index, f)
+		default:
+			switch sniff(root, f) {
+			case par2.Volume:
+				volumes = append(volumes, f)
+			case par2.Index:
+				index = append(index, f)
+			default:
+				data = append(data, f)
+			}
 		}
 	}
 
-	return a.unpack(ctx, root, job, files, par2Files, log)
+	return index, volumes, data
+}
+
+// sniff reads the start of a file to tell whether it is a PAR2 file.
+func sniff(root *os.Root, name string) par2.Kind {
+	f, err := root.Open(name)
+	if err != nil {
+		return par2.NotPAR2
+	}
+
+	defer func() { _ = f.Close() }()
+
+	head := make([]byte, 64)
+
+	n, _ := io.ReadFull(f, head)
+	if !par2.IsPAR2(head[:n]) {
+		return par2.NotPAR2
+	}
+
+	// Only now the megabyte that says which kind it is.
+	rest, _ := io.ReadAll(io.LimitReader(f, sniffBytes-int64(n)))
+
+	return par2.Sniff(append(head[:n], rest...))
+}
+
+// smallest returns the smallest of the named files.
+func smallest(root *os.Root, names []string) string {
+	best, size := names[0], int64(-1)
+
+	for _, name := range names {
+		fi, err := root.Stat(name)
+		if err != nil {
+			continue
+		}
+
+		if size < 0 || fi.Size() < size {
+			best, size = name, fi.Size()
+		}
+	}
+
+	return best
 }
 
 // withoutPar2 decides a release that has no usable PAR2 index: it can
@@ -213,8 +358,12 @@ func withoutPar2(res *engine.Result) error {
 }
 
 // restoreNames renames files found under another name to their recovery-set
-// name, when that name is free. It returns old path to new path.
-func (a *Assembler) restoreNames(root *os.Root, rep *par2.Report, targets map[*par2.File]string, log *slog.Logger) map[string]string {
+// name, when that name is free. It returns old path to new path. A volume
+// of a set written once has no file to rename: it is known by the new
+// name from then on.
+func (a *Assembler) restoreNames(
+	root *os.Root, dv *directView, rep *par2.Report, targets map[*par2.File]string, log *slog.Logger,
+) map[string]string {
 	renamed := map[string]string{}
 
 	for _, r := range rep.Files {
@@ -235,7 +384,14 @@ func (a *Assembler) restoreNames(root *os.Root, rep *par2.Report, targets map[*p
 			continue
 		}
 
-		if err := root.Rename(r.Found, to); err != nil {
+		if _, taken := dv.volume(to); taken {
+			log.Warn("not restoring file name: the name is taken", "from", r.Found, "to", to)
+			continue
+		}
+
+		if n, ok := dv.volume(r.Found); ok {
+			dv.names[n] = to
+		} else if err := root.Rename(r.Found, to); err != nil {
 			log.Warn("restore file name", "from", r.Found, "to", to, "err", err)
 			continue
 		}

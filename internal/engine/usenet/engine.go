@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/getnabbed/agent/internal/engine"
+	"github.com/getnabbed/agent/internal/par2"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
@@ -51,6 +52,17 @@ type Engine struct {
 	// transfers holds a token for each article in flight; see maxTransfers.
 	transfers chan struct{}
 
+	// singlePass makes a release download hash its files while it writes
+	// them and write stored RAR sets straight into the files they hold;
+	// see single.go. NABBED_USENET_WRITE_ONCE=0 turns it off.
+	singlePass bool
+	// writeOnce lets the single pass write a stored RAR set straight into
+	// the files it holds; see direct.go.
+	writeOnce bool
+
+	proofMu sync.Mutex
+	proofs  []*Proof
+
 	mu        sync.Mutex
 	providers []*registered // priority order
 	stop      chan struct{}
@@ -70,12 +82,14 @@ func New(log *slog.Logger) *Engine {
 	}
 
 	e := &Engine{
-		timeout:   60 * time.Second,
-		backoff:   dialBackoff,
-		log:       log.With("engine", "usenet"),
-		transfers: make(chan struct{}, maxTransfers),
-		stop:      make(chan struct{}),
-		stopped:   make(chan struct{}),
+		timeout:    60 * time.Second,
+		backoff:    dialBackoff,
+		log:        log.With("engine", "usenet"),
+		transfers:  make(chan struct{}, maxTransfers),
+		singlePass: os.Getenv(writeOnceEnv) != "0",
+		writeOnce:  os.Getenv(writeOnceEnv) != "0",
+		stop:       make(chan struct{}),
+		stopped:    make(chan struct{}),
 	}
 
 	go e.janitor()
@@ -335,8 +349,13 @@ func (e *Engine) start(ctx context.Context, job engine.Job, ckptName string, wan
 
 	defer func() { _ = data.Close() }()
 
+	if main {
+		// What an earlier run knew of this job's files no longer holds.
+		e.dropProof(job.Dir)
+	}
+
 	d := &download{
-		e: e, root: root, data: data, nzb: nzb, route: route, ckpt: ckpt, ckptName: ckptName, want: want,
+		e: e, dir: job.Dir, root: root, data: data, nzb: nzb, route: route, ckpt: ckpt, ckptName: ckptName, want: want,
 		files:  map[int]*outFile{},
 		sizes:  map[int]int64{},
 		ids:    e.sourceIDs(route),
@@ -411,7 +430,9 @@ func (e *Engine) readNZB(root *os.Root, payloadPath string) (*NZB, error) {
 
 // download is one run of one job.
 type download struct {
-	e     *Engine
+	e *Engine
+	// dir is the job's work directory, which root is open on.
+	dir   string
 	root  *os.Root // work dir: payload and checkpoint
 	data  *os.Root // work dir/data: downloaded files only
 	nzb   *NZB
@@ -448,6 +469,30 @@ type download struct {
 	notes  *engine.Notes
 	// main is set for a release download, not a fetch of recovery volumes.
 	main bool
+
+	// total is the size of everything the run downloads, for progress.
+	total atomic.Int64
+
+	// What follows is the single pass of single.go and direct.go. All of
+	// it is set between two fetchAll calls, when no article is in flight.
+
+	// probing is set while the first articles of every file are fetched;
+	// spans then records where each one went.
+	probing atomic.Bool
+	spansMu sync.Mutex
+	spans   map[int][]span
+	// gaps counts, per file, the probed articles no provider had: seg is
+	// their number and n their bytes.
+	gaps map[int]span
+	// hasher hashes the files as they are written; feeds holds each NZB
+	// file's part in it, nil for a file that is not hashed.
+	hasher *par2.Hasher
+	feeds  []*par2.FileHasher
+	// partLen is the length of each hashed file's first article.
+	partLen []int64
+	// direct is the RAR set being written straight into the files it
+	// holds, or nil.
+	direct *directRun
 }
 
 func (d *download) run(ctx context.Context, progress func(engine.Progress)) (*engine.Result, error) {
@@ -456,9 +501,14 @@ func (d *download) run(ctx context.Context, progress func(engine.Progress)) (*en
 		total    int64
 		result   engine.Result
 		included []int
+		resumed  bool
 	)
 
 	d.recovery, d.repairKnown = recoveryCapacity(d.nzb)
+
+	if d.main {
+		d.resumeDirect()
+	}
 
 	for i, f := range d.nzb.Files {
 		if !d.want(f.Name) {
@@ -476,12 +526,16 @@ func (d *download) run(ctx context.Context, progress func(engine.Progress)) (*en
 
 			if d.ckpt.isDone(i, s) {
 				d.doneBytes.Add(seg.Bytes)
+				resumed = true
+
 				continue
 			}
 
 			work = append(work, workItem{file: i, seg: s, segment: seg})
 		}
 	}
+
+	d.total.Store(total)
 
 	runStart, runStartAt := d.doneBytes.Load(), time.Now()
 
@@ -495,10 +549,36 @@ func (d *download) run(ctx context.Context, progress func(engine.Progress)) (*en
 	bg.Add(1)
 	go func() {
 		defer bg.Done()
-		d.background(stop, total, progress)
+		d.background(stop, progress)
 	}()
 
+	// A run that starts from nothing learns what the files are from their
+	// first articles before it fetches the rest. A resumed one carries on
+	// the way it began.
+	if d.main && d.e.singlePass && !resumed && d.direct == nil {
+		var put []deferred
+
+		work, included, put = d.single(ctx, cancel, included)
+
+		for _, p := range put {
+			result.Deferred = append(result.Deferred, p.name)
+
+			if p.blocks > 0 {
+				if result.DeferredBlocks == nil {
+					result.DeferredBlocks = map[string]int{}
+				}
+
+				result.DeferredBlocks[p.name] = p.blocks
+			}
+		}
+	}
+
 	d.fetchAll(ctx, cancel, work)
+
+	// Every article is written; what is left of hashing them is short.
+	if d.hasher != nil {
+		d.hasher.Wait()
+	}
 
 	close(stop)
 	bg.Wait()
@@ -519,7 +599,10 @@ func (d *download) run(ctx context.Context, progress func(engine.Progress)) (*en
 		name := d.nzb.Files[i].Name
 		size := d.ckpt.size(i)
 
-		if size > 0 {
+		// A volume written straight into the files it holds has no file of
+		// its own to size. It is still listed: assembly serves its bytes
+		// under this path (see LoadDirect).
+		if size > 0 && !d.direct.holds(i) {
 			if err := d.truncate(i, size); err != nil {
 				return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "size %s: %v", name, err)
 			}
@@ -545,6 +628,10 @@ func (d *download) run(ctx context.Context, progress func(engine.Progress)) (*en
 
 	if err := d.closeFiles(); err != nil {
 		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "close: %v", err)
+	}
+
+	if d.main {
+		d.e.putProof(d.proof())
 	}
 
 	return &result, nil
@@ -679,19 +766,40 @@ func (e *diskError) Error() string { return e.err.Error() }
 
 func (e *diskError) Unwrap() error { return e.err }
 
-// write writes one decoded article at its offset.
+// write writes one decoded article at its offset: in its file, or, for a
+// volume of a RAR set written once, in the files the volume holds.
 func (d *download) write(part *Part, it workItem) error {
 	if err := d.claimSize(it.file, part.FileSize); err != nil {
 		return fmt.Errorf("%w: %w", errDamaged, err)
 	}
 
-	f, err := d.file(it.file)
-	if err != nil {
-		return &diskError{err}
+	off := part.Begin - 1
+
+	if d.direct.holds(it.file) {
+		if err := d.writeDirect(it.file, off, part.Data); err != nil {
+			return err
+		}
+	} else {
+		f, err := d.file(it.file)
+		if err != nil {
+			return &diskError{err}
+		}
+
+		if _, err := f.WriteAt(part.Data, off); err != nil {
+			return &diskError{err}
+		}
 	}
 
-	if _, err := f.WriteAt(part.Data, part.Begin-1); err != nil {
-		return &diskError{err}
+	if d.probing.Load() {
+		d.noteSpan(it, off, int64(len(part.Data)))
+	}
+
+	// Hashed from the bytes that were written, before their buffer goes
+	// back to its pool.
+	if d.feeds != nil {
+		if fh := d.feeds[it.file]; fh != nil {
+			fh.Wrote(off, part.Data)
+		}
 	}
 
 	d.ckpt.markDone(it.file, it.seg, part.FileSize)
@@ -747,7 +855,18 @@ func (d *download) file(i int) (*outFile, error) {
 		return o, nil
 	}
 
-	f, err := d.data.OpenFile(d.nzb.Files[i].Name, os.O_RDWR|os.O_CREATE, 0o644)
+	var (
+		f   *os.File
+		err error
+	)
+
+	if i < 0 {
+		// A file of a RAR set written once: made when the set was laid out.
+		f, err = d.root.OpenFile(storePath(i), os.O_RDWR, 0)
+	} else {
+		f, err = d.data.OpenFile(d.nzb.Files[i].Name, os.O_RDWR|os.O_CREATE, 0o644)
+	}
+
 	if err != nil {
 		return nil, err
 	}
@@ -883,7 +1002,7 @@ func (d *download) closeFiles() error {
 	return first
 }
 
-func (d *download) background(stop <-chan struct{}, total int64, progress func(engine.Progress)) {
+func (d *download) background(stop <-chan struct{}, progress func(engine.Progress)) {
 	pt := time.NewTicker(engine.ProgressInterval)
 	defer pt.Stop()
 
@@ -901,7 +1020,7 @@ func (d *download) background(stop <-chan struct{}, total int64, progress func(e
 			if progress != nil {
 				cur := d.doneBytes.Load()
 				speed := int64(float64(cur-start) / max(time.Since(startAt).Seconds(), 0.001))
-				progress(engine.Progress{Bytes: cur, Total: total, SpeedBps: speed})
+				progress(engine.Progress{Bytes: cur, Total: d.total.Load(), SpeedBps: speed})
 			}
 
 			return
@@ -914,7 +1033,7 @@ func (d *download) background(stop <-chan struct{}, total int64, progress func(e
 			speed := meter.Add(now, cur)
 
 			if progress != nil {
-				progress(engine.Progress{Bytes: cur, Total: total, SpeedBps: speed})
+				progress(engine.Progress{Bytes: cur, Total: d.total.Load(), SpeedBps: speed})
 			}
 		}
 	}

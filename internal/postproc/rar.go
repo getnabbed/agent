@@ -11,7 +11,7 @@ import (
 // volumes it read. Volumes are opened through the work directory's root,
 // and a .partN.rar set's volumes are found by number (see rarVolumes).
 func (x *extractor) rar(name string) ([]string, error) {
-	vols, err := newRARVolumes(x.root.FS(), x.files, name)
+	vols, err := newRARVolumes(x.fsys, x.files, name)
 	if err != nil {
 		return nil, err
 	}

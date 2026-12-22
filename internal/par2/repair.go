@@ -49,7 +49,29 @@ type RepairOptions struct {
 	Progress func(done, total int)
 	// Workers is how many goroutines compute and read; 0 means GOMAXPROCS.
 	Workers int
+	// Open, if set, opens every file Repair reads or writes, in place of
+	// the root's own OpenFile: the set's files and the recovery volumes,
+	// by the paths the report and the set give them. It lets a caller
+	// serve files that do not exist as such, for example RAR volumes whose
+	// bytes were written straight into the files they hold. It takes the
+	// flags of os.OpenFile.
+	Open func(name string, flag int, perm os.FileMode) (RepairFile, error)
 }
+
+// RepairFile is a file as Repair uses one. *os.File is one.
+type RepairFile interface {
+	io.ReaderAt
+	io.WriterAt
+	// Truncate sets the file's size. A file that cannot change size
+	// accepts its own size and refuses any other.
+	Truncate(size int64) error
+	// Sync makes what was written durable.
+	Sync() error
+	Close() error
+}
+
+// opener opens the files of one repair.
+type opener func(name string, flag int, perm os.FileMode) (RepairFile, error)
 
 // slot is one input slice of the recovery set.
 type slot struct {
@@ -62,7 +84,7 @@ type slot struct {
 // repairJob is a repair being carried out.
 type repairJob struct {
 	ctx   context.Context
-	root  *os.Root
+	open  opener
 	g     *field
 	size  int64 // slice size
 	have  []slot
@@ -94,9 +116,15 @@ func Repair(ctx context.Context, root *os.Root, set *Set, rep *Report, o RepairO
 		byID[r.File.ID] = r
 	}
 
-	j := &repairJob{ctx: ctx, root: root, g: gf(), size: set.SliceSize, workers: o.Workers, kernel: active}
+	j := &repairJob{ctx: ctx, open: o.Open, g: gf(), size: set.SliceSize, workers: o.Workers, kernel: active}
 	if j.workers <= 0 {
 		j.workers = defaultWorkers()
+	}
+
+	if j.open == nil {
+		j.open = func(name string, flag int, perm os.FileMode) (RepairFile, error) {
+			return root.OpenFile(name, flag, perm)
+		}
 	}
 
 	var fix []FileResult // files to rewrite, with the path to use
@@ -164,7 +192,7 @@ func Repair(ctx context.Context, root *os.Root, set *Set, rep *Report, o RepairO
 		}
 
 		// Never replace a file that appeared under the name since Verify.
-		f, err := root.OpenFile(r.Found, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+		f, err := j.open(r.Found, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
 		if err != nil {
 			return fmt.Errorf("create %s: %w", r.Found, err)
 		}
@@ -190,7 +218,7 @@ func Repair(ctx context.Context, root *os.Root, set *Set, rep *Report, o RepairO
 		}
 	}
 
-	return finishAll(ctx, root, fix, j.workers)
+	return finishAll(ctx, j.open, fix, j.workers)
 }
 
 // plan chooses recovery slices for the lost slices, inverts their matrix
@@ -395,7 +423,7 @@ func (j *repairJob) pass(off int64) error {
 		acc[p] = j.acc[p][:n]
 	}
 
-	files := &handles{root: j.root, flag: os.O_RDONLY}
+	files := &handles{open: j.open, flag: os.O_RDONLY}
 	defer func() { _ = files.close() }()
 
 	if err := j.readRecovery(files, off, acc); err != nil {
@@ -472,7 +500,7 @@ func (j *repairJob) readRegions(files *handles, regs []region, bufs [][]byte) (i
 // readRegion reads r into buf and zero-pads it. Unless strict, a file
 // shorter than expected reads as zeros; a present slice is only read where
 // its file verified, so that is the zero padding of a short file.
-func readRegion(f *os.File, r region, buf []byte) error {
+func readRegion(f RepairFile, r region, buf []byte) error {
 	valid := min(r.valid, int64(len(buf)))
 	n := 0
 
@@ -650,7 +678,7 @@ func (j *repairJob) rebuild(off, n int64, acc [][]byte) error {
 		}
 	}
 
-	writes := &handles{root: j.root, flag: os.O_RDWR}
+	writes := &handles{open: j.open, flag: os.O_RDWR}
 	defer func() { _ = writes.close() }()
 
 	var coef []uint16
@@ -674,7 +702,7 @@ func (j *repairJob) rebuild(off, n int64, acc [][]byte) error {
 		for i, m := range group {
 			s := j.lost[m]
 
-			f, err := writes.open(s.path)
+			f, err := writes.get(s.path)
 			if err != nil {
 				return err
 			}
@@ -699,7 +727,7 @@ func (j *repairJob) valid(s slot, off, n int64) int64 {
 // finishAll truncates each repaired file to its declared size, syncs it and
 // checks its MD5. A file's MD5 is one stream, so files are hashed several
 // at a time, and two to a goroutine where md5Write2 pairs them.
-func finishAll(ctx context.Context, root *os.Root, fix []FileResult, workers int) error {
+func finishAll(ctx context.Context, open opener, fix []FileResult, workers int) error {
 	per := 1
 	if md5Paired {
 		per = 2
@@ -711,16 +739,17 @@ func finishAll(ctx context.Context, root *os.Root, fix []FileResult, workers int
 	}
 
 	return forEach(ctx, (len(fix)+per-1)/per, workers, func(ctx context.Context, i int) error {
-		return finish(ctx, root, fix[per*i:min(per*i+per, len(fix))])
+		return finish(ctx, open, fix[per*i:min(per*i+per, len(fix))])
 	})
 }
 
 // finish is finishAll for one or two files.
-func finish(ctx context.Context, root *os.Root, fix []FileResult) error {
-	files := make([]*os.File, len(fix))
+func finish(ctx context.Context, open opener, fix []FileResult) error {
+	files := make([]RepairFile, len(fix))
+	readers := make([]io.Reader, len(fix))
 
 	for i, r := range fix {
-		f, err := root.OpenFile(r.Found, os.O_RDWR, 0)
+		f, err := open(r.Found, os.O_RDWR, 0)
 		if err != nil {
 			return fmt.Errorf("open %s: %w", r.Found, err)
 		}
@@ -736,6 +765,7 @@ func finish(ctx context.Context, root *os.Root, fix []FileResult) error {
 		}
 
 		files[i] = f
+		readers[i] = io.NewSectionReader(f, 0, r.File.Size)
 	}
 
 	var (
@@ -745,9 +775,9 @@ func finish(ctx context.Context, root *os.Root, fix []FileResult) error {
 	)
 
 	if len(fix) == 2 {
-		sums, failed, err = md5Two(ctx, files[0], fix[0].File.Size, files[1], fix[1].File.Size)
+		sums, failed, err = md5Two(ctx, readers[0], fix[0].File.Size, readers[1], fix[1].File.Size)
 	} else {
-		_, sums[0], _, err = hashFile(ctx, files[0], fix[0].File.Size, hashBlock, nil)
+		_, sums[0], _, err = hashFile(ctx, readers[0], fix[0].File.Size, hashBlock, nil)
 	}
 
 	if err != nil {
@@ -776,12 +806,12 @@ const maxHandles = 64
 
 // handles keeps files open across the slices of one pass.
 type handles struct {
-	root  *os.Root
+	open  opener
 	flag  int
-	files map[string]*os.File
+	files map[string]RepairFile
 }
 
-func (h *handles) open(name string) (*os.File, error) {
+func (h *handles) get(name string) (RepairFile, error) {
 	if f, ok := h.files[name]; ok {
 		return f, nil
 	}
@@ -792,13 +822,13 @@ func (h *handles) open(name string) (*os.File, error) {
 		}
 	}
 
-	f, err := h.root.OpenFile(name, h.flag, 0)
+	f, err := h.open(name, h.flag, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", name, err)
 	}
 
 	if h.files == nil {
-		h.files = map[string]*os.File{}
+		h.files = map[string]RepairFile{}
 	}
 
 	h.files[name] = f
@@ -809,17 +839,17 @@ func (h *handles) open(name string) (*os.File, error) {
 // openAll opens the file of every region, at most maxHandles/2 distinct
 // ones, and returns them in order. Files open before the call may be closed
 // to make room; the ones returned stay open until the next call.
-func (h *handles) openAll(regs []region) ([]*os.File, error) {
+func (h *handles) openAll(regs []region) ([]RepairFile, error) {
 	if len(h.files)+len(regs) > maxHandles {
 		if err := h.close(); err != nil {
 			return nil, err
 		}
 	}
 
-	out := make([]*os.File, len(regs))
+	out := make([]RepairFile, len(regs))
 
 	for i, r := range regs {
-		f, err := h.open(r.path)
+		f, err := h.get(r.path)
 		if err != nil {
 			return nil, err
 		}
