@@ -227,6 +227,77 @@ func md5Two(ctx context.Context, a io.Reader, sizeA int64, b io.Reader, sizeB in
 	return [2][16]byte{x.sum(), y.sum()}, 0, nil
 }
 
+// manyBlock is how much of each file md5Many reads at a time: little enough
+// that what sixteen files are hashed from stays in the cache.
+const manyBlock = 64 << 10
+
+// md5WritePairs appends ps[i] to ms[i] for every i, two streams at a time.
+func md5WritePairs(ms []*md5Stream, ps [][]byte) {
+	for i := 0; i < len(ms); i += 2 {
+		if i+1 == len(ms) {
+			ms[i].write(ps[i])
+			break
+		}
+
+		md5Write2(ms[i], ps[i], ms[i+1], ps[i+1])
+	}
+}
+
+// md5Many returns the MD5s of the first sizes[i] bytes of each rs[i], at
+// most md5Lanes of them, hashed side by side. A reader that ends early is
+// hashed as far as it goes. With an error it returns which reader failed.
+func md5Many(ctx context.Context, rs []io.Reader, sizes []int64) (sums [][16]byte, failed int, err error) {
+	var (
+		ms   = make([]*md5Stream, len(rs))
+		ps   = make([][]byte, len(rs))
+		buf  = make([]byte, len(rs)*manyBlock)
+		left = slices.Clone(sizes)
+	)
+
+	for i := range ms {
+		ms[i] = &md5Stream{}
+		ms[i].reset()
+	}
+
+	for busy := true; busy; {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+
+		busy = false
+
+		for i, r := range rs {
+			ps[i] = nil
+			if left[i] <= 0 {
+				continue
+			}
+
+			n, err := io.ReadFull(r, buf[i*manyBlock:][:min(manyBlock, left[i])])
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				left[i] = int64(n)
+				err = nil
+			}
+
+			if err != nil {
+				return nil, i, err
+			}
+
+			left[i] -= int64(n)
+			ps[i] = buf[i*manyBlock:][:n]
+			busy = true
+		}
+
+		md5WriteMany(ms, ps)
+	}
+
+	sums = make([][16]byte, len(rs))
+	for i, m := range ms {
+		sums[i] = m.sum()
+	}
+
+	return sums, 0, nil
+}
+
 // hashState is the hashing of a file in progress, in file order: the
 // file's own MD5 and its slices', the two side by side where that is
 // faster. It is a plain value up to clone, so a file hashed while it was

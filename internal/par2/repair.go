@@ -759,14 +759,22 @@ func (j *repairJob) valid(s slot, off, n int64) int64 {
 
 // finishAll truncates each repaired file to its declared size, syncs it and
 // checks its MD5. A file's MD5 is one stream, so files are hashed several
-// at a time, and two to a goroutine where md5Write2 pairs them.
+// at a time: two to a goroutine where md5Write2 pairs them, and as many as
+// keeps every goroutine busy, up to md5Lanes, where md5WriteMany hashes
+// them in step.
 func finishAll(ctx context.Context, root *os.Root, fix []FileResult, workers int) error {
 	per := 1
-	if md5Paired {
-		per = 2
 
-		// Pair files of like size: the longer of a pair is hashed alone
-		// once the shorter ends.
+	switch {
+	case md5Wide:
+		per = min(max((len(fix)+workers-1)/max(workers, 1), 2), md5Lanes)
+	case md5Paired:
+		per = 2
+	}
+
+	if per > 1 {
+		// Group files of like size: the longer of a group are hashed
+		// without the shorter once those end.
 		fix = slices.Clone(fix)
 		slices.SortStableFunc(fix, func(a, b FileResult) int { return cmp.Compare(b.File.Size, a.File.Size) })
 	}
@@ -776,7 +784,7 @@ func finishAll(ctx context.Context, root *os.Root, fix []FileResult, workers int
 	})
 }
 
-// finish is finishAll for one or two files.
+// finish is finishAll for one goroutine's files.
 func finish(ctx context.Context, root *os.Root, fix []FileResult) error {
 	files := make([]*os.File, len(fix))
 
@@ -800,15 +808,26 @@ func finish(ctx context.Context, root *os.Root, fix []FileResult) error {
 	}
 
 	var (
-		sums   [2][16]byte
+		sums   = make([][16]byte, len(fix))
 		failed int
 		err    error
 	)
 
-	if len(fix) == 2 {
-		sums, failed, err = md5Two(ctx, files[0], fix[0].File.Size, files[1], fix[1].File.Size)
-	} else {
+	switch len(fix) {
+	case 1:
 		_, sums[0], _, err = hashFile(ctx, files[0], fix[0].File.Size, hashBlock, nil)
+	case 2:
+		var two [2][16]byte
+
+		two, failed, err = md5Two(ctx, files[0], fix[0].File.Size, files[1], fix[1].File.Size)
+		sums = two[:]
+	default:
+		rs, sizes := make([]io.Reader, len(fix)), make([]int64, len(fix))
+		for i, r := range fix {
+			rs[i], sizes[i] = files[i], r.File.Size
+		}
+
+		sums, failed, err = md5Many(ctx, rs, sizes)
 	}
 
 	if err != nil {

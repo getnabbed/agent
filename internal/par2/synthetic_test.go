@@ -276,10 +276,14 @@ func TestRepairSyntheticSets(t *testing.T) {
 		eachKernel(t, func(t *testing.T, k *kernel) {
 			useKernel(t, k)
 
-			old := md5Paired
+			old, wide := md5Paired, md5Wide
 			md5Paired = sh.pairedHashes
 
-			t.Cleanup(func() { md5Paired = old })
+			// Repaired files are proven in step where the processor can,
+			// and two at a time or singly in every third shape.
+			md5Wide = wide && n%3 != 0
+
+			t.Cleanup(func() { md5Paired, md5Wide = old, wide })
 
 			rng := rand.New(rand.NewPCG(uint64(n), 99))
 			s := newSynthetic(rng, sh.sliceSize, sh.files, sh.size, exponentRange(sh.firstExp, sh.recovery))
