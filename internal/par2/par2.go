@@ -9,6 +9,12 @@
 // slices from the volume files where the parser found them rather than
 // holding them in memory. Design 0005 describes how the agent uses it.
 //
+// The arithmetic and the hashing have assembly for amd64 and arm64, chosen
+// at run time, and portable code for everything else; the scalar code the
+// package started with is kept as the reference the tests compare against.
+// A Hasher lets a downloader hash files as it writes them, so that Verify
+// need not read them back.
+//
 // All input is untrusted: packets are bounded in size, checked against their
 // MD5, and ignored when they belong to another recovery set. Repair bounds
 // its memory and refuses sets larger than PAR 2.0 allows.
