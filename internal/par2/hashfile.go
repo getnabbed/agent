@@ -5,6 +5,7 @@ import (
 	"crypto/md5" //nolint:gosec // PAR2 is defined in terms of MD5.
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -172,60 +173,123 @@ func hashFile(ctx context.Context, r io.Reader, size, sliceSize int64, want []Sl
 	return nil, whole, true, nil
 }
 
+// hashState is the hashing of a file in progress, in file order: the
+// file's own MD5 and its slices', the two side by side where that is
+// faster. It is a plain value up to clone, so a file hashed while it was
+// written can be finished later, from disk, more than once.
+type hashState struct {
+	file md5Stream
+	// slice is the MD5 of the slice off lies in, when off is inside one.
+	slice md5Stream
+	// off is how many bytes have been hashed.
+	off int64
+	// sums are the MD5s of the slices completed.
+	sums [][16]byte
+}
+
+func newHashState() *hashState {
+	st := &hashState{}
+	st.file.reset()
+
+	return st
+}
+
+func (st *hashState) clone() *hashState {
+	return &hashState{file: st.file.clone(), slice: st.slice.clone(), off: st.off, sums: slices.Clone(st.sums)}
+}
+
+// absorb hashes data, the bytes at st.off. Only its first valid bytes are
+// the file's own; the rest is the zero padding slices are hashed with.
+// With skipFile the file's own MD5 is no longer wanted.
+func (st *hashState) absorb(data []byte, valid int, sliceSize int64, skipFile bool) {
+	for at := 0; at < len(data); {
+		within := st.off % sliceSize
+		take := int(min(int64(len(data)-at), sliceSize-within))
+		piece := data[at : at+take]
+		st.off += int64(take)
+
+		switch {
+		case skipFile && int64(take) == sliceSize && hasMD5Block2:
+			// A whole slice alone is crypto/md5's to hash.
+			st.sums = append(st.sums, md5.Sum(piece)) //nolint:gosec // see import
+			at += take
+
+			continue
+		case within == 0:
+			st.slice.reset()
+		}
+
+		if skipFile {
+			st.slice.write(piece)
+		} else {
+			md5Write2(&st.file, data[min(at, valid):min(at+take, valid)], &st.slice, piece)
+		}
+
+		if st.off%sliceSize == 0 {
+			st.sums = append(st.sums, st.slice.sum())
+		}
+
+		at += take
+	}
+}
+
 // hashFilePaired is hashFile with both hashes on the calling goroutine.
 func hashFilePaired(ctx context.Context, r io.Reader, size, sliceSize int64, want []Slice) (bad []int, whole [16]byte, wholeOK bool, err error) {
+	return newHashState().finish(ctx, r, size, sliceSize, want)
+}
+
+// finish hashes the rest of a file from r, which starts at st.off, and
+// compares as hashFile does. It reads nothing when st already covers the
+// file. want may be nil.
+func (st *hashState) finish(ctx context.Context, r io.Reader, size, sliceSize int64, want []Slice) (bad []int, whole [16]byte, wholeOK bool, err error) {
 	total := int((size + sliceSize - 1) / sliceSize)
-	plan := planHash(sliceSize, true)
-	buf := make([]byte, int64(min(plan.per, total))*sliceSize)
+	end := int64(total) * sliceSize
+	checked := 0
 
-	var (
-		file, slice md5Stream
-		read        int64
-	)
+	// compare notes which of the slices summed since the last call differ.
+	compare := func() {
+		for ; want != nil && checked < len(st.sums) && checked < total; checked++ {
+			if st.sums[checked] != want[checked].MD5 {
+				bad = append(bad, checked)
+			}
+		}
+	}
 
-	file.reset()
+	compare()
 
-	for i := 0; i < total; i += plan.per {
+	var buf []byte
+
+	for st.off < end {
 		if err := ctx.Err(); err != nil {
 			return nil, whole, false, err
 		}
 
-		buf = buf[:int64(min(plan.per, total-i))*sliceSize]
+		// To the end of the slice st.off is in, then whole slices.
+		n := min(end-st.off, max(sliceSize, hashBlock/sliceSize*sliceSize)-st.off%sliceSize)
+		if int64(cap(buf)) < n {
+			buf = make([]byte, n)
+		}
 
-		n, err := io.ReadFull(r, buf)
-		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil, whole, false, err
+		buf = buf[:n]
+		valid := 0
+
+		if st.off < size {
+			valid, err = io.ReadFull(r, buf[:min(n, size-st.off)])
+			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, whole, false, err
+			}
 		}
 
 		// Only the file's real length counts toward its MD5; slices are
 		// hashed zero-padded to the slice size.
-		inFile := min(int64(len(buf)), size-read)
-		valid := min(int64(n), inFile)
 		clear(buf[valid:])
-		read += inFile
-
-		for at := int64(0); at < int64(len(buf)); at += sliceSize {
-			data := buf[at : at+sliceSize]
-
-			var sum [16]byte
-
-			if len(bad) > 0 {
-				sum = md5.Sum(data) //nolint:gosec // see import
-			} else {
-				slice.reset()
-				md5Write2(&file, buf[min(at, valid):min(at+sliceSize, valid)], &slice, data)
-				sum = slice.sum()
-			}
-
-			if index := i + int(at/sliceSize); sum != want[index].MD5 {
-				bad = append(bad, index)
-			}
-		}
+		st.absorb(buf, valid, sliceSize, len(bad) > 0)
+		compare()
 	}
 
 	if len(bad) > 0 {
 		return bad, whole, false, nil
 	}
 
-	return nil, file.sum(), true, nil
+	return nil, st.file.sum(), true, nil
 }

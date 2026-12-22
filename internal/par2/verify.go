@@ -73,6 +73,11 @@ type VerifyOptions struct {
 	Target func(*File) string
 	// Workers is how many goroutines hash; 0 means GOMAXPROCS.
 	Workers int
+	// Hasher, if set, holds the hashing done while the candidates were
+	// written. Verify continues from it instead of reading back what was
+	// hashed then; see Hasher for what that does and does not prove. It is
+	// ignored unless it was made for the set's slice size.
+	Hasher *Hasher
 }
 
 type candidate struct {
@@ -144,7 +149,7 @@ func Verify(ctx context.Context, fsys fs.FS, set *Set, candidates []string, o Ve
 		used[found[i]] = true
 	}
 
-	if err := checkAll(ctx, fsys, set, found, rep.Files, o.Workers); err != nil {
+	if err := checkAll(ctx, fsys, set, found, rep.Files, o); err != nil {
 		return nil, err
 	}
 
@@ -161,7 +166,7 @@ func Verify(ctx context.Context, fsys fs.FS, set *Set, candidates []string, o Ve
 				continue
 			}
 
-			res, err := check(ctx, fsys, c.path, r.File, set.SliceSize)
+			res, err := check(ctx, fsys, c.path, r.File, set.SliceSize, o.Hasher)
 			if err != nil {
 				return nil, err
 			}
@@ -185,7 +190,8 @@ func Verify(ctx context.Context, fsys fs.FS, set *Set, candidates []string, o Ve
 // checkAll checks every file that has a candidate, several at a time, and
 // stores the results by index. It returns the error of the earliest file
 // that failed.
-func checkAll(ctx context.Context, fsys fs.FS, set *Set, found []string, out []FileResult, workers int) error {
+func checkAll(ctx context.Context, fsys fs.FS, set *Set, found []string, out []FileResult, o VerifyOptions) error {
+	workers := o.Workers
 	if workers <= 0 {
 		workers = defaultWorkers()
 	}
@@ -205,7 +211,7 @@ func checkAll(ctx context.Context, fsys fs.FS, set *Set, found []string, out []F
 		}
 
 		var err error
-		out[i], err = check(ctx, fsys, found[i], set.Files[i], set.SliceSize)
+		out[i], err = check(ctx, fsys, found[i], set.Files[i], set.SliceSize, o.Hasher)
 
 		return err
 	})
@@ -301,18 +307,12 @@ func describe(fsys fs.FS, p string) (candidate, error) {
 
 // check compares the file at p with f slice by slice and as a whole. A
 // matching size and first 16 KiB only find the candidate; every byte is
-// hashed before a file counts as OK.
-func check(ctx context.Context, fsys fs.FS, p string, f *File, sliceSize int64) (FileResult, error) {
+// hashed before a file counts as OK, here or, with a Hasher, when it was
+// written.
+func check(ctx context.Context, fsys fs.FS, p string, f *File, sliceSize int64, h *Hasher) (FileResult, error) {
 	res := FileResult{File: f, Found: p, Status: OK}
 
-	r, err := fsys.Open(p)
-	if err != nil {
-		return res, err
-	}
-
-	defer func() { _ = r.Close() }()
-
-	bad, whole, wholeOK, err := hashFile(ctx, r, f.Size, sliceSize, f.Slices)
+	bad, whole, wholeOK, err := hashCandidate(ctx, fsys, p, f, sliceSize, h)
 	if err != nil {
 		return res, err
 	}
@@ -334,6 +334,43 @@ func check(ctx context.Context, fsys fs.FS, p string, f *File, sliceSize int64) 
 	}
 
 	return res, nil
+}
+
+// hashCandidate is hashFile for the file at p, continued from what h hashed
+// of it while it was written, if anything.
+func hashCandidate(ctx context.Context, fsys fs.FS, p string, f *File, sliceSize int64, h *Hasher) (bad []int, whole [16]byte, wholeOK bool, err error) {
+	// Hashing that ran past the declared size took in bytes that are not
+	// the file's.
+	st, resumed := h.state(p, sliceSize)
+	if resumed && st.off > f.Size {
+		resumed = false
+	}
+
+	if resumed && st.off == f.Size {
+		return st.finish(ctx, nil, f.Size, sliceSize, f.Slices)
+	}
+
+	r, err := fsys.Open(p)
+	if err != nil {
+		return nil, whole, false, err
+	}
+
+	defer func() { _ = r.Close() }()
+
+	if resumed && st.off > 0 {
+		s, ok := r.(io.Seeker)
+		if !ok {
+			return hashFile(ctx, r, f.Size, sliceSize, f.Slices)
+		}
+
+		if _, err := s.Seek(st.off, io.SeekStart); err != nil {
+			return nil, whole, false, err
+		}
+
+		return st.finish(ctx, r, f.Size, sliceSize, f.Slices)
+	}
+
+	return hashFile(ctx, r, f.Size, sliceSize, f.Slices)
 }
 
 func sameSize(fsys fs.FS, p string, size int64) bool {

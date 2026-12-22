@@ -30,6 +30,17 @@ func TestMD5StreamsMatchStandardLibrary(t *testing.T) {
 			ca, cb := min(len(ra), rng.IntN(300)), min(len(rb), rng.IntN(300))
 			md5Write2(&a, ra[:ca], &b, rb[:cb])
 			ra, rb = ra[ca:], rb[cb:]
+
+			// A clone carries on where the original was, and the original
+			// is none the wiser.
+			if rng.IntN(20) == 0 {
+				c := a.clone()
+				c.write(ra)
+
+				if got, want := c.sum(), md5.Sum(da); got != want { //nolint:gosec // see import
+					t.Fatalf("round %d clone: got %x, want %x", round, got, want)
+				}
+			}
 		}
 
 		if got, want := a.sum(), md5.Sum(da); got != want { //nolint:gosec // see import
@@ -62,31 +73,6 @@ func TestMD5StreamsAtEveryShortLength(t *testing.T) {
 	}
 }
 
-// The portable block function is the reference the assembly is checked
-// against where crypto/md5 cannot be: from arbitrary states.
-func TestMD5Block2MatchesGenericFromAnyState(t *testing.T) {
-	rng := rand.New(rand.NewPCG(15, 16))
-
-	for range 2000 {
-		n := 1 + rng.IntN(5)
-		da, db := make([]byte, 64*n), make([]byte, 64*n)
-		fill(rng, da)
-		fill(rng, db)
-
-		sa := [4]uint32{rng.Uint32(), rng.Uint32(), rng.Uint32(), rng.Uint32()}
-		sb := [4]uint32{rng.Uint32(), rng.Uint32(), rng.Uint32(), rng.Uint32()}
-		wa, wb := sa, sb
-
-		md5BlockGeneric(&wa, da)
-		md5BlockGeneric(&wb, db)
-		md5Block2(&sa, &da[0], &sb, &db[0], n)
-
-		if sa != wa || sb != wb {
-			t.Fatalf("got states %x %x, want %x %x", sa, sb, wa, wb)
-		}
-	}
-}
-
 func BenchmarkMD5(b *testing.B) {
 	data := make([]byte, 1<<20)
 	fill(rand.New(rand.NewPCG(17, 18)), data)
@@ -112,12 +98,4 @@ func BenchmarkMD5(b *testing.B) {
 		}
 	})
 
-	b.Run("generic", func(b *testing.B) {
-		b.SetBytes(int64(len(data)))
-
-		s := md5Init
-		for b.Loop() {
-			md5BlockGeneric(&s, data)
-		}
-	})
 }

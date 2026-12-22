@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -108,13 +109,16 @@ type File struct {
 	Slices []Slice
 }
 
-// SliceCount is the number of slices the file occupies.
+// SliceCount is the number of slices the file occupies. A count too large
+// for a 32-bit int, far beyond what a recovery set may hold, is returned as
+// the largest one, so that it is refused on every platform rather than
+// wrapping round to something small.
 func (f *File) SliceCount(sliceSize int64) int {
 	if sliceSize <= 0 {
 		return 0
 	}
 
-	return int((f.Size + sliceSize - 1) / sliceSize)
+	return int(min((f.Size+sliceSize-1)/sliceSize, math.MaxInt32))
 }
 
 // Slice is the checksum of one slice; the last slice of a file is hashed
