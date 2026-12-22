@@ -1,21 +1,61 @@
 package usenet
 
 import (
+	"bytes"
+	"io"
 	"net"
 	"net/textproto"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
-// fakeNNTP serves yEnc articles from memory.
+// fault is a way the fake server misbehaves when asked for one article.
+type fault int
+
+const (
+	// faultHangUp ends the connection in place of the reply. Replies
+	// already sent still reach the client: the server only stops sending.
+	faultHangUp fault = iota + 1
+	// faultHangUpMidBody sends the status line and half the body, then ends
+	// the connection the same way.
+	faultHangUpMidBody
+	// faultAbort closes the socket at once, as a crashed server or a reset
+	// would. Replies the client has not read yet may be lost with it.
+	faultAbort
+	// faultStall never replies, so the client's read times out.
+	faultStall
+	// faultError replies "400 try again later" and carries on.
+	faultError
+	// faultGarbage replies with a line that is not an NNTP status.
+	faultGarbage
+	// faultNotFound replies 430 although the article exists.
+	faultNotFound
+)
+
+// Ways a fake server fails to handle pipelined commands.
+const (
+	// pipeDiscard throws away whatever the client sent before a reply was
+	// finished, as RFC 3977 section 3.5 lets a server do after a command
+	// that must not be pipelined.
+	pipeDiscard = iota + 1
+	// pipeClose closes the connection when a command arrives with another
+	// already behind it.
+	pipeClose
+)
+
+// fakeNNTP serves yEnc articles from memory. It reads one command at a
+// time and answers in order, so pipelined commands work as RFC 3977
+// section 3.5 requires, unless noPipe says otherwise.
 type fakeNNTP struct {
 	ln       net.Listener
 	user     string
 	pass     string
 	mu       sync.Mutex
 	articles map[string][]byte
+	wire     map[string]wireBody
 	bodies   atomic.Int64
 
 	// maxConns, when set, refuses connections beyond it the way providers
@@ -24,9 +64,35 @@ type fakeNNTP struct {
 	active   int
 	peak     int
 	accepted int
+
+	// rtt delays every byte by half of it in each direction.
+	rtt time.Duration
+	// noPipe is pipeDiscard or pipeClose for a server that cannot take
+	// pipelined commands.
+	noPipe int
+	// errAfter, when positive, answers every BODY after that many on one
+	// connection with "502 command limit reached".
+	errAfter int
+	// faults holds the faults still to inject for each message id.
+	faults map[string][]fault
+	// requests counts BODY commands and served complete 222 replies, per
+	// message id.
+	requests map[string]int
+	served   map[string]int
+	// ahead is the most commands seen waiting behind the one being
+	// answered: a lower bound on the client's pipeline depth, less one.
+	ahead int
+	// stalled is closed to release connections held by faultStall.
+	stalled chan struct{}
 }
 
-func newFakeNNTP(t *testing.T, user, pass string) *fakeNNTP {
+// wireBody caches an article in the form sent on the wire.
+type wireBody struct {
+	src  []byte
+	wire []byte
+}
+
+func newFakeNNTP(t testing.TB, user, pass string) *fakeNNTP {
 	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -34,8 +100,17 @@ func newFakeNNTP(t *testing.T, user, pass string) *fakeNNTP {
 		t.Fatal(err)
 	}
 
-	s := &fakeNNTP{ln: ln, user: user, pass: pass, articles: map[string][]byte{}}
-	t.Cleanup(func() { _ = ln.Close() })
+	s := &fakeNNTP{
+		ln: ln, user: user, pass: pass,
+		articles: map[string][]byte{}, wire: map[string]wireBody{},
+		faults: map[string][]fault{}, requests: map[string]int{}, served: map[string]int{},
+		stalled: make(chan struct{}),
+	}
+
+	t.Cleanup(func() {
+		_ = ln.Close()
+		close(s.stalled)
+	})
 
 	go func() {
 		for {
@@ -63,7 +138,93 @@ func (s *fakeNNTP) add(id string, body []byte) {
 	s.mu.Unlock()
 }
 
-func (s *fakeNNTP) serve(c net.Conn) {
+// inject makes the next BODY commands for id fail in the given ways, one
+// fault per command, before the article is served normally again.
+func (s *fakeNNTP) inject(id string, faults ...fault) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.faults[id] = append(s.faults[id], faults...)
+}
+
+// counts returns how often id was asked for and how often it was served
+// in full.
+func (s *fakeNNTP) counts(id string) (requests, served int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.requests[id], s.served[id]
+}
+
+// maxAhead returns the most commands seen waiting behind another.
+func (s *fakeNNTP) maxAhead() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.ahead
+}
+
+// lookup records a BODY command for id and returns the article in wire
+// form, whether it exists, and the fault to inject, if any.
+func (s *fakeNNTP) lookup(id string) ([]byte, bool, fault) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.requests[id]++
+
+	var f fault
+	if q := s.faults[id]; len(q) > 0 {
+		f, s.faults[id] = q[0], q[1:]
+	}
+
+	body, ok := s.articles[id]
+	if !ok {
+		return nil, false, f
+	}
+
+	// Tests replace articles in place, so the cache is keyed by the slice.
+	w, cached := s.wire[id]
+	if !cached || len(w.src) != len(body) || (len(body) > 0 && &w.src[0] != &body[0]) {
+		w = wireBody{src: body, wire: dotStuff(body)}
+		s.wire[id] = w
+	}
+
+	return w.wire, true, f
+}
+
+// dotStuff returns body as a multi-line block: lines that start with a dot
+// get a second one, and ".\r\n" ends it.
+func dotStuff(body []byte) []byte {
+	out := make([]byte, 0, len(body)+len(body)/64+8)
+
+	for len(body) > 0 {
+		line := body
+		if i := bytes.IndexByte(body, '\n'); i >= 0 {
+			line = body[:i+1]
+		}
+
+		body = body[len(line):]
+
+		if line[0] == '.' {
+			out = append(out, '.')
+		}
+
+		out = append(out, bytes.TrimRight(line, "\r\n")...)
+		out = append(out, '\r', '\n')
+	}
+
+	return append(out, '.', '\r', '\n')
+}
+
+func (s *fakeNNTP) serve(nc net.Conn) {
+	c := nc
+
+	var dc *delayConn
+	if s.rtt > 0 {
+		dc = newDelayConn(nc, s.rtt/2)
+		c = dc
+	}
+
 	defer func() { _ = c.Close() }()
 
 	tp := textproto.NewConn(c)
@@ -90,11 +251,36 @@ func (s *fakeNNTP) serve(c net.Conn) {
 
 	_ = tp.PrintfLine("200 fake ready")
 
+	// hangUp stops sending and waits for the client to close, so every
+	// reply sent before it still arrives.
+	hangUp := func() {
+		if dc != nil {
+			dc.closeWrite()
+		} else if tc, ok := nc.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+
+		_, _ = io.Copy(io.Discard, c)
+	}
+
 	authed := s.user == ""
+	commands := 0
+
 	for {
 		line, err := tp.ReadLine()
 		if err != nil {
 			return
+		}
+
+		// Commands already received behind this one were pipelined.
+		if ahead := bytes.Count(peekBuffered(tp), []byte("\n")); ahead > 0 {
+			s.mu.Lock()
+			s.ahead = max(s.ahead, ahead)
+			s.mu.Unlock()
+
+			if s.noPipe == pipeClose {
+				return
+			}
 		}
 
 		verb, arg, _ := strings.Cut(line, " ")
@@ -128,20 +314,60 @@ func (s *fakeNNTP) serve(c net.Conn) {
 			}
 
 			s.bodies.Add(1)
+			commands++
 
-			s.mu.Lock()
-			body, ok := s.articles[strings.Trim(arg, "<>")]
-			s.mu.Unlock()
+			id := strings.Trim(arg, "<>")
+			body, ok, f := s.lookup(id)
 
-			if !ok {
-				_ = tp.PrintfLine("430 no such article")
+			if s.errAfter > 0 && commands > s.errAfter {
+				_ = tp.PrintfLine("502 command limit reached")
 				continue
 			}
 
-			_ = tp.PrintfLine("222 0 %s", arg)
-			w := tp.DotWriter()
-			_, _ = w.Write(body)
-			_ = w.Close()
+			switch f {
+			case faultHangUp:
+				hangUp()
+				return
+			case faultHangUpMidBody:
+				_ = tp.PrintfLine("222 0 %s", arg)
+				_, _ = tp.W.Write(body[:len(body)/2])
+				_ = tp.W.Flush()
+
+				hangUp()
+
+				return
+			case faultAbort:
+				_ = nc.Close()
+				return
+			case faultStall:
+				<-s.stalled
+				return
+			case faultError:
+				_ = tp.PrintfLine("400 try again later")
+				continue
+			case faultGarbage:
+				_ = tp.PrintfLine("what?")
+				continue
+			case faultNotFound:
+				ok = false
+			}
+
+			if !ok {
+				_ = tp.PrintfLine("430 no such article")
+			} else {
+				_, _ = tp.W.WriteString("222 0 " + arg + "\r\n")
+				_, _ = tp.W.Write(body)
+
+				if err := tp.W.Flush(); err == nil {
+					s.mu.Lock()
+					s.served[id]++
+					s.mu.Unlock()
+				}
+			}
+
+			if s.noPipe == pipeDiscard {
+				discardInput(nc, dc, tp)
+			}
 		case "QUIT":
 			_ = tp.PrintfLine("205 bye")
 			return
@@ -149,6 +375,30 @@ func (s *fakeNNTP) serve(c net.Conn) {
 			_ = tp.PrintfLine("500 unknown")
 		}
 	}
+}
+
+// peekBuffered returns the input read from the connection and not yet
+// consumed.
+func peekBuffered(tp *textproto.Conn) []byte {
+	b, _ := tp.R.Peek(tp.R.Buffered())
+
+	return b
+}
+
+// discardInput throws away everything the client has sent so far.
+func discardInput(nc net.Conn, dc *delayConn, tp *textproto.Conn) {
+	// Give commands sent together with the one just answered time to land.
+	time.Sleep(20 * time.Millisecond)
+
+	if dc != nil {
+		dc.in.drop()
+	} else {
+		_ = nc.SetReadDeadline(time.Now().Add(time.Millisecond))
+		_, _ = io.Copy(io.Discard, nc)
+		_ = nc.SetReadDeadline(time.Time{})
+	}
+
+	_, _ = tp.R.Discard(tp.R.Buffered())
 }
 
 func (s *fakeNNTP) stats() (peak, accepted int) {
@@ -171,6 +421,207 @@ func (s *fakeNNTP) setPass(pass string) {
 	defer s.mu.Unlock()
 
 	s.pass = pass
+}
+
+// delayWindow bounds the bytes in flight in one direction of a delayConn,
+// as a TCP window does.
+const delayWindow = 4 << 20
+
+// delayConn delays every byte by d in each direction, like a link with a
+// round-trip time of 2d whose bandwidth is not the limit.
+type delayConn struct {
+	net.Conn
+
+	in, out *delayLine
+	rest    []byte
+}
+
+func newDelayConn(nc net.Conn, d time.Duration) *delayConn {
+	c := &delayConn{Conn: nc, in: newDelayLine(d), out: newDelayLine(d)}
+
+	go func() {
+		for {
+			buf := make([]byte, 64<<10)
+
+			n, err := nc.Read(buf)
+			if n > 0 {
+				c.in.push(buf[:n], nil)
+			}
+
+			if err != nil {
+				c.in.end(err)
+				return
+			}
+		}
+	}()
+
+	go func() {
+		for {
+			b, fn, err := c.out.pop()
+			if err != nil {
+				return
+			}
+
+			if fn != nil {
+				fn()
+				continue
+			}
+
+			if _, err := nc.Write(b); err != nil {
+				c.out.end(err)
+				return
+			}
+		}
+	}()
+
+	return c
+}
+
+func (c *delayConn) Read(p []byte) (int, error) {
+	if len(c.rest) == 0 {
+		b, _, err := c.in.pop()
+		if err != nil {
+			return 0, err
+		}
+
+		c.rest = b
+	}
+
+	n := copy(p, c.rest)
+	c.rest = c.rest[n:]
+
+	return n, nil
+}
+
+func (c *delayConn) Write(p []byte) (int, error) {
+	if err := c.out.push(bytes.Clone(p), nil); err != nil {
+		return 0, err
+	}
+
+	return len(p), nil
+}
+
+// Close closes the connection once everything written has been sent.
+func (c *delayConn) Close() error {
+	err := c.out.push(nil, func() {
+		_ = c.Conn.Close()
+		c.out.end(net.ErrClosed)
+	})
+	if err != nil {
+		return c.Conn.Close()
+	}
+
+	return nil
+}
+
+// closeWrite stops sending once everything written has been sent.
+func (c *delayConn) closeWrite() {
+	_ = c.out.push(nil, func() {
+		if tc, ok := c.Conn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	})
+}
+
+// delayLine is a FIFO whose entries become readable d after they were
+// pushed.
+type delayLine struct {
+	d time.Duration
+
+	mu    sync.Mutex
+	cond  *sync.Cond
+	q     []delayed
+	bytes int
+	err   error
+}
+
+type delayed struct {
+	due time.Time
+	b   []byte
+	fn  func()
+}
+
+func newDelayLine(d time.Duration) *delayLine {
+	l := &delayLine{d: d}
+	l.cond = sync.NewCond(&l.mu)
+
+	return l
+}
+
+// push queues b or fn. It blocks while the line holds delayWindow bytes.
+func (l *delayLine) push(b []byte, fn func()) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	for l.bytes >= delayWindow && l.err == nil {
+		l.cond.Wait()
+	}
+
+	if l.err != nil {
+		return l.err
+	}
+
+	l.q = append(l.q, delayed{due: time.Now().Add(l.d), b: b, fn: fn})
+	l.bytes += len(b)
+	l.cond.Broadcast()
+
+	return nil
+}
+
+// pop returns the oldest entry once it is due. After end, it returns the
+// entries still queued and then the error.
+func (l *delayLine) pop() ([]byte, func(), error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	for {
+		for len(l.q) == 0 {
+			if l.err != nil {
+				return nil, nil, l.err
+			}
+
+			l.cond.Wait()
+		}
+
+		wait := time.Until(l.q[0].due)
+		if wait <= 0 {
+			break
+		}
+
+		// Only pop removes single entries, and each line has one reader, so
+		// the head can only vanish through drop.
+		l.mu.Unlock()
+		time.Sleep(wait)
+		l.mu.Lock()
+	}
+
+	e := l.q[0]
+	l.q = l.q[1:]
+	l.bytes -= len(e.b)
+	l.cond.Broadcast()
+
+	return e.b, e.fn, nil
+}
+
+// end makes push fail with err, and pop too once the line is empty.
+func (l *delayLine) end(err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.err == nil {
+		l.err = err
+	}
+
+	l.cond.Broadcast()
+}
+
+// drop discards everything queued, due or not.
+func (l *delayLine) drop() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.q, l.bytes = nil, 0
+	l.cond.Broadcast()
 }
 
 // stallServer accepts connections and never greets, like a provider that
