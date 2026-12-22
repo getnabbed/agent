@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -247,12 +246,26 @@ func (d *folder) commit(tmp, name string, replace bool) error {
 }
 
 // copyInto copies p.Src to name in d through a partial file in the same
-// folder: created exclusively, written, given its permissions and synced,
-// then renamed to name.
+// folder: created exclusively, filled by the cheapest copy that works (see
+// copy.go), given its permissions and synced, then renamed to name. Only
+// then is the folder synced, and only after that may a caller remove the
+// download.
 func (pol *Policy) copyInto(ctx context.Context, d *folder, name string, p Placement) error {
+	_, err := pol.copyIntoBy(ctx, d, name, p)
+
+	return err
+}
+
+// copyIntoBy is copyInto, and also returns the rungs that moved the bytes.
+func (pol *Policy) copyIntoBy(ctx context.Context, d *folder, name string, p Placement) (string, error) {
+	// A clone is one call that nothing interrupts, so ask first.
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
 	in, err := os.Open(p.Src)
 	if err != nil {
-		return fmt.Errorf("read download: %w", err)
+		return "", fmt.Errorf("read download: %w", err)
 	}
 
 	defer func() { _ = in.Close() }()
@@ -261,19 +274,22 @@ func (pol *Policy) copyInto(ctx context.Context, d *folder, name string, p Place
 
 	tmp := partialName(name)
 
-	out, err := d.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, pol.FileMode)
+	out, by, err := d.createPartial(in, tmp, pol.FileMode)
 	if err != nil {
-		return fmt.Errorf("create in library: %w", err)
+		return "", fmt.Errorf("create in library: %w", err)
 	}
 
-	_, err = io.Copy(out, &ctxReader{ctx: ctx, r: in})
+	if by == "" {
+		by, err = copyFile(ctx, out, in)
+	}
+
 	if err == nil {
 		// Through the open file, not a path; the umask may have narrowed it.
 		err = out.Chmod(pol.FileMode)
 	}
 
 	if err == nil {
-		err = out.Sync()
+		err = hooks.syncFile(out)
 	}
 
 	if cerr := out.Close(); err == nil {
@@ -284,25 +300,73 @@ func (pol *Policy) copyInto(ctx context.Context, d *folder, name string, p Place
 		_ = d.root.Remove(tmp)
 
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return by, ctx.Err()
 		}
 
-		return fmt.Errorf("copy into library: %w", err)
+		return by, fmt.Errorf("copy into library: %w", err)
 	}
 
 	if err := d.commit(tmp, name, p.Replace); err != nil {
 		_ = d.root.Remove(tmp)
 
 		if errors.Is(err, fs.ErrExist) {
-			return fmt.Errorf("%w: %s", ErrExists, p.Rel)
+			return by, fmt.Errorf("%w: %s", ErrExists, p.Rel)
 		}
 
-		return fmt.Errorf("copy into library: %w", err)
+		return by, fmt.Errorf("copy into library: %w", err)
 	}
 
 	d.sync()
 
-	return nil
+	return by, nil
+}
+
+// createPartial makes the partial file tmp in d and opens it for writing.
+// Where the platform can clone a file under a new name (macOS), tmp is
+// first tried as a clone of in, and the result names the rung: nothing is
+// left to copy. Otherwise tmp is created empty and exclusively.
+func (d *folder) createPartial(in *os.File, tmp string, perm os.FileMode) (*os.File, string, error) {
+	if err := hooks.cloneNew(in, d, tmp); err == nil {
+		if out := d.openClone(tmp); out != nil {
+			touch(out)
+
+			return out, rungClone, nil
+		}
+
+		_ = d.root.Remove(tmp)
+	}
+
+	out, err := d.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+
+	return out, "", err
+}
+
+// openClone opens the clone just made at tmp. It returns nil unless what
+// it opened is a regular file and is what tmp names, so that a link put
+// there in the meantime is neither followed nor given the file's mode.
+func (d *folder) openClone(tmp string) *os.File {
+	out, err := d.root.OpenFile(tmp, os.O_WRONLY, 0)
+	if err != nil {
+		return nil
+	}
+
+	opened, err := out.Stat()
+	if err == nil {
+		var named fs.FileInfo
+
+		named, err = d.root.Lstat(tmp)
+		if err == nil && (!opened.Mode().IsRegular() || !os.SameFile(opened, named)) {
+			err = fs.ErrInvalid
+		}
+	}
+
+	if err != nil {
+		_ = out.Close()
+
+		return nil
+	}
+
+	return out
 }
 
 // partialPrefix starts the names of name's partial copies. They are hidden,
@@ -348,20 +412,6 @@ func (d *folder) removePartials(name string) {
 			_ = d.root.Remove(e.Name())
 		}
 	}
-}
-
-// ctxReader stops a long copy when the import is cancelled.
-type ctxReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (c *ctxReader) Read(p []byte) (int, error) {
-	if err := c.ctx.Err(); err != nil {
-		return 0, err
-	}
-
-	return c.r.Read(p)
 }
 
 // autoMode is IMPORT_MODE_AUTO as the web app describes it: torrents are
