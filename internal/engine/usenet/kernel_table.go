@@ -1,3 +1,5 @@
+//go:build amd64 || arm64
+
 package usenet
 
 // yencCompact maps an 8-bit mask of bytes to drop from an 8-byte group to
