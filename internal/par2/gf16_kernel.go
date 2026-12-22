@@ -42,6 +42,42 @@ type kernel struct {
 	// a time when many buffers are combined: large enough that preparing a
 	// constant is cheap beside using it, small enough to stay in the cache.
 	stripe int
+	// packed, when not nil, is a faster way to combine many buffers, which
+	// combine uses in place of mulAdd.
+	packed *packedKernel
+}
+
+// blockSize is the unit of the packed layout: the low bytes of 64 words
+// followed by their high bytes. With the two kinds of byte apart, a kernel
+// multiplies without separating them first and putting them back after,
+// which costs more than the multiplication itself.
+const blockSize = 128
+
+// packedKernel multiplies in the packed layout, several inputs into one
+// output at a time. Every length it is given is a positive multiple of
+// blockSize; what is left of a buffer after its last whole block stays as
+// it is in the file and is left to the kernel's mulAdd.
+type packedKernel struct {
+	// group is how many inputs mulAdd takes.
+	group int
+	// maxTile is the most bytes of each buffer to work on at a time: a
+	// group of inputs that long stays in the first-level cache. cache is
+	// how many bytes of outputs to keep at hand while inputs pass.
+	maxTile, cache int
+	// pack writes the blocks of src to dst in the packed layout, stride
+	// bytes apart.
+	pack func(dst []byte, stride int, src []byte)
+	// unpack is the inverse of pack with a stride of blockSize. dst may be
+	// src.
+	unpack func(dst, src []byte)
+	// mulAdd adds group inputs, each times a constant, to each of rows
+	// outputs: output r is the n bytes at dst[r*pitch:]. The inputs lie
+	// interleaved a block at a time in src, and mat holds four matrices
+	// (affineMatrices) for each input of each output, an output after
+	// another.
+	mulAdd func(dst []byte, pitch, rows int, src []byte, n int, mat []uint64)
+	// prefetch asks for b to be brought into the cache.
+	prefetch func(b []byte)
 }
 
 // basis returns c*2^j for j below 16: the columns of multiplication by c
@@ -90,8 +126,14 @@ func prepareSplit(c uint16, t *tables) {
 // matrix, so each matrix is a block of the basis, transposed from columns
 // to rows, with its bytes reversed.
 func prepareAffine(c uint16, t *tables) {
-	b := basis(c)
 	t.c = c
+	t.affine = affineMatrices(c)
+}
+
+// affineMatrices returns multiplication by c as the four matrices of
+// tables.affine.
+func affineMatrices(c uint16) [4]uint64 {
+	b := basis(c)
 
 	var lo, hi [2]uint64 // low and high bytes of b[0..7] and b[8..15]
 
@@ -102,7 +144,7 @@ func prepareAffine(c uint16, t *tables) {
 		hi[1] |= uint64(b[8+j]>>8) << (8 * j)
 	}
 
-	t.affine = [4]uint64{
+	return [4]uint64{
 		bits.ReverseBytes64(transpose8(lo[0])),
 		bits.ReverseBytes64(transpose8(lo[1])),
 		bits.ReverseBytes64(transpose8(hi[0])),

@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"math/bits"
 	"math/rand/v2"
+	"os"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -323,6 +326,16 @@ func BenchmarkPrepare(b *testing.B) {
 	}
 }
 
+// buffers makes n buffers of size bytes.
+func buffers(n int, size int64) [][]byte {
+	out := make([][]byte, n)
+	for i := range out {
+		out[i] = make([]byte, size)
+	}
+
+	return out
+}
+
 // BenchmarkCombine is repair's inner work: 16 input slices of 768,000 bytes
 // combined into 28 accumulators, as for a 1 GiB set with 2% of its slices
 // lost. The rate counts every multiplication's bytes. "flat" is the same
@@ -347,8 +360,11 @@ func BenchmarkCombine(b *testing.B) {
 			b.Run(fmt.Sprintf("%s/workers=%d", k.name, workers), func(b *testing.B) {
 				b.SetBytes(size * nin * nout)
 
+				c := &combiner{k: k, workers: workers, table: tableSize(k, nin, nout)}
+				dst := &grid{data: make([]byte, nout*size), rows: nout, width: size, tile: tileSize(k, nout)}
+
 				for b.Loop() {
-					if err := combine(context.Background(), k, outs, ins, coef, workers); err != nil {
+					if err := c.combine(context.Background(), dst, source{bufs: ins}, coef, false); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -368,5 +384,102 @@ func BenchmarkCombine(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// cpuFlags returns the flags line of /proc/cpuinfo as a set, or nil where
+// there is none.
+func cpuFlags() map[string]bool {
+	raw, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		return nil
+	}
+
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		name, list, ok := strings.Cut(line, ":")
+		if !ok || (strings.TrimSpace(name) != "flags" && strings.TrimSpace(name) != "Features") {
+			continue
+		}
+
+		flags := map[string]bool{}
+		for f := range strings.FieldsSeq(list) {
+			flags[f] = true
+		}
+
+		return flags
+	}
+
+	return nil
+}
+
+// Repair, entered the way the agent enters it, runs on the fastest kernel
+// this processor has. What the processor has is read from the operating
+// system rather than from the detection under test, so a kernel that is
+// never registered, or registered after the choice is made, fails here.
+func TestRepairUsesTheFastestKernel(t *testing.T) {
+	var used []*kernel
+
+	repairKernelHook = func(k *kernel) { used = append(used, k) }
+
+	t.Cleanup(func() { repairKernelHook = nil })
+
+	fx := smallSet()
+	dir := fx.layout(t)
+	set := fx.load(t, dir)
+	damage(t, dir, "movie.mkv", 4096, 2)
+
+	if _, err := repairDir(t, dir, set, fx.names(), RepairOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(used) != 1 {
+		t.Fatalf("got %d repairs reporting a kernel, want 1", len(used))
+	}
+
+	if used[0] != kernels[0] {
+		t.Fatalf("got repair on kernel %q, want the first of the list, %q", used[0].name, kernels[0].name)
+	}
+
+	flags := cpuFlags()
+	if flags == nil {
+		t.Skip("no /proc/cpuinfo to check the list of kernels against")
+	}
+
+	has := func(names ...string) bool {
+		for _, n := range names {
+			if !flags[n] {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	want := "portable"
+
+	switch runtime.GOARCH {
+	case "amd64":
+		switch {
+		case has("gfni", "avx2", "avx512f", "avx512bw", "avx512vbmi"):
+			want = "gfni512"
+		case has("gfni", "avx2"):
+			want = "gfni"
+		case has("avx2"):
+			want = "avx2"
+		case has("ssse3"):
+			want = "ssse3"
+		}
+	case "arm64":
+		if has("asimd") {
+			want = "neon"
+		}
+	}
+
+	if used[0].name != want {
+		t.Fatalf("got repair on kernel %q, want %q for a processor with these features", used[0].name, want)
+	}
+
+	if want == "gfni512" && used[0].packed == nil {
+		t.Fatal("got the gfni512 kernel without its packed form")
 	}
 }

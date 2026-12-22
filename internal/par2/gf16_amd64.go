@@ -27,7 +27,17 @@ func archKernels() []*kernel {
 
 	// HasAVX2 implies the OS saves YMM state, which the VEX-encoded GFNI
 	// kernel needs too.
-	if cpu.X86.HasAVX2 && cpuid7()&cpuidGFNI != 0 {
+	gfni := cpu.X86.HasAVX2 && cpuid7()&cpuidGFNI != 0
+
+	// The packed form needs 512-bit registers (F, and the OS saving them,
+	// which x/sys/cpu folds into every AVX-512 flag), byte permutes (VBMI)
+	// and GFNI on those registers. One buffer at a time it is the GFNI
+	// kernel below.
+	if gfni && cpu.X86.HasAVX512F && cpu.X86.HasAVX512BW && cpu.X86.HasAVX512VBMI && cpu.X86.HasAVX512GFNI {
+		ks = append(ks, &kernel{name: "gfni512", prepare: prepareAffine, mulAdd: blocks(64, true, mulAddGFNI), stripe: 16 << 10, packed: gfni512Packed})
+	}
+
+	if gfni {
 		ks = append(ks, &kernel{name: "gfni", prepare: prepareAffine, mulAdd: blocks(64, true, mulAddGFNI), stripe: 16 << 10})
 	}
 
