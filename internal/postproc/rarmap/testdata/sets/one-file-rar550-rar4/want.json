@@ -1,0 +1,8 @@
+{
+  "program": "rar550",
+  "args": "a -m0 -v700b -ma4",
+  "eligible": true,
+  "files": {
+    "movie.mkv": "81d279bc485d1f120c42040ae56b12d88da500630d77446dcedd1cf2b21a3468"
+  }
+}

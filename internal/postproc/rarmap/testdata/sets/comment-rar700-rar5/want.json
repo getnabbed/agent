@@ -1,0 +1,8 @@
+{
+  "program": "rar700",
+  "args": "a -m0 -v900b ",
+  "eligible": true,
+  "files": {
+    "movie.mkv": "a35dc52b16bbcfb9f1df86d133b75d955f8cb49614fdc2cbbfb7faf3b129016a"
+  }
+}

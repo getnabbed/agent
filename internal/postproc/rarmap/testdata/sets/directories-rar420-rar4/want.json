@@ -1,0 +1,14 @@
+{
+  "program": "rar420",
+  "args": "a -m0 -v700b  -r",
+  "eligible": true,
+  "files": {
+    "dir/b.nfo": "8c92fca6f6918fe31e229328e2cb25fb8f0c9eb593f5d88faf07e415a5b03f05",
+    "dir/sub/a.mkv": "89aff2353521eae5448850369e70269eacddabb8d39c26b5b05dd45f9e9beefc"
+  },
+  "dirs": [
+    "dir/sub",
+    "dir",
+    "emptydir"
+  ]
+}

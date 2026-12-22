@@ -1,0 +1,8 @@
+{
+  "program": "rar700",
+  "args": "a -m0 -v1000b ",
+  "eligible": true,
+  "files": {
+    "small.bin": "bcf2c1a87e3c455ff64980504bd76738b48c99f192922db2d32645bc633ae419"
+  }
+}

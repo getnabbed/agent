@@ -1,0 +1,6 @@
+{
+  "program": "rar700",
+  "args": "a -m0 -v700b  -m3",
+  "eligible": false,
+  "reason": "\"movie.mkv\" is compressed"
+}

@@ -1,0 +1,8 @@
+{
+  "program": "rar700",
+  "args": "a -m0 -v1000b ",
+  "eligible": true,
+  "files": {
+    "A.Very.Long.Release.Name.A.Very.Long.Release.Name.A.Very.Long.Release.Name.A.Very.Long.Release.Name.A.Very.Long.Release.Name.A.Very.Long.Release.Name.A.Very.Long.Release.Name.A.Very.Long.Release.Name.mkv": "20736ac029d75dcfb70453ac07206941f73c702ee5f005bd095711e8a90559e5"
+  }
+}
