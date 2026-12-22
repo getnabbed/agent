@@ -9,7 +9,7 @@ package usenet
 // the shuffle that moves the kept bytes to the front, one index per byte,
 // lowest first. Entries 256 to 511 are the same for the second half of a
 // 16-byte block: indices 8 to 15.
-var yencCompact = func() (t [512]uint64) {
+var yencCompact = func() (t [512]uint64) { //nolint:unused // read by the assembly kernels
 	for m := range 256 {
 		n := 0
 

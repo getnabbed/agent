@@ -6,11 +6,11 @@ import "golang.org/x/sys/cpu"
 const neonMaxBlocks = 255
 
 // yencBits gives each byte of a vector half its bit in an 8-bit mask.
-var yencBits = [16]byte{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128}
+var yencBits = [16]byte{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128} //nolint:unused // read by kernel_arm64.s
 
 // yencKept is how many bytes of an 8-byte group remain after dropping
 // those in the mask.
-var yencKept = func() (t [256]uint8) {
+var yencKept = func() (t [256]uint8) { //nolint:unused // read by kernel_arm64.s
 	for m := range t {
 		t[m] = 8
 

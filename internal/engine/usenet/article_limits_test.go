@@ -2,6 +2,7 @@ package usenet
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -163,6 +164,7 @@ func TestLineLengthLimit(t *testing.T) {
 	small := wireArticle("s.bin", 5, 1, []byte("hello"), 1, 1, 128)
 	head, tail, _ := bytes.Cut(small, []byte("=yend"))
 	tail = append([]byte("=yend"), tail...)
+	ybeginLine, _, _ := bytes.Cut(head, []byte("=ypart"))
 
 	long := func(n int, c byte) []byte { return bytes.Repeat([]byte{c}, n) }
 	join := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
@@ -190,7 +192,7 @@ func TestLineLengthLimit(t *testing.T) {
 		{"=yend line over limit", join(head, []byte("=yend size=5 x="), long(maxLineBytes-14, 'x'), []byte("\n.\r\n")), tooLong},
 		{"=y data line at limit", join(head, []byte("=y"), long(maxLineBytes-2, 'x'), []byte("\n"), tail), truncated},
 		{"=y data line, limit-1", join(head, []byte("=y"), long(maxLineBytes-3, 'x'), []byte("\n"), tail), "damaged article: yenc: part range 1-5 of 5 does not match 65539 decoded bytes"},
-		{"=ypart line at limit", join(head[:bytes.Index(head, []byte("=ypart"))], []byte("=ypart begin=1 end=5 x="), long(maxLineBytes-23, 'x'), []byte("\nhello\n"), tail), truncated},
+		{"=ypart line at limit", join(ybeginLine, []byte("=ypart begin=1 end=5 x="), long(maxLineBytes-23, 'x'), []byte("\nhello\n"), tail), truncated},
 		{"long CR run at the limit", join(head, long(maxLineBytes-200, 'A'), long(199, '\r'), []byte("=\n"), tail), truncated},
 		{"long CR run under the limit", join(head, long(maxLineBytes-200, 'A'), long(198, '\r'), []byte("=\r\n"), tail), "damaged article: yenc: part range 1-5 of 5 does not match 65539 decoded bytes"},
 	}
@@ -232,8 +234,15 @@ func TestLineLengthLimit(t *testing.T) {
 			continue
 		}
 
+		// A read that starts near the end of the long line lets a kernel
+		// run right up to the limit, whatever its block size.
+		allCuts := [][]int{nil, {1}, {maxLineBytes}, {maxLineBytes + 1}, {len(c.stream) - 1}, {100, 70000}}
+		for at := maxLineBytes - 80; at < maxLineBytes+70 && strings.HasPrefix(c.name, "data line"); at++ {
+			allCuts = append(allCuts, []int{at})
+		}
+
 		for _, k := range testKernels() {
-			for _, cuts := range [][]int{nil, {1}, {maxLineBytes}, {maxLineBytes + 1}, {len(c.stream) - 1}, {100, 70000}} {
+			for _, cuts := range allCuts {
 				if got := newOutcome(c.stream, k, cuts); !got.equal(want) {
 					t.Fatalf("%s, kernel %s, cuts %v:\n got  %v\n want %v", c.name, kernelName(k), cuts, got, want)
 				}
@@ -282,7 +291,7 @@ func TestLineLimitConnMatchesReference(t *testing.T) {
 				t.Fatalf("case %d read %d: got (%d, %v), want (%d, %v)", i, step, nGot, errGot, nRef, errRef)
 			}
 
-			if errRef == io.EOF {
+			if errors.Is(errRef, io.EOF) {
 				break
 			}
 		}

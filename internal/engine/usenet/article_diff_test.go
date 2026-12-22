@@ -292,7 +292,7 @@ func wrapArticle(rng *rand.Rand, body []byte) []byte {
 	n := -1
 	if o := probe(begin, "=yend"); o.damaged {
 		// "yenc: part range 1-N of N does not match D decoded bytes"
-		var lo, hi, of int
+		var lo, hi, of int64
 		if _, err := fmt.Sscanf(o.err, "damaged article: yenc: part range %d-%d of %d does not match %d decoded bytes", &lo, &hi, &of, &n); err != nil {
 			n = -1
 		}

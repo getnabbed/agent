@@ -20,7 +20,7 @@ func yencBlocksSSE4(dst, src *byte, blocks int) (nSrc, nDst, nCR int)
 // yencJoin maps the number of bytes dropped from the first half of a
 // 16-byte block to the shuffle that moves the second half up against the
 // kept bytes of the first, so a block is stored once.
-var yencJoin = func() (t [9][16]byte) {
+var yencJoin = func() (t [9][16]byte) { //nolint:unused // read by kernel_amd64.s
 	for dropped := range t {
 		kept := 8 - dropped
 
