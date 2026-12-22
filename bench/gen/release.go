@@ -1,0 +1,547 @@
+package gen
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Kind is the shape of a generated release.
+type Kind string
+
+// The release kinds.
+const (
+	// KindClean has every article.
+	KindClean Kind = "clean"
+	// KindRepair lacks some articles of its RAR volumes, fewer than its
+	// PAR2 set can restore.
+	KindRepair Kind = "repair"
+	// KindObfuscated posts every file under a random hex name; only the
+	// PAR2 set knows the real names.
+	KindObfuscated Kind = "obfuscated"
+)
+
+// Options configure Generate. Zero values take the defaults documented on
+// each field.
+type Options struct {
+	// Out is the directory releases are written under; the release goes in
+	// Out/Name.
+	Out  string
+	Name string
+	Kind Kind
+	// Size is the payload size in bytes.
+	Size int64
+	Seed uint64
+	// VolumeBytes is the RAR volume size. Default 100 MiB.
+	VolumeBytes int64
+	// ArticleBytes is the payload per article. Default 716800, the usual
+	// size: 5600 lines of 128 characters.
+	ArticleBytes int
+	// LineLength is the yEnc line length. Default 128.
+	LineLength int
+	// RecoveryPercent is the PAR2 redundancy. Default 8.
+	RecoveryPercent int
+	// DropPercent is the share of RAR articles a repair release lacks.
+	// Default 2.
+	DropPercent float64
+	// ObfuscatePAR2 gives the PAR2 files of an obfuscated release hex names
+	// with no extension too. By default they keep ".par2" and
+	// ".volNNN+NN.par2" after a hex stem.
+	ObfuscatePAR2 bool
+	// EscapeLeadingDot selects "=n" over NNTP dot-stuffing.
+	EscapeLeadingDot bool
+	// KeepWork keeps the RAR and PAR2 files in Out/Name/work.
+	KeepWork bool
+	// Force replaces an existing release directory.
+	Force bool
+	// RAR and PAR2 name the programs. Defaults "rar" and "par2".
+	RAR, PAR2 string
+	Log       *slog.Logger
+}
+
+// Manifest records how a release was made. It is written to release.json.
+type Manifest struct {
+	Name         string `json:"name"`
+	Kind         Kind   `json:"kind"`
+	Size         int64  `json:"size"`
+	Seed         uint64 `json:"seed"`
+	VolumeBytes  int64  `json:"volume_bytes"`
+	ArticleBytes int    `json:"article_bytes"`
+	LineLength   int    `json:"line_length"`
+	// SliceBytes is the PAR2 block size.
+	SliceBytes      int64 `json:"slice_bytes"`
+	RecoveryPercent int   `json:"recovery_percent"`
+	// RecoveryBlocks is the number of blocks in the PAR2 volumes.
+	RecoveryBlocks int `json:"recovery_blocks"`
+	// Names maps each posted name to the file's real name.
+	Names  map[string]string `json:"names"`
+	Posted *Posted           `json:"posted"`
+	// Expected maps each finished file, relative to expected/, to its
+	// SHA-256.
+	Expected map[string]string `json:"expected"`
+}
+
+const (
+	groupName  = "alt.binaries.test"
+	posterName = "benchgen <benchgen@nabbed.invalid>"
+	// maxSlices is the PAR 2.0 limit on input blocks.
+	maxSlices = 32768
+)
+
+// postDate is fixed so a seed always gives the same bytes.
+var postDate = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+func (o *Options) defaults() error {
+	if o.Out == "" || o.Name == "" {
+		return errors.New("output directory and name are required")
+	}
+
+	if strings.ContainsAny(o.Name, `/\"`) || strings.HasPrefix(o.Name, ".") {
+		return fmt.Errorf("release name %q must be a plain file name", o.Name)
+	}
+
+	if o.Size <= 0 {
+		return errors.New("size must be positive")
+	}
+
+	switch o.Kind {
+	case KindClean, KindRepair, KindObfuscated:
+	default:
+		return fmt.Errorf("unknown kind %q: want clean, repair or obfuscated", o.Kind)
+	}
+
+	if o.VolumeBytes == 0 {
+		o.VolumeBytes = 100 << 20
+	}
+
+	if o.ArticleBytes == 0 {
+		o.ArticleBytes = 716800
+	}
+
+	if o.LineLength == 0 {
+		o.LineLength = 128
+	}
+
+	if o.RecoveryPercent == 0 {
+		o.RecoveryPercent = 8
+	}
+
+	if o.DropPercent == 0 {
+		o.DropPercent = 2
+	}
+
+	if o.RAR == "" {
+		o.RAR = "rar"
+	}
+
+	if o.PAR2 == "" {
+		o.PAR2 = "par2"
+	}
+
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
+
+	return nil
+}
+
+// Generate writes one release to o.Out/o.Name: Name.nzb, the article
+// store, expected/ with the finished files, expected.sha256 and
+// release.json.
+func Generate(ctx context.Context, o Options) (*Manifest, error) {
+	if err := o.defaults(); err != nil {
+		return nil, err
+	}
+
+	dir := filepath.Join(o.Out, o.Name)
+	if _, err := os.Stat(dir); err == nil {
+		if !o.Force {
+			return nil, fmt.Errorf("%s exists; pass force to replace it", dir)
+		}
+
+		if err := os.RemoveAll(dir); err != nil {
+			return nil, fmt.Errorf("remove old release: %w", err)
+		}
+	}
+
+	work := filepath.Join(dir, "work")
+	expected := filepath.Join(dir, "expected")
+
+	for _, d := range []string{work, expected} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return nil, fmt.Errorf("create %s: %w", d, err)
+		}
+	}
+
+	m := &Manifest{
+		Name: o.Name, Kind: o.Kind, Size: o.Size, Seed: o.Seed, VolumeBytes: o.VolumeBytes,
+		ArticleBytes: o.ArticleBytes, LineLength: o.LineLength, RecoveryPercent: o.RecoveryPercent,
+		Names: map[string]string{}, Expected: map[string]string{},
+	}
+
+	start := time.Now()
+	payload := filepath.Join(expected, o.Name+".mkv")
+
+	sum, err := writePayload(payload, o.Size, o.Seed)
+	if err != nil {
+		return nil, fmt.Errorf("write payload: %w", err)
+	}
+
+	m.Expected[filepath.Base(payload)] = sum
+	o.Log.Info("payload written", "bytes", o.Size, "took", time.Since(start).Round(time.Millisecond))
+
+	if err := writeSums(filepath.Join(dir, "expected.sha256"), m.Expected); err != nil {
+		return nil, err
+	}
+
+	start = time.Now()
+
+	rars, err := makeRAR(ctx, o, work, payload)
+	if err != nil {
+		return nil, err
+	}
+
+	o.Log.Info("rar set made", "volumes", len(rars), "took", time.Since(start).Round(time.Millisecond))
+
+	start = time.Now()
+
+	pars, err := makePAR2(ctx, o, m, work, rars)
+	if err != nil {
+		return nil, err
+	}
+
+	o.Log.Info("par2 set made", "files", len(pars), "recovery_blocks", m.RecoveryBlocks,
+		"slice_bytes", m.SliceBytes, "took", time.Since(start).Round(time.Millisecond))
+
+	files, err := plan(o, m, rars, pars)
+	if err != nil {
+		return nil, err
+	}
+
+	start = time.Now()
+
+	po := PostOptions{
+		Title: o.Name, ArticleBytes: o.ArticleBytes, LineLength: o.LineLength, EscapeLeadingDot: o.EscapeLeadingDot,
+		Group: groupName, Poster: posterName, Seed: o.Seed, Date: postDate,
+	}
+	if o.Kind != KindObfuscated {
+		po.SubjectPrefix = o.Name
+	}
+
+	m.Posted, err = Post(dir, files, po)
+	if err != nil {
+		return nil, err
+	}
+
+	o.Log.Info("articles posted", "articles", m.Posted.Articles, "dropped", m.Posted.Dropped,
+		"encoded_bytes", m.Posted.EncodedBytes, "took", time.Since(start).Round(time.Millisecond))
+
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "release.json"), append(raw, '\n'), 0o644); err != nil {
+		return nil, fmt.Errorf("write manifest: %w", err)
+	}
+
+	if !o.KeepWork {
+		if err := os.RemoveAll(work); err != nil {
+			return nil, fmt.Errorf("remove work files: %w", err)
+		}
+	}
+
+	return m, nil
+}
+
+// writePayload fills path with size bytes of a ChaCha8 stream keyed by
+// seed: incompressible, like video, and the same on every machine. It
+// returns the SHA-256 in hex.
+func writePayload(path string, size int64, seed uint64) (string, error) {
+	f, err := os.Create(path)
+	if err != nil {
+		return "", err
+	}
+
+	var key [32]byte
+	copy(key[:], "benchgen payload")
+	binary.LittleEndian.PutUint64(key[24:], seed)
+
+	src := rand.NewChaCha8(key)
+	h := sha256.New()
+	bw := bufio.NewWriterSize(io.MultiWriter(f, h), 4<<20)
+	buf := make([]byte, 1<<20)
+
+	for left := size; left > 0; {
+		n := min(int64(len(buf)), left)
+		_, _ = src.Read(buf[:n])
+
+		if _, err := bw.Write(buf[:n]); err != nil {
+			_ = f.Close()
+			return "", err
+		}
+
+		left -= n
+	}
+
+	if err := bw.Flush(); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+
+	// The RAR header stores the time, so fix it for reproducible volumes.
+	if err := os.Chtimes(path, postDate, postDate); err != nil {
+		return "", err
+	}
+
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// writeSums writes sums in sha256sum's format, names relative to
+// expected/.
+func writeSums(path string, sums map[string]string) error {
+	names := make([]string, 0, len(sums))
+	for n := range sums {
+		names = append(names, n)
+	}
+
+	sort.Strings(names)
+
+	var b strings.Builder
+	for _, n := range names {
+		fmt.Fprintf(&b, "%s  %s\n", sums[n], n)
+	}
+
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		return fmt.Errorf("write checksums: %w", err)
+	}
+
+	return nil
+}
+
+// makeRAR packs payload into a store-mode multi-volume set in work and
+// returns the volume paths in order.
+func makeRAR(ctx context.Context, o Options, work, payload string) ([]string, error) {
+	// -m0 stores without compression, as video posts do; -ep drops the
+	// path; -v sets the volume size in bytes.
+	args := []string{"a", "-m0", "-ep", "-idq", "-y", "-v" + strconv.FormatInt(o.VolumeBytes, 10) + "b", "--", filepath.Join(work, o.Name+".rar"), payload}
+	if out, err := exec.CommandContext(ctx, o.RAR, args...).CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("%s %s: %w: %s", o.RAR, strings.Join(args, " "), err, lastLines(out))
+	}
+
+	rars, err := filepath.Glob(filepath.Join(work, "*.rar"))
+	if err != nil || len(rars) == 0 {
+		return nil, fmt.Errorf("rar made no volumes in %s", work)
+	}
+
+	sort.Strings(rars)
+
+	return rars, nil
+}
+
+var volBlocks = regexp.MustCompile(`(?i)\.vol\d+\+(\d+)\.par2$`)
+
+// makePAR2 creates the recovery set for rars in work and returns the
+// index file followed by the recovery volumes.
+func makePAR2(ctx context.Context, o Options, m *Manifest, work string, rars []string) ([]string, error) {
+	var total int64
+
+	names := make([]string, 0, len(rars))
+
+	for _, r := range rars {
+		fi, err := os.Stat(r)
+		if err != nil {
+			return nil, err
+		}
+
+		total += fi.Size()
+		names = append(names, filepath.Base(r))
+	}
+
+	// One block per article, as posters choose it, so a missing article
+	// costs one block. Larger sets need larger blocks to stay within the
+	// format's limit; PAR2 blocks are multiples of four bytes.
+	slice := int64(o.ArticleBytes+3) / 4 * 4
+	for mult := int64(2); total/slice+int64(len(rars)) > maxSlices; mult++ {
+		slice = int64(o.ArticleBytes+3) / 4 * 4 * mult
+	}
+
+	m.SliceBytes = slice
+
+	args := []string{"create", "-q", "-q", "-s" + strconv.FormatInt(slice, 10), "-r" + strconv.Itoa(o.RecoveryPercent), "--", o.Name + ".par2"}
+	cmd := exec.CommandContext(ctx, o.PAR2, append(args, names...)...)
+	cmd.Dir = work
+
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("%s %s: %w: %s", o.PAR2, strings.Join(args, " "), err, lastLines(out))
+	}
+
+	pars, err := filepath.Glob(filepath.Join(work, "*.par2"))
+	if err != nil || len(pars) < 2 {
+		return nil, fmt.Errorf("par2 made no recovery set in %s", work)
+	}
+
+	// The index has the shortest name; volumes follow in order.
+	sort.Slice(pars, func(a, b int) bool {
+		if len(pars[a]) != len(pars[b]) {
+			return len(pars[a]) < len(pars[b])
+		}
+
+		return pars[a] < pars[b]
+	})
+
+	for _, p := range pars {
+		if g := volBlocks.FindStringSubmatch(p); g != nil {
+			n, _ := strconv.Atoi(g[1])
+			m.RecoveryBlocks += n
+		}
+	}
+
+	return pars, nil
+}
+
+// plan decides each file's posted name and, for a repair release, which
+// articles to withhold.
+func plan(o Options, m *Manifest, rars, pars []string) ([]PostFile, error) {
+	rng := rand.New(rand.NewPCG(o.Seed^nameHash(o.Name), 0x6e616d6573))
+
+	hexName := func() string {
+		var raw [16]byte
+		binary.LittleEndian.PutUint64(raw[:], rng.Uint64())
+		binary.LittleEndian.PutUint64(raw[8:], rng.Uint64())
+
+		return hex.EncodeToString(raw[:])
+	}
+
+	files := make([]PostFile, 0, len(rars)+len(pars))
+	parStem := hexName()
+	realStem := o.Name
+
+	for _, p := range slices.Concat(rars, pars) {
+		onDisk := filepath.Base(p)
+		name := onDisk
+
+		if o.Kind == KindObfuscated {
+			isPar := strings.HasSuffix(onDisk, ".par2")
+
+			switch {
+			case isPar && !o.ObfuscatePAR2:
+				name = parStem + strings.TrimPrefix(onDisk, realStem)
+			default:
+				name = hexName()
+			}
+		}
+
+		m.Names[name] = onDisk
+		files = append(files, PostFile{Path: p, Name: name})
+	}
+
+	if o.Kind != KindRepair {
+		return files, nil
+	}
+
+	// Withhold articles of the RAR volumes, taking volumes in turn so the
+	// damage is spread over the set.
+	parts := make([]int, len(rars))
+	total := 0
+
+	for i, r := range rars {
+		fi, err := os.Stat(r)
+		if err != nil {
+			return nil, err
+		}
+
+		parts[i] = int((fi.Size() + int64(o.ArticleBytes) - 1) / int64(o.ArticleBytes))
+		total += parts[i]
+	}
+
+	// Each withheld article damages at most one block, since blocks are
+	// whole multiples of the article size from the start of each file.
+	// Stay within half the recovery blocks so repair always has enough.
+	drops := max(int(float64(total)*o.DropPercent/100+0.5), 1)
+	if drops > m.RecoveryBlocks/2 {
+		drops = m.RecoveryBlocks / 2
+	}
+
+	if drops < 1 {
+		return nil, fmt.Errorf("the PAR2 set has %d recovery blocks, too few to withhold any article; use a larger size", m.RecoveryBlocks)
+	}
+
+	for k, tries := 0, 0; k < drops && tries < 100*drops; tries++ {
+		i := tries % len(rars)
+		part := rng.IntN(parts[i]) + 1
+
+		if files[i].Drop[part] {
+			continue
+		}
+
+		if files[i].Drop == nil {
+			files[i].Drop = map[int]bool{}
+		}
+
+		files[i].Drop[part] = true
+		k++
+	}
+
+	return files, nil
+}
+
+// lastLines keeps the end of a program's output for an error message.
+func lastLines(out []byte) string {
+	s := strings.TrimSpace(string(out))
+	if len(s) > 600 {
+		s = s[len(s)-600:]
+	}
+
+	return s
+}
+
+// ParseSize parses sizes such as "1GiB", "500MiB", "700MB" or "1048576".
+func ParseSize(s string) (int64, error) {
+	units := []struct {
+		suffix string
+		mult   int64
+	}{
+		{"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10},
+		{"GB", 1e9}, {"MB", 1e6}, {"kB", 1e3}, {"KB", 1e3}, {"B", 1},
+	}
+
+	for _, u := range units {
+		if num, ok := strings.CutSuffix(s, u.suffix); ok {
+			v, err := strconv.ParseFloat(strings.TrimSpace(num), 64)
+			if err != nil || v <= 0 {
+				return 0, fmt.Errorf("invalid size %q", s)
+			}
+
+			return int64(v * float64(u.mult)), nil
+		}
+	}
+
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("invalid size %q: want bytes or a number with KiB, MiB, GiB, kB, MB or GB", s)
+	}
+
+	return v, nil
+}
