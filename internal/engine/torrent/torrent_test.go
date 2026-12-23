@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -163,6 +164,20 @@ func TestDownloadFromLocalSeeder(t *testing.T) {
 		t.Fatalf("progress=%v result=%+v", sawProgress, res)
 	}
 
+	checkFiles(t, dir, res, files)
+
+	// Post-processing moves the files while the engine keeps running, so it
+	// must not hold them open: Windows cannot remove an open or mapped file.
+	if err := os.RemoveAll(filepath.Join(dir, dataDir)); err != nil {
+		t.Fatalf("remove downloaded files while the engine runs: %v", err)
+	}
+}
+
+// checkFiles reads every file of a result as it is when Download returns
+// and compares it with what was seeded.
+func checkFiles(t *testing.T, dir string, res *engine.Result, files map[string][]byte) {
+	t.Helper()
+
 	for _, f := range res.Files {
 		got, err := os.ReadFile(filepath.Join(dir, f.Path))
 		if err != nil {
@@ -174,12 +189,146 @@ func TestDownloadFromLocalSeeder(t *testing.T) {
 			t.Fatalf("%s: content mismatch", f.Path)
 		}
 	}
+}
 
-	// Post-processing moves the files while the engine keeps running, so it
-	// must not hold them open: Windows cannot remove an open or mapped file.
-	if err := os.RemoveAll(filepath.Join(dir, dataDir)); err != nil {
-		t.Fatalf("remove downloaded files while the engine runs: %v", err)
+// heldStorage holds back the last write a download needs, the one that
+// brings the bytes handed to storage up to the torrent's length, until it
+// is let through. While it waits, anacrolix has received every chunk and
+// counts the torrent's bytes as neither missing nor incomplete, but they are
+// not all on disk and the last piece is neither hashed nor marked complete.
+type heldStorage struct {
+	storage.ClientImpl
+
+	held    chan struct{} // closed once the last write is waiting
+	release chan struct{} // closed to let it through
+	once    sync.Once
+
+	mu      sync.Mutex
+	length  int64
+	written int64
+	pieces  int
+	marked  map[int]bool // pieces marked complete
+}
+
+func newHeldStorage() *heldStorage {
+	return &heldStorage{held: make(chan struct{}), release: make(chan struct{}), marked: map[int]bool{}}
+}
+
+func (s *heldStorage) letThrough() { s.once.Do(func() { close(s.release) }) }
+
+// unmarked is how many pieces storage has not been told are complete.
+func (s *heldStorage) unmarked() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.pieces - len(s.marked)
+}
+
+func (s *heldStorage) OpenTorrent(ctx context.Context, info *metainfo.Info, infoHash metainfo.Hash) (storage.TorrentImpl, error) {
+	ti, err := s.ClientImpl.OpenTorrent(ctx, info, infoHash)
+	if err != nil {
+		return ti, err
 	}
+
+	s.mu.Lock()
+	s.length, s.pieces = info.TotalLength(), info.NumPieces()
+	s.mu.Unlock()
+
+	piece := ti.Piece
+	ti.Piece = func(p metainfo.Piece) storage.PieceImpl {
+		return &heldPiece{PieceImpl: piece(p), s: s, index: p.Index()}
+	}
+
+	return ti, nil
+}
+
+type heldPiece struct {
+	storage.PieceImpl
+	s     *heldStorage
+	index int
+}
+
+func (p *heldPiece) WriteAt(b []byte, off int64) (int, error) {
+	p.s.mu.Lock()
+	p.s.written += int64(len(b))
+	last := p.s.written == p.s.length
+	p.s.mu.Unlock()
+
+	if last {
+		close(p.s.held)
+		<-p.s.release
+	}
+
+	return p.PieceImpl.WriteAt(b, off)
+}
+
+func (p *heldPiece) MarkComplete() error {
+	if err := p.PieceImpl.MarkComplete(); err != nil {
+		return err
+	}
+
+	p.s.mu.Lock()
+	p.s.marked[p.index] = true
+	p.s.mu.Unlock()
+
+	return nil
+}
+
+// anacrolix counts a chunk as downloaded from the moment it accepts it,
+// before the chunk is written, and long before its piece is hashed and
+// marked complete. Download must not take that for finished: the importer
+// would be handed a file that is still being written, and dropping the
+// torrent refuses the writes that have not started, so the file would stay
+// short for good.
+func TestDownloadWaitsForStorage(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string][]byte{"movie.mkv": randBytes(300 << 10), "subs/en.srt": randBytes(5 << 10)}
+	peer := seed(t, dir, files, 0)
+
+	hs := newHeldStorage()
+	e := newTestEngine(peer)
+	e.cfg.wrapStorage = func(inner storage.ClientImpl) storage.ClientImpl {
+		hs.ClientImpl = inner
+
+		return hs
+	}
+
+	defer func() { _ = e.Close() }()
+	defer hs.letThrough()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	// The held write is let through on the third progress report after it
+	// started waiting. An engine that takes received for written makes at
+	// most two by then, a tick already under way and its closing 100%, and
+	// returns with the write still held.
+	var reports int
+	res, err := e.Download(ctx, engine.Job{ID: "held", Dir: dir, PayloadPath: filepath.Join(dir, "payload.torrent")},
+		func(engine.Progress) {
+			select {
+			case <-hs.held:
+			default:
+				return
+			}
+
+			if reports++; reports == 3 {
+				hs.letThrough()
+			}
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if reports < 3 {
+		t.Fatalf("got Download returning %d progress reports into a held write, want it to wait for the write", reports)
+	}
+
+	if n := hs.unmarked(); n != 0 {
+		t.Fatalf("got Download returning with %d pieces not marked complete in storage, want 0", n)
+	}
+
+	checkFiles(t, dir, res, files)
 }
 
 func TestUnsafePathIsRejected(t *testing.T) {
