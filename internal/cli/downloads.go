@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strings"
 
 	"github.com/getnabbed/agent/internal/auth"
 	"github.com/getnabbed/agent/internal/config"
@@ -13,6 +14,7 @@ import (
 	"github.com/getnabbed/agent/internal/engine"
 	"github.com/getnabbed/agent/internal/engine/torrent"
 	"github.com/getnabbed/agent/internal/engine/usenet"
+	"github.com/getnabbed/agent/internal/fast"
 	"github.com/getnabbed/agent/internal/postproc"
 	statestore "github.com/getnabbed/agent/internal/store"
 )
@@ -23,6 +25,10 @@ type runFlags struct {
 	torrentPort  int
 	allowLAN     bool
 	nntp         string
+	// fast is usenet.fast as a comma list; fastPaths is what it names,
+	// set by parseFast.
+	fast      string
+	fastPaths fast.Set
 
 	// allowRanges is network.allowed_ranges, parsed by runRun. It has no
 	// flag.
@@ -34,12 +40,41 @@ func (f *runFlags) register(fs *flag.FlagSet, cfg *config.Config) {
 	fs.IntVar(&f.maxDownloads, "max-downloads", cfg.Downloads.MaxConcurrent, "downloads that may run at once (env NABBED_MAX_DOWNLOADS)")
 	fs.IntVar(&f.torrentPort, "torrent-port", cfg.Torrent.Port, "BitTorrent listen port, 0 picks a free port (env NABBED_TORRENT_PORT)")
 	fs.BoolVar(&f.allowLAN, "torrent-allow-lan", cfg.Torrent.AllowLAN, "let torrents reach peers, trackers and web seeds on the local network (env NABBED_TORRENT_ALLOW_LAN)")
+	fs.StringVar(&f.fast, "usenet-fast", strings.Join(cfg.Usenet.Fast, ","),
+		"experimental fast paths to turn on: all, none, or a comma list of\n"+
+			strings.Join(fast.Names(), ", ")+" (env "+config.EnvFast+")")
 	// No env default here: flag defaults are printed by -h, and this one holds a
 	// password. The env var is read in newDownloads instead.
 	fs.StringVar(&f.nntp, "nntp", "",
 		"TEMPORARY until sealed sources land: usenet providers as nntps://user:pass@host:563?connections=8,\n"+
 			"space-separated in priority order; add &backup=true for fill-only block accounts.\n"+
 			"Prefer NABBED_NNTP or NABBED_NNTP_FILE: flag values are visible in process lists")
+}
+
+// parseFast resolves the --usenet-fast value and logs, once, which fast
+// paths are on.
+func (f *runFlags) parseFast(e *env) error {
+	on, err := config.FastPaths(fast.Split(f.fast)).Set()
+	if err != nil {
+		return err
+	}
+
+	// What a named path needs is turned on with it, and said.
+	if named, _ := fast.Parse(fast.Split(f.fast)); named != on {
+		e.log.Info("writing rar sets once needs files hashed while they are written; turned on as well",
+			"named", named.String(), "added", (on &^ named).String())
+	}
+
+	f.fastPaths = on
+
+	if on == fast.None {
+		e.log.Info("usenet fast paths are off; downloads are handled as before", "fast", on.String())
+		return nil
+	}
+
+	e.log.Info("experimental usenet fast paths are on", "fast", on.String(), "paths", on.Names())
+
+	return nil
 }
 
 // newDownloads builds the engines and the download manager. The returned

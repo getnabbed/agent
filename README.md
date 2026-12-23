@@ -78,6 +78,7 @@ redacted.
 | `torrent.allow_lan` | `NABBED_TORRENT_ALLOW_LAN` | `--torrent-allow-lan` | `false` |
 | `network.allowed_ranges` | `NABBED_ALLOWED_RANGES` | | none: torrents and web-app sources stay off the local network (see below) |
 | `usenet.provider` | `NABBED_NNTP` | `--nntp` | none (temporary, see below) |
+| `usenet.fast` | `NABBED_USENET_FAST` | `--usenet-fast` | none: every fast path off (see [Fast paths](#fast-paths)) |
 | `library.allowed_roots` | `NABBED_LIBRARY_ROOTS` | | none: no library folders allowed (see below) |
 | `library.file_mode` | `NABBED_LIBRARY_FILE_MODE` | | `0644` |
 | `library.dir_mode` | `NABBED_LIBRARY_DIR_MODE` | | `0755` |
@@ -148,6 +149,55 @@ tried on them in turn when one lacks it or serves it damaged. Add
 `backup=true` to a block account so it is used only for those gaps.
 `connections` is the account's limit and is shared by every download; if
 the provider allows fewer, the agent notices and uses fewer.
+
+### Fast paths
+
+Faster ways of downloading, verifying, extracting and importing are built
+in but **off by default and experimental**. With none on, the agent
+handles a download the way v0.2.2 did. Turn them on by name, or all at
+once:
+
+```yaml
+usenet:
+  fast: [pipelining, yenc]   # or: all, none
+```
+
+or `NABBED_USENET_FAST=all` (a comma list works too), or `--usenet-fast`.
+An unknown name stops the agent with the list of valid ones. The agent
+logs which are on when it starts, and each download reports the fast
+paths it took, and any it gave up with the reason, as a `fast.paths` note
+on its timeline in the web app.
+
+| Name | On | Off (as v0.2.2) |
+|---|---|---|
+| `yenc` | Articles are decoded by a vector kernel (AVX2, SSE4, NEON) | The portable decoder |
+| `par2` | PAR2 verify and repair use vector kernels, several MD5 lanes and every core | The scalar loop, one MD5 stream, one core |
+| `pipelining` | Up to 8 article requests in flight per connection | One request at a time, in NZB order |
+| `hash-while-writing` | Files are hashed against the PAR2 set while written, so verification does not read them again | Verification reads every file |
+| `write-once` | A stored RAR set is written straight into the files it holds; turns `hash-while-writing` on | Volumes are written, then extracted |
+| `early-extract` | A compressed RAR set is extracted while it downloads | Extraction starts after verification |
+| `rar-fast` | Compressed RAR files are decoded by the faster in-tree decoder | The upstream decoder |
+| `import` | A copy into the library uses clone, `copy_file_range` or `sendfile` where the file systems allow | A plain read and write loop |
+| `stop-early` | A release is stopped once its damaged PAR2 blocks outnumber its recovery blocks | Only the count of missing bytes stops it |
+
+Each vector kernel is checked against the plain code when the agent
+starts; one that gives a wrong answer is logged as an error and not used.
+`pipeline=N` in a local provider URL sets the depth for that provider
+whatever `pipelining` says (`pipeline=1` turns it off). For diagnosis,
+`NABBED_YENC` and `NABBED_PAR2` name the kernel to use (`portable`,
+`scalar`, `avx2`, ...) whether the fast path is on or off.
+
+Not switchable, because they are fixes or cannot be undone: PAR2 files
+are recognised by content during verification, the download checkpoint is
+synced to disk before it replaces the old one, articles are read in one
+pass, and requests are scheduled per provider.
+
+**Going back to an older version.** Set `usenet.fast` to `none`, restart
+the agent and let the downloads that are running finish; then install the
+older version. With `write-once` on, a running download keeps its data in
+a layout older versions cannot read, and they would fail it. With `none`
+the agent itself converts or downloads again what it finds in that
+layout.
 
 ## Other ways to install
 
