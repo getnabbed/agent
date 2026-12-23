@@ -161,6 +161,11 @@ func (l *Layout) Resolve() (*Mapping, error) {
 // VolumeMissing: both are downloaded as ordinary volume files. Once they
 // can be read, add them, call Resolve, check the result with
 // Mapping.Extends, and copy their payload in with Mapping.CopyIn.
+//
+// One thing the known headers can leave open is a file's CRC32, which the
+// part that ends the file carries. If the known parts hold every byte of
+// a file while that part is in an unknown volume, the set is not eligible
+// until the volume is known.
 func (l *Layout) ResolvePartial() (*Mapping, error) {
 	if l.err != nil {
 		return nil, l.err
@@ -406,6 +411,14 @@ func (l *Layout) build(chains []*chain, dirs []string, partial bool) (*Mapping, 
 			return m.Volumes[e.Volume].State != VolumeMapped
 		})
 		f.Complete = covered(f)
+
+		// The part that ends a file carries its CRC32. Parts that hold
+		// every byte of the file and still say it continues leave it
+		// complete with nothing to check it against, until the volume it
+		// continues in is known.
+		if f.Complete && f.Size > 0 && !f.HasCRC32 {
+			return nil, notEligible("%q: its parts hold all its bytes, but the last, which carries its CRC32, is in a volume not known yet", f.Name)
+		}
 	}
 
 	if err := m.Validate(); err != nil {

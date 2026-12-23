@@ -178,6 +178,12 @@ func FuzzVolumes(f *testing.F) {
 		}
 	}
 
+	// A file whose bytes are all in the first volume, which says that it
+	// continues.
+	for _, name := range []string{"one-file-rar420-rar4", "one-file-rar700-rar5"} {
+		f.Add(endsInFirstVolume(f, name), []byte(nil), []byte(nil), false)
+	}
+
 	f.Fuzz(func(t *testing.T, a, b, c []byte, resealed bool) {
 		vols := [][]byte{a, b, c}
 
