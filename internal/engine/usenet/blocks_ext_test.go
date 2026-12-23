@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/getnabbed/agent/internal/engine"
 	"github.com/getnabbed/agent/internal/engine/usenet"
@@ -60,7 +61,9 @@ func TestBeyondRepairByBlocks(t *testing.T) {
 		volume := par2test.VolumeName("set", 0, blocks)
 		files := map[string][]byte{"movie.mkv": data, "set.par2": set.Index(), volume: set.Volume(0, blocks)}
 
-		run := func(t *testing.T, lost []int) (srv *usenet.TestServer, job engine.Job, e *usenet.Engine, res *engine.Result, err error) {
+		// held, when positive, is the first article the server never
+		// answers: see withhold.
+		run := func(t *testing.T, lost []int, held int) (srv *usenet.TestServer, job engine.Job, e *usenet.Engine, res *engine.Result, err error) {
 			drop := map[string]bool{}
 			for _, part := range lost {
 				drop[fmt.Sprintf("movie.mkv-%d@test", part)] = true
@@ -68,15 +71,27 @@ func TestBeyondRepairByBlocks(t *testing.T) {
 
 			srv = usenet.NewTestServer(t)
 			job = srv.Post(t, files, article, drop)
+
+			ctx := context.Background()
+
+			if held > 0 {
+				withhold(srv, "movie.mkv", held, parts)
+
+				var cancel context.CancelFunc
+
+				ctx, cancel = context.WithTimeout(ctx, withheldWait)
+				defer cancel()
+			}
+
 			e = srv.Engine(t, 4)
-			res, err = e.Download(context.Background(), job, nil)
+			res, err = e.Download(ctx, job, nil)
 
 			return srv, job, e, res, err
 		}
 
 		t.Run(fmt.Sprintf("slices of %d/repairable", sliceSize), func(t *testing.T) {
 			for n := 1; n <= 3; n++ {
-				_, job, e, res, err := run(t, order[:n])
+				_, job, e, res, err := run(t, order[:n], 0)
 				if err != nil {
 					t.Fatalf("got %v with %d articles lost that reach into %d slices, want the download to finish: there are %d recovery slices",
 						err, n, reached(sliceSize, order[:n]), blocks)
@@ -112,7 +127,10 @@ func TestBeyondRepairByBlocks(t *testing.T) {
 				t.Skipf("the %d bytes lost are not fewer than the %d of recovery data", lack, have)
 			}
 
-			srv, _, _, _, err := run(t, lost)
+			// The fourth lost article is number 29, and the one after it says
+			// where the gap ends. Nothing from 41 on is ever answered, so the
+			// download can only stop on what it learned by then.
+			srv, _, _, _, err := run(t, lost, 41)
 
 			// The recovery slices are counted from the size of the PAR2
 			// files, which hold a little more than the slices: the figure
@@ -123,12 +141,46 @@ func TestBeyondRepairByBlocks(t *testing.T) {
 				t.Fatalf("got %v, want a permanent INCOMPLETE failure that counts blocks against the %d recovery blocks", err, blocks)
 			}
 
-			// It stops soon after the fourth lost article, not at the end.
+			// It stops soon after the fourth lost article, not at the end: on
+			// the first 40 articles, the few the download reads first of
+			// every file, and one withheld article on each connection.
 			if n := srv.Bodies(); n > parts/2 {
 				t.Fatalf("got %d articles asked for, want the download stopped well before all %d", n, parts+1)
 			}
 		})
 	}
+}
+
+// withheldWait is how long a test gives a download to stop on what it
+// learned before the articles withhold keeps back. The stop takes
+// milliseconds. A download that does not stop there would wait a minute
+// for each withheld article in turn: the deadline fails that test with
+// "context deadline exceeded" in place of the failure it expects.
+const withheldWait = 30 * time.Second
+
+// withhold makes the server never answer articles first to last of the
+// named file, counting from 1. A connection that asks for one waits there
+// until the download is stopped, and the server takes no further request
+// from it.
+//
+// A test of where a download stops uses it to say what the stop may depend
+// on. Without it the count of articles asked for is a matter of luck: the
+// rule can only fire once the replies that decide it have arrived, and
+// while one connection's are on their way the others go on asking, on a
+// busy machine for most of the release. With it the download learns
+// nothing from article first on. So it stops on what came before, with
+// few articles asked for, or it does not stop there at all: then it waits
+// out the withheld articles and asks for every one.
+//
+// The last article of a file must stay: a download asks for the first and
+// the last of every file before the rest.
+func withhold(srv *usenet.TestServer, name string, first, last int) {
+	var ids []string
+	for part := first; part <= last; part++ {
+		ids = append(ids, fmt.Sprintf("%s-%d@test", name, part))
+	}
+
+	srv.Stall(ids...)
 }
 
 // Where slices are no larger than an article and line up with them, the
@@ -193,16 +245,18 @@ func TestBeyondRepairByBlocksKnowsItsLimits(t *testing.T) {
 		files map[string][]byte
 		drop  map[string]bool
 		stops bool
+		// data names the file that loses articles, where the release stops.
+		data string
 	}{
 		{
 			name:  "its own name",
 			files: map[string][]byte{"movie.mkv": data, "set.par2": set.Index(), volume: set.Volume(0, 2)},
-			drop:  lost("movie.mkv"), stops: true,
+			drop:  lost("movie.mkv"), stops: true, data: "movie.mkv",
 		},
 		{
 			name:  "another name",
 			files: map[string][]byte{"a8f3k2b9.bin": data, "set.par2": set.Index(), volume: set.Volume(0, 2)},
-			drop:  lost("a8f3k2b9.bin"), stops: true,
+			drop:  lost("a8f3k2b9.bin"), stops: true, data: "a8f3k2b9.bin",
 		},
 		{
 			name: "posted twice",
@@ -233,7 +287,22 @@ func TestBeyondRepairByBlocksKnowsItsLimits(t *testing.T) {
 			srv := usenet.NewTestServer(t)
 			job := srv.Post(t, tc.files, article, tc.drop)
 
-			res, err := srv.Engine(t, 4).Download(context.Background(), job, nil)
+			// The third lost article is number 21, and number 22 says where
+			// the gap ends. Where the release is to stop, nothing from 23 on
+			// is ever answered: not the fourth lost article either, which
+			// could otherwise be counted before the stop is called.
+			ctx := context.Background()
+
+			if tc.stops {
+				withhold(srv, tc.data, 23, parts-1)
+
+				var cancel context.CancelFunc
+
+				ctx, cancel = context.WithTimeout(ctx, withheldWait)
+				defer cancel()
+			}
+
+			res, err := srv.Engine(t, 4).Download(ctx, job, nil)
 
 			if !tc.stops {
 				if err != nil || res.MissingArticles != 4 {
