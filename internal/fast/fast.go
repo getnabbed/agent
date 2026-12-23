@@ -19,8 +19,9 @@ type Set uint16
 
 // The fast paths. Each is a Set of one, so they combine with |.
 const (
-	// YEnc decodes articles with the vector kernels (AVX2, SSE4, NEON).
-	// Off, the portable kernel decodes them.
+	// YEnc decodes articles with the fastest kernel the processor has: a
+	// vector one (AVX2, SSE4, NEON) or, where there is none, a word at a
+	// time. Off, articles are decoded a byte at a time, with no kernel.
 	YEnc Set = 1 << iota
 	// PAR2 verifies and repairs with the vector GF(2^16) kernels, MD5 on
 	// several lanes and every core. Off, repair and verification use the

@@ -132,8 +132,8 @@ func TestNoFastPathIsTheOldPath(t *testing.T) {
 			t.Fatalf("fast paths %v: got deferred %v, want the recovery volume, by its name", on, r.deferred)
 		}
 
-		if r.hashed || r.direct || r.used != "" || r.kernel != "portable" {
-			t.Fatalf("fast paths %v: got hashing %v, a direct layout %v, paths noted %q and kernel %s; want none of them and portable", on, r.hashed, r.direct, r.used, r.kernel)
+		if r.hashed || r.direct || r.used != "" || r.kernel != "scalar" {
+			t.Fatalf("fast paths %v: got hashing %v, a direct layout %v, paths noted %q and kernel %s; want none of them and the byte-wise reader", on, r.hashed, r.direct, r.used, r.kernel)
 		}
 	}
 }
@@ -153,12 +153,12 @@ func TestEachFastPathAlone(t *testing.T) {
 		kernel, used          string
 	}{
 		{on: fast.YEnc, kernel: kernels[0].name, used: "yenc"},
-		{on: fast.Pipelining, ahead: true, kernel: "portable", used: "pipelining"},
-		{on: fast.HashWhileWriting, probe: true, hashing: true, kernel: "portable", used: "hash-while-writing"},
-		{on: fast.StopEarly, probe: true, kernel: "portable", used: "stop-early"},
+		{on: fast.Pipelining, ahead: true, kernel: "scalar", used: "pipelining"},
+		{on: fast.HashWhileWriting, probe: true, hashing: true, kernel: "scalar", used: "hash-while-writing"},
+		{on: fast.StopEarly, probe: true, kernel: "scalar", used: "stop-early"},
 		// No RAR set in the release: writing once has nothing to do, and
 		// brings the hashing it needs.
-		{on: fast.WriteOnce, probe: true, hashing: true, kernel: "portable", used: "hash-while-writing"},
+		{on: fast.WriteOnce, probe: true, hashing: true, kernel: "scalar", used: "hash-while-writing"},
 		{on: fast.All, ahead: true, probe: true, hashing: true, kernel: kernels[0].name, used: "yenc,pipelining,hash-while-writing,stop-early"},
 	} {
 		r := downloadWith(t, c.on)

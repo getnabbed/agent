@@ -194,8 +194,8 @@ func TestKernelSelection(t *testing.T) {
 			t.Fatalf("got kernel %s for %q with the fast path on, want the fastest, %s", kernelName(got), name, kernels[0].name)
 		}
 
-		if got := choose(false, name); got != portableKernel {
-			t.Fatalf("got kernel %s for %q with the fast path off, want portable", kernelName(got), name)
+		if got := choose(false, name); got != nil {
+			t.Fatalf("got kernel %s for %q with the fast path off, want none: the byte-wise reader", kernelName(got), name)
 		}
 	}
 
@@ -241,9 +241,10 @@ func TestEngineConnectionsUseTheChosenKernel(t *testing.T) {
 		opts []Option
 		want string
 	}{
-		{nil, "portable"},
-		{[]Option{WithFast(fast.None)}, "portable"},
-		{[]Option{WithFast(fast.All &^ fast.YEnc)}, "portable"},
+		{nil, "scalar"},
+		{[]Option{WithFast(fast.None)}, "scalar"},
+		{[]Option{WithFast(fast.All &^ fast.YEnc)}, "scalar"},
+		{[]Option{WithYEncKernel("portable")}, "portable"},
 		{[]Option{WithFast(fast.YEnc)}, kernels[0].name},
 		{[]Option{WithYEncKernel("scalar")}, "scalar"},
 		{[]Option{WithFast(fast.YEnc), WithYEncKernel("portable")}, "portable"},

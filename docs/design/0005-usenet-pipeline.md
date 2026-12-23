@@ -14,7 +14,7 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
 | Stage | Decision | Why |
 |---|---|---|
 | NNTP | Own code | The protocol is small; the value is in pooling and provider failover, which we want to control. `javi11/nntppool` decodes through `rapidyenc`, which needs cgo by default, and its API moved through v3–v5 in 2026. Our client already refuses plaintext credentials and bounds line length. |
-| yEnc | Own code | `rapidyenc` without cgo needs `GOEXPERIMENT=simd` and speeds up amd64 only. `go-newsgroups/yenc` is in-memory only and new. An article is unstuffed, decoded and checksummed in one pass from the connection's read buffer into a pooled part. Go assembly, which needs no cgo, decodes the data lines: NEON on arm64, AVX2 or SSE4 on amd64, and a word-at-a-time Go loop elsewhere, and everywhere unless the `yenc` fast path is on (`NABBED_YENC=portable` forces it). The NEON kernel has no branch that depends on the data, for the small cores that pay most for a wrong guess; the one that has is kept as `NABBED_YENC=neon-branch`. The original byte-wise `DecodeYEnc` stays as the reference the tests compare every path with. |
+| yEnc | Own code | `rapidyenc` without cgo needs `GOEXPERIMENT=simd` and speeds up amd64 only. `go-newsgroups/yenc` is in-memory only and new. An article is unstuffed, decoded and checksummed in one pass from the connection's read buffer into a pooled part. Go assembly, which needs no cgo, decodes the data lines: NEON on arm64, AVX2 or SSE4 on amd64, and a word-at-a-time Go loop elsewhere (`NABBED_YENC=portable` forces it). All of them are the `yenc` fast path; with it off the reader decodes a byte at a time. The NEON kernel has no branch that depends on the data, for the small cores that pay most for a wrong guess; the one that has is kept as `NABBED_YENC=neon-branch`. The original byte-wise `DecodeYEnc` stays as the reference the tests compare every path with. |
 | PAR2 | Own code | `go-newsgroups/par2` (v0.3, BSD-3) has not validated repair against par2cmdline output; `akalin/gopar` (BSD-3) has no releases. General Reed–Solomon libraries use a different field and matrix layout. We wrote it and test it against par2cmdline fixtures: our encoder reproduces its recovery slices byte for byte, and it verifies our repairs. |
 | RAR | `nwaples/rardecode/v2` 2.4.6, copied into `internal/rardecode` | Mature, pure Go, BSD-2; multi-volume, solid and encrypted archives; reads through a caller-supplied `fs.FS`. 2.2.0 fixed GO-2025-4020 (unbounded dictionary size). The copy adds fast decoding loops for RAR 5 and RAR 3 data, three to four times upstream's speed, and falls back to upstream's code for everything else; `internal/rardecode/doc.go` lists what differs. The tests decode every fixture with upstream too and require the same bytes and the same errors, damaged input included. Stored sets written once are still read with the upstream module (`internal/postproc/direct.go`). |
 | 7z | `bodgit/sevenzip` | Mature, pure Go, BSD-3, multi-volume. |
@@ -541,7 +541,7 @@ reads the environment for it.
 
 | Name | On | Off, the default |
 |---|---|---|
-| `yenc` | The vector kernel for the processor decodes article data | The portable Go kernel |
+| `yenc` | The vector kernel for the processor decodes article data, or the portable Go kernel where there is none | No kernel: the reader decodes a byte at a time, as v0.2.2 decoded |
 | `par2` | Vector kernels for the arithmetic, MD5 on two or sixteen lanes, every core | The scalar loop, `crypto/md5` on one stream, one goroutine |
 | `pipelining` | Up to 8 requests in flight per connection, deepened while replies keep connections waiting | One request per connection at a time |
 | `hash-while-writing` | The probe, and files hashed against the PAR2 set while written | No probe; verification reads every file |
@@ -559,9 +559,10 @@ provider URL sets that provider's depth whatever `pipelining` says.
 setting, because they are corrections, or the old code is gone and what
 replaced it is proven against it:
 
-- Articles are read and decoded in one pass with bounded lines. The old
-  byte-wise decoder remains as the reference the tests compare with, and
-  `NABBED_YENC=scalar` runs downloads on it.
+- Articles are read and decoded in one pass with bounded lines. With
+  `yenc` off that reader decodes a byte at a time, with no kernel
+  (`NABBED_YENC=scalar` names the same). The read path of v0.2.2, two
+  passes, remains only as the reference the tests compare with.
 - Requests are scheduled per provider, and the article a failed
   connection owed is asked for again first. With `pipelining` off the
   depth is one.

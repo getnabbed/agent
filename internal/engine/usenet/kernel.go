@@ -45,9 +45,10 @@ var portableKernel = &kernel{name: "portable", decode: decodeSWAR, minLen: 16, s
 var kernels = []*kernel{portableKernel}
 
 // baseKernel is the kernel of a reader made outside an engine, which is
-// how tests and benchmarks make them. An engine gives its connections the
-// kernel its options chose.
-var baseKernel = portableKernel
+// how tests and benchmarks make them: none, so a byte at a time, unless a
+// test sets one. An engine gives its connections the kernel its options
+// chose.
+var baseKernel *kernel
 
 // scalarName names the byte-wise reader alone, with no kernel.
 const scalarName = "scalar"
@@ -79,9 +80,11 @@ var kernelChecks sync.Map // *kernel -> error
 // chooseKernel returns the kernel articles are decoded with, and the
 // names of those that failed their check and were passed over.
 //
-// With the fast path on it is the fastest kernel the processor has, and
-// with it off the portable one, a word at a time in Go. name, when it is
-// not empty or "auto", overrides both: a kernel of KernelNames. It is for
+// With the fast path on it is the fastest kernel the processor has: a
+// vector one, or the portable one, a word at a time in Go, where there is
+// none. With it off there is no kernel: the reader decodes a byte at a
+// time, as the agent did before it had kernels. name, when it is not
+// empty or "auto", overrides both: a kernel of KernelNames. It is for
 // diagnosis; every kernel decodes to the same bytes. A name unknown here
 // is logged and ignored.
 //
@@ -90,7 +93,7 @@ var kernelChecks sync.Map // *kernel -> error
 // logged as an error with the processor's features, and the next slower
 // one is tried; the byte-wise reader alone is the last resort.
 func chooseKernel(on bool, name string, log *slog.Logger) (k *kernel, failed []string) {
-	try := kernels[len(kernels)-1:]
+	var try []*kernel
 	if on {
 		try = kernels
 	}

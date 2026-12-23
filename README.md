@@ -170,7 +170,7 @@ on its timeline in the web app.
 
 | Name | On | Off (as v0.2.2) |
 |---|---|---|
-| `yenc` | Articles are decoded by a vector kernel (AVX2, SSE4, NEON) | The portable decoder |
+| `yenc` | Articles are decoded by a vector kernel (AVX2, SSE4, NEON), or a word at a time where the processor has none | A byte at a time |
 | `par2` | PAR2 verify and repair use vector kernels, several MD5 lanes and every core | The scalar loop, one MD5 stream, one core |
 | `pipelining` | Up to 8 article requests in flight per connection | One request per connection at a time |
 | `hash-while-writing` | Files are hashed against the PAR2 set while written, so verification does not read them again | Verification reads every file |
