@@ -110,8 +110,9 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
        of present slices passes.
      - Present slices are read once, in order, a batch ahead of the
        arithmetic. A batch is as large as the memory bound allows, up to
-       twice the number of lost slices, beyond which the accumulators'
-       trips to memory are already fewer than the slices' own.
+       half the number of lost slices (16 at least, 256 at most). Larger
+       ones gain a tenth of the arithmetic's time at most, for half as
+       much memory again.
      - The GFNI kernels keep the low and the high bytes of the words
        apart in the accumulators (64 of each). A multiplication is then
        four bit-matrix products with no shuffling around them, and six

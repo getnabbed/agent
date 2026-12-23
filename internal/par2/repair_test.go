@@ -659,7 +659,7 @@ func TestRepairBuffersStayWithinMemory(t *testing.T) {
 			floor := j.batch == 1 && j.chunk == min(minChunk, j.size)
 
 			switch {
-			case j.batch < 1 || j.batch > maxBatch || j.batch > max(2*k, minBatch):
+			case j.batch < 1 || j.batch > maxBatch || j.batch > max(k/2, minBatch):
 				t.Fatalf("k=%d size=%d avail=%d: got a batch of %d", k, j.size, avail, j.batch)
 			case j.chunk < 1 || j.chunk > j.size || j.chunk%4 != 0:
 				t.Fatalf("k=%d size=%d avail=%d: got chunks of %d", k, j.size, avail, j.chunk)
