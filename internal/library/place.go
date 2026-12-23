@@ -13,6 +13,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/getnabbed/agent/internal/fast"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
@@ -67,6 +68,24 @@ type Placement struct {
 // It is safe to call again after a crash: a finished placement is detected
 // and kept.
 func (pol *Policy) Place(ctx context.Context, p Placement) (string, error) {
+	method, _, err := pol.PlaceBy(ctx, p)
+
+	return method, err
+}
+
+// PlaceBy is Place, and also returns how a copy moved the bytes: the
+// rungs of the copy ladder joined by "+" (see copy.go), "plain" for the
+// loop used with the import fast path off, and "" when nothing was copied.
+func (pol *Policy) PlaceBy(ctx context.Context, p Placement) (method, copied string, err error) {
+	var by string
+
+	method, err = pol.place(ctx, p, &by)
+
+	return method, by, err
+}
+
+// place is Place; it sets *by to how a copy moved the bytes.
+func (pol *Policy) place(ctx context.Context, p Placement, by *string) (string, error) {
 	root, err := pol.Check(p.Root)
 	if err != nil {
 		return "", err
@@ -132,7 +151,9 @@ func (pol *Policy) Place(ctx context.Context, p Placement) (string, error) {
 
 		// Different file systems, or links not supported: copy instead and
 		// keep the download.
-		return "copy", pol.copyInto(ctx, d, name, p)
+		*by, err = pol.copyIntoBy(ctx, d, name, p)
+
+		return "copy", err
 	case pb.ImportMode_IMPORT_MODE_MOVE:
 		// The mode moves with the file. A copy sets its own.
 		_ = os.Chmod(p.Src, pol.FileMode)
@@ -149,7 +170,7 @@ func (pol *Policy) Place(ctx context.Context, p Placement) (string, error) {
 			return "", fmt.Errorf("move into library: %w", err)
 		}
 
-		if err := pol.copyInto(ctx, d, name, p); err != nil {
+		if *by, err = pol.copyIntoBy(ctx, d, name, p); err != nil {
 			return "", err
 		}
 
@@ -160,7 +181,9 @@ func (pol *Policy) Place(ctx context.Context, p Placement) (string, error) {
 
 		return "copy", nil
 	case pb.ImportMode_IMPORT_MODE_COPY:
-		return "copy", pol.copyInto(ctx, d, name, p)
+		*by, err = pol.copyIntoBy(ctx, d, name, p)
+
+		return "copy", err
 	}
 
 	return "", fmt.Errorf("%w: unknown import mode %v", ErrInvalid, p.Mode)
@@ -247,12 +270,26 @@ func (d *folder) commit(tmp, name string, replace bool) error {
 }
 
 // copyInto copies p.Src to name in d through a partial file in the same
-// folder: created exclusively, written, given its permissions and synced,
-// then renamed to name.
+// folder: created exclusively, filled by the cheapest copy that works (see
+// copy.go), given its permissions and synced, then renamed to name. Only
+// then is the folder synced, and only after that may a caller remove the
+// download.
 func (pol *Policy) copyInto(ctx context.Context, d *folder, name string, p Placement) error {
+	_, err := pol.copyIntoBy(ctx, d, name, p)
+
+	return err
+}
+
+// copyIntoBy is copyInto, and also returns the rungs that moved the bytes.
+func (pol *Policy) copyIntoBy(ctx context.Context, d *folder, name string, p Placement) (string, error) {
+	// A clone is one call that nothing interrupts, so ask first.
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
 	in, err := os.Open(p.Src)
 	if err != nil {
-		return fmt.Errorf("read download: %w", err)
+		return "", fmt.Errorf("read download: %w", err)
 	}
 
 	defer func() { _ = in.Close() }()
@@ -261,19 +298,39 @@ func (pol *Policy) copyInto(ctx context.Context, d *folder, name string, p Place
 
 	tmp := partialName(name)
 
-	out, err := d.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, pol.FileMode)
-	if err != nil {
-		return fmt.Errorf("create in library: %w", err)
+	var (
+		out *os.File
+		by  string
+	)
+
+	if pol.Fast.Has(fast.Import) {
+		out, by, err = d.createPartial(in, tmp, pol.FileMode)
+	} else {
+		out, err = d.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, pol.FileMode)
 	}
 
-	_, err = io.Copy(out, &ctxReader{ctx: ctx, r: in})
+	if err != nil {
+		return "", fmt.Errorf("create in library: %w", err)
+	}
+
+	switch {
+	case !pol.Fast.Has(fast.Import):
+		// The copy as it was before the ladder: read and write through
+		// io.Copy's own buffer. The reader is not a file, so io.Copy takes
+		// none of the kernel's shortcuts.
+		by = rungPlain
+		_, err = io.Copy(out, &ctxReader{ctx: ctx, r: in})
+	case by == "":
+		by, err = copyFile(ctx, out, in)
+	}
+
 	if err == nil {
 		// Through the open file, not a path; the umask may have narrowed it.
 		err = out.Chmod(pol.FileMode)
 	}
 
 	if err == nil {
-		err = out.Sync()
+		err = hooks.syncFile(out)
 	}
 
 	if cerr := out.Close(); err == nil {
@@ -284,25 +341,73 @@ func (pol *Policy) copyInto(ctx context.Context, d *folder, name string, p Place
 		_ = d.root.Remove(tmp)
 
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return by, ctx.Err()
 		}
 
-		return fmt.Errorf("copy into library: %w", err)
+		return by, fmt.Errorf("copy into library: %w", err)
 	}
 
 	if err := d.commit(tmp, name, p.Replace); err != nil {
 		_ = d.root.Remove(tmp)
 
 		if errors.Is(err, fs.ErrExist) {
-			return fmt.Errorf("%w: %s", ErrExists, p.Rel)
+			return by, fmt.Errorf("%w: %s", ErrExists, p.Rel)
 		}
 
-		return fmt.Errorf("copy into library: %w", err)
+		return by, fmt.Errorf("copy into library: %w", err)
 	}
 
 	d.sync()
 
-	return nil
+	return by, nil
+}
+
+// createPartial makes the partial file tmp in d and opens it for writing.
+// Where the platform can clone a file under a new name (macOS), tmp is
+// first tried as a clone of in, and the result names the rung: nothing is
+// left to copy. Otherwise tmp is created empty and exclusively.
+func (d *folder) createPartial(in *os.File, tmp string, perm os.FileMode) (*os.File, string, error) {
+	if err := hooks.cloneNew(in, d, tmp); err == nil {
+		if out := d.openClone(tmp); out != nil {
+			touch(out)
+
+			return out, rungClone, nil
+		}
+
+		_ = d.root.Remove(tmp)
+	}
+
+	out, err := d.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+
+	return out, "", err
+}
+
+// openClone opens the clone just made at tmp. It returns nil unless what
+// it opened is a regular file and is what tmp names, so that a link put
+// there in the meantime is neither followed nor given the file's mode.
+func (d *folder) openClone(tmp string) *os.File {
+	out, err := d.root.OpenFile(tmp, os.O_WRONLY, 0)
+	if err != nil {
+		return nil
+	}
+
+	opened, err := out.Stat()
+	if err == nil {
+		var named fs.FileInfo
+
+		named, err = d.root.Lstat(tmp)
+		if err == nil && (!opened.Mode().IsRegular() || !os.SameFile(opened, named)) {
+			err = fs.ErrInvalid
+		}
+	}
+
+	if err != nil {
+		_ = out.Close()
+
+		return nil
+	}
+
+	return out
 }
 
 // partialPrefix starts the names of name's partial copies. They are hidden,
@@ -349,6 +454,10 @@ func (d *folder) removePartials(name string) {
 		}
 	}
 }
+
+// rungPlain is what a copy with the import fast path off reports in place
+// of a rung of the ladder.
+const rungPlain = "plain"
 
 // ctxReader stops a long copy when the import is cancelled.
 type ctxReader struct {

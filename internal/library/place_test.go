@@ -11,6 +11,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/getnabbed/agent/internal/fast/fasttest"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
@@ -32,6 +33,7 @@ func placeSetup(t *testing.T) (*Policy, string, string) {
 	}
 
 	p, _, _ := NewPolicy([]string{media}, 0o644, 0o755)
+	p.Fast = fasttest.Set()
 
 	return p, media, src
 }
