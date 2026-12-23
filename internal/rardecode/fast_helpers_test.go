@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
 	"math/rand/v2"
@@ -16,7 +17,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	upstream "github.com/nwaples/rardecode/v2"
@@ -349,10 +349,9 @@ func run(im impl, open func() (*archive, error), mode readMode, limit int64, kee
 	return walk(a, mode, limit, keep)
 }
 
-// sameCalls counts the calls of sampled, apart for each number of
-// decoders compared: each list of decoders takes its own turns, whatever
-// is compared in between.
-var sameCalls [8]atomic.Int64
+// sameCalls counts the calls of sampled for each test and each number of
+// decoders compared.
+var sameCalls = map[string]int{}
 
 // sampled returns the decoders and the ways of reading that one comparison
 // uses: all of them, unless the race detector and coverage are both on
@@ -364,18 +363,26 @@ var sameCalls [8]atomic.Int64
 // for each count. Decoding every archive with every decoder, read both
 // ways, took five minutes for the suite there. So there a comparison is
 // the first decoder of the list, which is the reference, against one of
-// the others, read one way; each call takes the next pairing, so the
-// decoders and the ways of reading all take part, each with a share of
-// the archives. Two decoders are both kept. Which archive meets which
-// pairing follows from the order of the calls and is the same in every
-// run: this is a sample, not the proof. The proof is a plain run, or one
-// under the race detector alone, which compare everything every time.
-func sampled(impls []impl, modes []readMode) ([]impl, []readMode) {
+// the others, read one way. Two decoders are both kept.
+//
+// Which pairing a comparison gets follows from the name of the test that
+// makes it, subtest included, and from how many it has made: a test that
+// compares one archive several times goes through the pairings in turn,
+// starting where its name puts it, and tests that compare once are spread
+// over them. Nothing else has a say, so a run compares the same things as
+// the run before it, in whatever order its tests go.
+//
+// This is a sample, not the proof. The proof is a plain run, or one under
+// the race detector alone, which compare everything every time.
+func sampled(t testing.TB, impls []impl, modes []readMode) ([]impl, []readMode) {
 	if !testsize.Reduced() {
 		return impls, modes
 	}
 
-	k := int(sameCalls[min(len(impls), len(sameCalls)-1)].Add(1) - 1)
+	key := t.Name() + "#" + strconv.Itoa(len(impls))
+	k := int(crc32.ChecksumIEEE([]byte(key))%64) + sameCalls[key]
+	sameCalls[key]++
+
 	mode := modes[k%len(modes)]
 
 	if others := impls[1:]; len(others) > 1 {
@@ -396,7 +403,7 @@ func same(t *testing.T, impls []impl, open func(im impl) (*archive, error), limi
 		modes = []readMode{byRead, byWriteTo}
 	}
 
-	impls, modes = sampled(impls, modes)
+	impls, modes = sampled(t, impls, modes)
 
 	return compare(t, impls, open, limit, modes...)
 }

@@ -466,7 +466,7 @@ func TestSkippedEntries(t *testing.T) {
 
 			var first3 trace
 
-			impls, _ := sampled(allImpls, []readMode{byRead})
+			impls, _ := sampled(t, allImpls, []readMode{byRead})
 
 			for i, im := range impls {
 				got := run(im, func() (*archive, error) {
