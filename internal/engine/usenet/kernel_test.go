@@ -17,6 +17,7 @@ import (
 
 	"github.com/getnabbed/agent/internal/engine"
 	"github.com/getnabbed/agent/internal/fast"
+	"github.com/getnabbed/agent/internal/testsize"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
@@ -116,6 +117,19 @@ func TestKernelEveryPosition(t *testing.T) {
 
 	tokens := append([]string{"=", "\r", "\n", ".", "y", "\r\n", "=J", "\r\n=J", "=\r\n", "\r\n\r\n", "\r\n.x", "\r\n..x", "\r\n=yx", "\r\n=\r\n"}, soupTokens...)
 
+	// Every sequence at every position is checked with three lengths of
+	// input from three starting points: nine calls, fewer where the
+	// sequence does not fit the shorter inputs. Under the race detector
+	// with coverage (testsize), where the byte-wise reader that each call
+	// is checked against takes microseconds a byte, every seventh call is
+	// made. Seven is less than nine and shares no factor with it or with a
+	// block's 16 or 32 bytes: every sequence is still put at every
+	// position where all nine fit, and every position is still met with
+	// each length and each starting point, by other sequences in turn.
+	// Nothing here runs on a second goroutine, so the race detector loses
+	// nothing.
+	every, calls := testsize.Pick(1, 7), 0
+
 	for _, k := range kernels {
 		for _, tok := range tokens {
 			for _, tok2 := range []string{"", "=", "\r\n", "\r\n."} {
@@ -126,7 +140,11 @@ func TestKernelEveryPosition(t *testing.T) {
 
 					for _, n := range []int{len(src), 2 + 64, 2 + 37} {
 						for _, pos := range []int{2, 3, 9} {
-							if at+len(tok)+len(tok2) <= n {
+							if at+len(tok)+len(tok2) > n {
+								continue
+							}
+
+							if calls++; calls%every == 0 {
 								checkKernel(t, k, src[:n], pos)
 							}
 						}

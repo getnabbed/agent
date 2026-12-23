@@ -153,9 +153,10 @@ the provider allows fewer, the agent notices and uses fewer.
 ### Fast paths
 
 Faster ways of downloading, verifying, extracting and importing are built
-in but **off by default and experimental**. With none on, the agent
-handles a download the way v0.2.2 did. Turn them on by name, or all at
-once:
+in but **off by default and experimental**. With none on, the agent does
+each step in the table below the way v0.2.2 did it. That is not v0.2.2
+throughout: the changes listed under the table have no switch and apply
+either way. Turn fast paths on by name, or all at once:
 
 ```yaml
 usenet:
@@ -168,7 +169,7 @@ logs which are on when it starts, and each download reports the fast
 paths it took, and any it gave up with the reason, as a `fast.paths` note
 on its timeline in the web app.
 
-| Name | On | Off (as v0.2.2) |
+| Name | On | Off (what v0.2.2 did) |
 |---|---|---|
 | `yenc` | Articles are decoded by a vector kernel (AVX2, SSE4, NEON), or a word at a time where the processor has none | A byte at a time |
 | `par2` | PAR2 verify and repair use vector kernels, several MD5 lanes and every core | The scalar loop, one MD5 stream, one core |
@@ -187,12 +188,12 @@ whatever `pipelining` says (`pipeline=1` turns it off). For diagnosis,
 `NABBED_YENC` and `NABBED_PAR2` name the kernel to use (`portable`,
 `scalar`, `avx2`, ...) whether the fast path is on or off.
 
-Not switchable, because they are corrections or the old code is gone:
-articles are read and decoded in one pass, requests are scheduled per
-provider, PAR2 files are recognised by content during assembly, and PAR2
-verification and repair are the reworked code (run on one core with the
-plain arithmetic unless `par2` is on). `docs/design/0005-usenet-pipeline.md`
-has the full list.
+Not switchable, so the same with every fast path off, because they are
+corrections or the old code is gone: articles are read and decoded in one
+pass, requests are scheduled per provider, PAR2 files are recognised by
+content during assembly, and PAR2 verification and repair are the
+reworked code (run on one core with the plain arithmetic unless `par2` is
+on). `docs/design/0005-usenet-pipeline.md` has the full list.
 
 **Upgrading and going back.** Upgrading needs nothing: downloads in
 progress carry on. Turning fast paths off needs nothing either: the agent

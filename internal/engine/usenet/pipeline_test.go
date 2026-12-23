@@ -17,6 +17,7 @@ import (
 	"github.com/getnabbed/agent/internal/engine"
 	"github.com/getnabbed/agent/internal/fast"
 	"github.com/getnabbed/agent/internal/fast/fasttest"
+	"github.com/getnabbed/agent/internal/testsize"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
@@ -48,6 +49,17 @@ func piped(s *fakeNNTP, conns, depth int) Provider {
 
 	return p
 }
+
+// pipeArticle is the size of the articles most of these tests post. What an
+// article holds matters to none of them: they are about how many requests
+// are in flight, in which order they are answered and what becomes of the
+// ones a connection loses. Under the race detector with coverage
+// (testsize) the articles are an eighth the size, two lines of yEnc
+// instead of sixteen, and there are as many of them: the byte-wise reader
+// takes several microseconds a byte there, and every request, reply,
+// connection and fault is the same. TestMain sets it: the coverage mode is
+// not known before.
+var pipeArticle = 2_000
 
 // partID is the message id buildJob gives part n of a.bin, from 1.
 func partID(n int) string { return fmt.Sprintf("a.bin-%d@test", n) }
@@ -99,7 +111,7 @@ func TestPipelineSendsRequestsAhead(t *testing.T) {
 	for _, depth := range []int{1, 2, 3, 4, 8, maxPipeline} {
 		t.Run(fmt.Sprintf("depth=%d", depth), func(t *testing.T) {
 			s := newFakeNNTP(t, "", "")
-			job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(120_000)}, 2_000, nil)
+			job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(60 * pipeArticle)}, pipeArticle, nil)
 
 			res, err := pipeEngine(t, 0, piped(s, 1, depth)).Download(context.Background(), job, nil)
 			if err != nil {
@@ -137,7 +149,7 @@ func TestPipelineMissingArticleAtEachPosition(t *testing.T) {
 		for pos := 1; pos <= parts; pos++ {
 			t.Run(fmt.Sprintf("depth=%d/part=%d", depth, pos), func(t *testing.T) {
 				s := newFakeNNTP(t, "", "")
-				job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(parts * 2_000)}, 2_000, map[string]bool{partID(pos): true})
+				job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(parts * pipeArticle)}, pipeArticle, map[string]bool{partID(pos): true})
 
 				res, err := pipeEngine(t, 0, piped(s, 1, depth)).Download(context.Background(), job, nil)
 				if err != nil {
@@ -167,7 +179,7 @@ func TestPipelineFailoverAtEachPosition(t *testing.T) {
 	for _, lacking := range [][]int{{1}, {2}, {3}, {4}, {parts}, {1, 2}, {2, 3, 4}, {1, 3, 5, 7}, {1, 2, 3, 4, 5, 6, 7, 8}} {
 		t.Run(fmt.Sprint(lacking), func(t *testing.T) {
 			full := newFakeNNTP(t, "", "")
-			job, files := buildJob(t, full, map[string][]byte{"a.bin": randBytes(parts * 2_000)}, 2_000, nil)
+			job, files := buildJob(t, full, map[string][]byte{"a.bin": randBytes(parts * pipeArticle)}, pipeArticle, nil)
 
 			skip := map[string]bool{}
 			for _, n := range lacking {
@@ -226,7 +238,7 @@ func TestPipelineConnectionLostAtEachPosition(t *testing.T) {
 			for pos := 1; pos <= parts; pos++ {
 				t.Run(fmt.Sprintf("%s/depth=%d/part=%d", f.name, depth, pos), func(t *testing.T) {
 					s := newFakeNNTP(t, "", "")
-					job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(parts * 2_000)}, 2_000, nil)
+					job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(parts * pipeArticle)}, pipeArticle, nil)
 					s.inject(partID(pos), f.fault)
 
 					res, err := pipeEngine(t, 0, piped(s, 1, depth)).Download(context.Background(), job, nil)
@@ -271,7 +283,7 @@ func TestPipelineStalledReply(t *testing.T) {
 				t.Parallel()
 
 				s := newFakeNNTP(t, "", "")
-				job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(parts * 2_000)}, 2_000, nil)
+				job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(parts * pipeArticle)}, pipeArticle, nil)
 				s.inject(partID(pos), faultStall)
 
 				res, err := pipeEngine(t, 500*time.Millisecond, piped(s, 1, depth)).Download(context.Background(), job, nil)
@@ -295,7 +307,7 @@ func TestPipelineArticleThatKeepsFailing(t *testing.T) {
 	for _, depth := range []int{1, 2, 4} {
 		t.Run(fmt.Sprintf("depth=%d", depth), func(t *testing.T) {
 			s := newFakeNNTP(t, "", "")
-			job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(16_000)}, 2_000, nil)
+			job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(8 * pipeArticle)}, pipeArticle, nil)
 			s.inject(partID(4), faultHangUp, faultHangUp, faultHangUp)
 
 			res, err := pipeEngine(t, 0, piped(s, 1, depth)).Download(context.Background(), job, nil)
@@ -313,7 +325,7 @@ func TestPipelineArticleThatKeepsFailing(t *testing.T) {
 
 	t.Run("backup", func(t *testing.T) {
 		s := newFakeNNTP(t, "", "")
-		job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(16_000)}, 2_000, nil)
+		job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(8 * pipeArticle)}, pipeArticle, nil)
 
 		good := newFakeNNTP(t, "", "")
 		copyArticles(good, s, nil)
@@ -352,7 +364,7 @@ func TestPipelineFallsBackWhenProviderCannotPipeline(t *testing.T) {
 				s := newFakeNNTP(t, "", "")
 				s.noPipe = mode.noPipe
 
-				job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(parts * 2_000)}, 2_000, nil)
+				job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(parts * pipeArticle)}, pipeArticle, nil)
 
 				e := pipeEngine(t, 0, piped(s, conns, 8))
 				pl := e.pool("p0")
@@ -385,7 +397,7 @@ func TestPipelineFallsBackWhenProviderCannotPipeline(t *testing.T) {
 
 				// A second download on the same pool does not try again.
 				before := s.bodies.Load()
-				job2, files2 := buildJob(t, s, map[string][]byte{"b.bin": randBytes(20_000)}, 2_000, nil)
+				job2, files2 := buildJob(t, s, map[string][]byte{"b.bin": randBytes(10 * pipeArticle)}, pipeArticle, nil)
 
 				res, err = e.Download(context.Background(), job2, nil)
 				if err != nil {
@@ -402,10 +414,65 @@ func TestPipelineFallsBackWhenProviderCannotPipeline(t *testing.T) {
 	}
 }
 
-// A provider that starts dropping requests sent ahead answers with the
-// wrong articles. The reply names its article, so the client notices and
-// asks again instead of taking one article for another.
+// A provider that drops a request sent ahead answers the request behind it
+// in its place. The reply names its article, so the client notices, gives
+// the connection up and asks again, instead of taking one article for
+// another.
 func TestPipelineDetectsRepliesOutOfStep(t *testing.T) {
+	const parts = 40
+
+	// Far enough apart that no two are in flight together, and none is the
+	// last article: each has a request behind it when the provider takes it,
+	// whose reply gives the dropped one away. Three failures are also as
+	// many as a provider gets before it is sent one request at a time.
+	dropped := []int{5, 14, 23}
+
+	for _, depth := range []int{2, 4, 8} {
+		t.Run(fmt.Sprintf("depth=%d", depth), func(t *testing.T) {
+			t.Parallel()
+
+			s := newFakeNNTP(t, "", "")
+			job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(parts * pipeArticle)}, pipeArticle, nil)
+
+			for _, n := range dropped {
+				s.inject(partID(n), faultSkip)
+			}
+
+			// The read timeout stays at its default of a minute: nothing here
+			// is found out by waiting.
+			res, err := pipeEngine(t, 0, piped(s, 1, depth)).Download(context.Background(), job, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			checkOnce(t, job, res, files)
+
+			for _, n := range dropped {
+				if asked, served := s.counts(partID(n)); asked != 2 || served != 1 {
+					t.Fatalf("got part %d asked for %d times and served %d times, want it dropped once and then served", n, asked, served)
+				}
+			}
+
+			if _, accepted := s.stats(); accepted != 1+len(dropped) {
+				t.Fatalf("got %d connections, want %d: each one that fell out of step replaced", accepted, 1+len(dropped))
+			}
+		})
+	}
+}
+
+// A provider that starts throwing away whatever arrives behind the request
+// it is answering, part of the way through a download, loses no article
+// and delivers none twice.
+//
+// How many requests such a provider drops depends on which of them reach
+// it before each reply leaves, so the test says nothing of how many
+// connections fell out of step: TestPipelineDetectsRepliesOutOfStep drops
+// requests it names and counts those.
+func TestPipelineProviderStartsDiscardingRequests(t *testing.T) {
+	// Most of its seconds are spent waiting for requests to time out:
+	// it waits beside the tests of whole releases.
+	t.Parallel()
+
 	const parts = 40
 
 	for _, depth := range []int{2, 4, 8} {
@@ -415,7 +482,7 @@ func TestPipelineDetectsRepliesOutOfStep(t *testing.T) {
 			s := newFakeNNTP(t, "", "")
 			s.noPipe, s.noPipeAfter = pipeDiscard, 10
 
-			job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(parts * 2_000)}, 2_000, nil)
+			job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(parts * pipeArticle)}, pipeArticle, nil)
 
 			// The last requests the provider drops have nothing behind them
 			// to give it away: those time out.
@@ -425,10 +492,6 @@ func TestPipelineDetectsRepliesOutOfStep(t *testing.T) {
 			}
 
 			checkOnce(t, job, res, files)
-
-			if _, accepted := s.stats(); accepted < 2 {
-				t.Fatalf("got %d connections, want the one that fell out of step replaced", accepted)
-			}
 		})
 	}
 }
@@ -439,7 +502,7 @@ func TestPipelineProbeNeedsNoArticleNames(t *testing.T) {
 	s := newFakeNNTP(t, "", "")
 	s.noPipe, s.noEcho = pipeDiscard, true
 
-	job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(20_000)}, 2_000, nil)
+	job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(10 * pipeArticle)}, pipeArticle, nil)
 
 	e := pipeEngine(t, 0, piped(s, 1, 8))
 	e.pool("p0").probeWait = 300 * time.Millisecond
@@ -457,12 +520,13 @@ func TestPipelineProbeNeedsNoArticleNames(t *testing.T) {
 }
 
 // On a link with a long round trip and articles that arrive fast, the pool
-// deepens the pipeline by itself.
+// deepens the pipeline by itself, and its connections then keep that many
+// requests in flight.
 func TestPipelineDeepensOnALongRoundTrip(t *testing.T) {
 	s := newFakeNNTP(t, "", "")
 	s.rtt = 30 * time.Millisecond
 
-	job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(400_000)}, 2_000, nil)
+	job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(200 * pipeArticle)}, pipeArticle, nil)
 
 	e := pipeEngine(t, 0, s.provider("", "", 2))
 
@@ -473,12 +537,31 @@ func TestPipelineDeepensOnALongRoundTrip(t *testing.T) {
 
 	checkOnce(t, job, res, files)
 
-	if d := e.pool("p0").pipe.depth; d <= defaultPipeline || d > maxAutoPipeline {
-		t.Fatalf("got depth %d after 200 articles at a 30 ms round trip, want it raised, to at most %d", d, maxAutoPipeline)
+	depth, _ := e.pool("p0").pipeDepth(nil)
+	if depth <= defaultPipeline || depth > maxAutoPipeline {
+		t.Fatalf("got depth %d after 200 articles at a 30 ms round trip, want it raised, to at most %d", depth, maxAutoPipeline)
 	}
 
-	if ahead := s.maxAhead(); ahead < defaultPipeline {
-		t.Fatalf("got %d commands waiting behind another at most, want more than the default sends", ahead)
+	// What the server finds buffered behind a command during that download
+	// depends on when it reads. A second download shows the depth in use
+	// whenever it reads: the server keeps back the reply to an article in
+	// the middle of the file until the rest of a full pipeline is waiting
+	// behind the request, and nothing but having been sent ahead brings
+	// those requests there.
+	const parts = 8 * maxAutoPipeline
+
+	job, files = buildJob(t, s, map[string][]byte{"b.bin": randBytes(parts * pipeArticle)}, pipeArticle, nil)
+	s.hold(fmt.Sprintf("b.bin-%d@test", parts/2), depth-1)
+
+	res, err = e.Download(context.Background(), job, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	checkOnce(t, job, res, files)
+
+	if ahead := s.maxAhead(); ahead < depth-1 {
+		t.Fatalf("got %d commands waiting behind another at most, want %d at a depth of %d", ahead, depth-1, depth)
 	}
 }
 
@@ -620,7 +703,7 @@ func TestPipelineProviderErrorsAfterSeveralCommands(t *testing.T) {
 			s := newFakeNNTP(t, "", "")
 			s.errAfter = 5
 
-			job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(400_000)}, 2_000, nil)
+			job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(200 * pipeArticle)}, pipeArticle, nil)
 
 			res, err := pipeEngine(t, 0, piped(s, 2, depth)).Download(context.Background(), job, nil)
 			if err != nil {
@@ -690,7 +773,11 @@ func TestBrokenConnectionKeepsTheArticleThatWasDue(t *testing.T) {
 func TestPipelineRandomFaults(t *testing.T) {
 	faults := []fault{faultHangUp, faultHangUpMidBody, faultAbort, faultError, faultGarbage, faultNotFound}
 
-	for seed := range uint64(6) {
+	// Four seeds under the race detector with coverage (testsize), one
+	// for each processor a hosted runner has: there the downloads wait on
+	// each other's coverage counters, and two more seeds take as long
+	// again.
+	for seed := range uint64(testsize.Pick(6, 4)) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			t.Parallel()
 
@@ -699,7 +786,7 @@ func TestPipelineRandomFaults(t *testing.T) {
 			const parts = 400
 
 			primary := newFakeNNTP(t, "", "")
-			job, files := buildJob(t, primary, map[string][]byte{"a.bin": randBytes(parts * 3_000)}, 3_000, nil)
+			job, files := buildJob(t, primary, map[string][]byte{"a.bin": randBytes(parts * 3 * pipeArticle / 2)}, 3*pipeArticle/2, nil)
 
 			good := newFakeNNTP(t, "", "")
 			copyArticles(good, primary, nil)
@@ -734,7 +821,7 @@ func TestPipelineCancelWithRequestsInFlight(t *testing.T) {
 	s := newFakeNNTP(t, "", "")
 	s.rtt = 10 * time.Millisecond
 
-	job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(600_000)}, 2_000, nil)
+	job, files := buildJob(t, s, map[string][]byte{"a.bin": randBytes(300 * pipeArticle)}, pipeArticle, nil)
 	e := pipeEngine(t, 0, piped(s, 2, 4))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -827,7 +914,7 @@ func TestStaleIdleConnectionIsNotHeldAgainstAnything(t *testing.T) {
 	e := pipeEngine(t, 0, piped(s, 1, 4))
 
 	// One article: nothing is sent ahead, so pipelining stays unproven.
-	job, files := buildJob(t, s, map[string][]byte{"first.bin": randBytes(1_000)}, 2_000, nil)
+	job, files := buildJob(t, s, map[string][]byte{"first.bin": randBytes(pipeArticle / 2)}, pipeArticle, nil)
 
 	res, err := e.Download(context.Background(), job, nil)
 	if err != nil {
@@ -839,7 +926,7 @@ func TestStaleIdleConnectionIsNotHeldAgainstAnything(t *testing.T) {
 	s.dropConns()
 	waitUntil(t, "the server to drop the idle connection", func() bool { return s.activeConns() == 0 })
 
-	job, files = buildJob(t, s, map[string][]byte{"a.bin": randBytes(40_000)}, 2_000, nil)
+	job, files = buildJob(t, s, map[string][]byte{"a.bin": randBytes(20 * pipeArticle)}, pipeArticle, nil)
 
 	res, err = e.Download(context.Background(), job, nil)
 	if err != nil {
@@ -870,7 +957,7 @@ func TestIdleConnectionAnswersARequestBeforeItProbes(t *testing.T) {
 
 	// One article: nothing is sent ahead, pipelining stays untried, and the
 	// connection goes back to the pool.
-	job, files := buildJob(t, s, map[string][]byte{"first.bin": randBytes(1_000)}, 2_000, nil)
+	job, files := buildJob(t, s, map[string][]byte{"first.bin": randBytes(pipeArticle / 2)}, pipeArticle, nil)
 
 	res, err := e.Download(context.Background(), job, nil)
 	if err != nil {
@@ -879,7 +966,7 @@ func TestIdleConnectionAnswersARequestBeforeItProbes(t *testing.T) {
 
 	checkOnce(t, job, res, files)
 
-	job, files = buildJob(t, s, map[string][]byte{"a.bin": randBytes(40_000)}, 2_000, nil)
+	job, files = buildJob(t, s, map[string][]byte{"a.bin": randBytes(20 * pipeArticle)}, pipeArticle, nil)
 
 	res, err = e.Download(context.Background(), job, nil)
 	if err != nil {
@@ -905,8 +992,8 @@ func TestPipelineYieldsConnectionToAnotherDownload(t *testing.T) {
 
 	e := pipeEngine(t, 0, piped(s, 1, 4))
 
-	jobA, filesA := buildJob(t, s, map[string][]byte{"a.bin": randBytes(600_000)}, 2_000, nil)
-	jobB, filesB := buildJob(t, s, map[string][]byte{"b.bin": randBytes(100_000)}, 2_000, nil)
+	jobA, filesA := buildJob(t, s, map[string][]byte{"a.bin": randBytes(300 * pipeArticle)}, pipeArticle, nil)
+	jobB, filesB := buildJob(t, s, map[string][]byte{"b.bin": randBytes(50 * pipeArticle)}, pipeArticle, nil)
 
 	var (
 		wg         sync.WaitGroup
