@@ -1,0 +1,12 @@
+{
+  "program": "rar700",
+  "args": "-ma5 -m3",
+  "files": {
+    "deep/a/one.txt": "5d7baaffa26673f69387a0650a66a60f6e90597239b4bbdc8d432ca458418f3a",
+    "deep/b/two.txt": "aba6298348265fedc9dd1c21999b7fa7229c2b4543b47865ee7a482a14fe13d9",
+    "deep/c.txt": "9661ea9242a2fedf4ca509b191fcb7abd4ee85e4642c35acb9383c32468cb287",
+    "deep/d.txt": "ed4d26ed2aaa2550bc197f1bfaf31b426164737210b568e72c168f1a1c2c4b92",
+    "deep/e.txt": "6852df0cb8df7a3f6a633a176743ee4f476529b58d536c5e2c673c2026cf1a04",
+    "top.txt": "f807423bc9ebe7ad174499ab93711d08d7b092723cad2b6bde66c66b154f0ff6"
+  }
+}

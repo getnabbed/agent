@@ -833,13 +833,23 @@ func finish(ctx context.Context, open opener, fix []FileResult) error {
 	files := make([]RepairFile, len(fix))
 	readers := make([]io.Reader, len(fix))
 
+	// A file is closed once: here when the work stops early, below when
+	// its MD5 matched, where a failed Close is the caller's to know.
+	defer func() {
+		for _, f := range files {
+			if f != nil {
+				_ = f.Close()
+			}
+		}
+	}()
+
 	for i, r := range fix {
 		f, err := open(r.Found, os.O_RDWR, 0)
 		if err != nil {
 			return fmt.Errorf("open %s: %w", r.Found, err)
 		}
 
-		defer func() { _ = f.Close() }()
+		files[i] = f
 
 		if err := f.Truncate(r.File.Size); err != nil {
 			return fmt.Errorf("truncate %s: %w", r.Found, err)
@@ -849,7 +859,6 @@ func finish(ctx context.Context, open opener, fix []FileResult) error {
 			return fmt.Errorf("sync %s: %w", r.Found, err)
 		}
 
-		files[i] = f
 		readers[i] = io.NewSectionReader(f, 0, r.File.Size)
 	}
 
@@ -889,8 +898,11 @@ func finish(ctx context.Context, open opener, fix []FileResult) error {
 			return fmt.Errorf("%w: %s", ErrMismatch, r.File.Name)
 		}
 
-		if err := files[i].Close(); err != nil {
-			return err
+		f := files[i]
+		files[i] = nil
+
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("close %s: %w", r.Found, err)
 		}
 	}
 

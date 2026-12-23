@@ -22,9 +22,9 @@ modified:
     decode50.go decode_reader.go decrypt_reader.go filters.go fs.go
     huffman.go ppm_model.go reader.go vm.go volume.go
 
-The files doc.go and fast_*.go and the directory testdata there were
-made for the agent and are under the agent's own licence. doc.go lists
-what was changed in upstream's files.
+The files doc.go, fast_*.go and fs_test.go and the directory testdata
+there were made for the agent and are under the agent's own licence.
+doc.go lists what was changed in upstream's files.
 
 The agent's binaries also contain the unmodified package
 github.com/nwaples/rardecode/v2 v2.4.6, under the same licence.

@@ -184,8 +184,9 @@ func (c *copyState) step(buf []byte) (bool, error) {
 // failure or to look at the folder between two steps.
 var hooks = struct {
 	// cloneNew makes name in d a clone of in, sharing its blocks. The name
-	// must not exist. It fails where the platform or the file system has no
-	// such call.
+	// must not exist. It fails where the file system cannot clone, and is
+	// nil where the platform has no such call. It gives no descriptor of
+	// the clone; see clone.go for where that makes a clone safe.
 	cloneNew func(in *os.File, d *folder, name string) error
 	// syncFile flushes a finished copy to the disk.
 	syncFile func(f *os.File) error
