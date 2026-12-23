@@ -105,9 +105,11 @@ func TestSolveMatchesReference(t *testing.T) {
 			// there the first has 260 and four workers: goroutines
 			// sharing a matrix are what the race detector is there to
 			// see. With coverage counted as well (testsize) that is for
-			// two kernels, the first, in assembly, and the portable one,
-			// whose every access the race detector sees.
-			raceLarge := raceBuild && round == 0 && (!testsize.Reduced() || k == kernels[0] || k == portableKernel)
+			// the first kernel only: which goroutine takes which row is
+			// the same for every kernel, and solve reads and writes each
+			// row it takes in Go, where the race detector sees it,
+			// whatever the kernel is written in.
+			raceLarge := raceBuild && round == 0 && (!testsize.Reduced() || k == kernels[0])
 
 			switch {
 			case raceLarge:

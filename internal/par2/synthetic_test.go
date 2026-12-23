@@ -308,14 +308,12 @@ func TestRepairSyntheticSets(t *testing.T) {
 	}
 
 	// Most of a set lost costs by the square of what is lost, not by its
-	// bytes. Under the race detector with coverage (testsize) it loses as
-	// many slices of as many, and the slices are a fifth of the size: the
-	// reference encoder, which makes every recovery slice from every
-	// input slice, and the repair have a fifth of the bytes to multiply,
-	// and the equations to solve are the same.
+	// bytes. Under the race detector with coverage (testsize) the set is
+	// half the files with slices a fifth of the size, and loses 150 of
+	// its 240 slices, not 290 of 480.
 	for i := range shapes {
 		if sh := &shapes[i]; testsize.Reduced() && sh.lose == 290 {
-			sh.sliceSize, sh.size = sh.sliceSize/5, sh.size/5
+			sh.sliceSize, sh.size, sh.files, sh.recovery, sh.lose = sh.sliceSize/5, sh.size/5, 6, 160, 150
 		}
 	}
 
