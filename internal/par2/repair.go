@@ -56,7 +56,8 @@ type RepairOptions struct {
 	Memory int64
 	// Progress, if set, is called after each pass over the input.
 	Progress func(done, total int)
-	// Workers is how many goroutines compute and read; 0 means GOMAXPROCS.
+	// Workers is how many goroutines compute and read; 0 means every core
+	// with the fast path on (see Configure) and one without.
 	Workers int
 	// Open, if set, opens every file Repair reads or writes, in place of
 	// the root's own OpenFile: the set's files and the recovery volumes,

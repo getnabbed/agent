@@ -2,10 +2,10 @@ package par2
 
 import "golang.org/x/sys/cpu"
 
-// md5Wide says md5WriteMany hashes many streams in about the time of a
-// few, which is so with Advanced SIMD: every ARMv8-A processor. Tests
-// switch it off to cover the other path.
-var md5Wide = cpu.ARM64.HasASIMD
+// md5WideCPU says the processor can hash many streams in about the time
+// of a few, which is so with Advanced SIMD: every ARMv8-A processor.
+// Configure decides whether md5WriteMany does (md5Wide).
+var md5WideCPU = cpu.ARM64.HasASIMD
 
 // md5WideMin is the fewest streams with whole blocks that md5WriteMany
 // hashes on md5Block16. The sixteen lanes take the same time however many

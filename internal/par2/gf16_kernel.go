@@ -4,7 +4,6 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"math/bits"
-	"os"
 )
 
 // Region multiplication: dst ^= c*src over buffers of 16-bit little-endian
@@ -255,28 +254,50 @@ var portableKernel = &kernel{name: "portable", prepare: prepareWide, mulAdd: mul
 // one is always last.
 var kernels = append(archKernels(), portableKernel)
 
-// kernelEnv names the kernel repair uses: unset or "auto" for the fastest
-// the processor has by this package's reckoning, or a name from the list
-// bench/armcheck prints, "portable" among them. It is for a machine on
-// which the reckoning is wrong; every kernel gives the same bytes.
-const kernelEnv = "NABBED_PAR2"
+// scalarKernel is the loop the package started with: a word at a time
+// through the 256-entry tables that field.table fills from the log
+// tables. It is what repair runs on with the fast path off, and what the
+// other kernels are checked against when the agent starts.
+var scalarKernel = &kernel{name: "scalar", prepare: prepareScalar, mulAdd: mulAddScalar, stripe: 32 << 10}
 
-// selectKernel returns the kernel a value of kernelEnv names. A name the
-// processor cannot run, or nobody knows, gets the default: the variable
-// must not change what repair writes, only how fast.
-func selectKernel(name string) *kernel {
+// prepareScalar fills t.wide for c with the field's own table.
+func prepareScalar(c uint16, t *tables) {
+	t.c = c
+	gf().table(c, &t.wide)
+}
+
+// mulAddScalar is mulAdd of gf16.go on bytes: one word at a time.
+func mulAddScalar(dst, src []byte, t *tables) {
+	w := &t.wide
+	n := min(len(dst), len(src)) &^ 1
+
+	for i := 0; i < n; i += 2 {
+		r := w.lo[src[i]] ^ w.hi[src[i+1]]
+		dst[i] ^= byte(r)
+		dst[i+1] ^= byte(r >> 8)
+	}
+}
+
+// kernelByName returns the kernel called name, if the processor can run
+// it. "scalar" is always there.
+func kernelByName(name string) (*kernel, bool) {
+	if name == scalarKernel.name {
+		return scalarKernel, true
+	}
+
 	for _, k := range kernels {
 		if k.name == name {
-			return k
+			return k, true
 		}
 	}
 
-	return kernels[0]
+	return nil, false
 }
 
-// active is the kernel repair uses. Tests replace it to run every kernel
-// through the same code.
-var active = selectKernel(os.Getenv(kernelEnv))
+// active is the kernel repair uses. Configure chooses it; until it is
+// called, and with the fast path off, it is the scalar one. Tests replace
+// it to run every kernel through the same code.
+var active = scalarKernel
 
 // mulAddRegion adds c*src to dst with k. The words are 16-bit little
 // endian; dst and src are the same even length (a trailing odd byte is left

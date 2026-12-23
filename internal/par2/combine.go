@@ -542,5 +542,11 @@ func combineStripe(k *kernel, outs, ins [][]byte, coef []uint16, a, b int, t *ta
 }
 
 // defaultWorkers is how many goroutines repair and verification use when
-// the caller does not say.
-func defaultWorkers() int { return runtime.GOMAXPROCS(0) }
+// the caller does not say: every core with the fast path on, one without.
+func defaultWorkers() int {
+	if serial {
+		return 1
+	}
+
+	return runtime.GOMAXPROCS(0)
+}

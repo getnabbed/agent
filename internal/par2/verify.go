@@ -71,7 +71,8 @@ type VerifyOptions struct {
 	// Target returns the path a recovery-set file should have among the
 	// candidates, so a damaged file can be found under its real name.
 	Target func(*File) string
-	// Workers is how many goroutines hash; 0 means GOMAXPROCS.
+	// Workers is how many goroutines hash; 0 means every core with the
+	// fast path on (see Configure) and one without.
 	Workers int
 	// Hasher, if set, holds the hashing done while the candidates were
 	// written. Verify continues from it instead of reading back what was

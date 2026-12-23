@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -65,11 +66,12 @@ func useKernel(t *testing.T, k *kernel) {
 	t.Cleanup(func() { active = old })
 }
 
-// eachKernel runs f once per kernel this CPU supports.
+// eachKernel runs f once per kernel this CPU supports, the scalar one
+// included.
 func eachKernel(t *testing.T, f func(t *testing.T, k *kernel)) {
 	t.Helper()
 
-	for _, k := range kernels {
+	for _, k := range append(slices.Clip(kernels), scalarKernel) {
 		t.Run(k.name, func(t *testing.T) { f(t, k) })
 	}
 }
@@ -443,6 +445,8 @@ func TestRepairUsesTheFastestKernel(t *testing.T) {
 		t.Skipf("%s=%s chose the kernel", kernelEnv, name)
 	}
 
+	configure(t, Options{Fast: true})
+
 	var used []*kernel
 
 	repairKernelHook = func(k *kernel) { used = append(used, k) }
@@ -507,20 +511,5 @@ func TestRepairUsesTheFastestKernel(t *testing.T) {
 
 	if want == "gfni512" && used[0].packed == nil {
 		t.Fatal("got the gfni512 kernel without its packed form")
-	}
-}
-
-// The environment picks any kernel the processor has, and nothing else.
-func TestKernelSelectionByName(t *testing.T) {
-	for _, k := range kernels {
-		if got := selectKernel(k.name); got != k {
-			t.Fatalf("got kernel %q for its own name %q", got.name, k.name)
-		}
-	}
-
-	for _, name := range []string{"", "auto", "no-such-kernel"} {
-		if got := selectKernel(name); got != kernels[0] {
-			t.Fatalf("got kernel %q for %q, want the default %q", got.name, name, kernels[0].name)
-		}
 	}
 }

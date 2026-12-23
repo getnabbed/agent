@@ -275,6 +275,8 @@ func TestDeferredKernelIsFirst(t *testing.T) {
 		t.Fatalf("got %q first among the kernels, want neon-clmul with its deferred form", kernels[0].name)
 	}
 
+	configure(t, Options{Fast: true})
+
 	if active != kernels[0] {
 		t.Fatalf("got %q active, want the first kernel", active.name)
 	}

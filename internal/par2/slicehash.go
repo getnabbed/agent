@@ -67,7 +67,7 @@ func NewSliceHasher(sliceSize, buffer int64) *Hasher {
 	h.workers = max(1, runtime.GOMAXPROCS(0))
 
 	h.lanes = 1
-	if hasMD5Block2 {
+	if md5Paired {
 		h.lanes = sliceLanes
 	}
 

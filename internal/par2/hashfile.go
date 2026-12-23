@@ -39,8 +39,12 @@ type hashPlan struct {
 }
 
 // md5Paired says whether a file's two hashes run side by side on one
-// goroutine (md5Write2) rather than on two. Tests switch it to cover both.
-var md5Paired = hasMD5Block2
+// goroutine (md5Write2) rather than on two, and md5Wide whether
+// md5WriteMany hashes many streams in step on md5Block16. Configure sets
+// both; until it is called, and with the fast path off, they are false:
+// a file is hashed by crypto/md5, one stream on a goroutine. Tests switch
+// them to cover every path.
+var md5Paired, md5Wide bool
 
 func planHash(sliceSize int64, sliced bool) hashPlan {
 	p := hashPlan{per: int(max(1, hashBlock/sliceSize)), blocks: 3}
