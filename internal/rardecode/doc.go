@@ -33,6 +33,13 @@
 //   - A Read into a slice of no length returns 0 and nil. On a stored
 //     file upstream never returns from one, from Reader.Read as from a
 //     file of the file system (packedFileReader.Read).
+//   - Seek moves the count of bytes read along with the packed data.
+//     A file of the file system has Seek when it is stored, not
+//     encrypted, and has no checksum left to check: with SkipCheck, or
+//     once it has been read to its end. Upstream leaves the count where
+//     it was, so a seek from the current place lands elsewhere, and a
+//     read after a seek ends short of the end of the file or fails with
+//     ErrShortFile (limitedReadSeeker.Seek).
 //
 // Files named fast_*.go, fs_test.go and this file are new; the rest is
 // upstream's with the changes above. The package variable fastDecode

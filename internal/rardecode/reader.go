@@ -594,7 +594,14 @@ func (l *limitedReadSeeker) Seek(offset int64, whence int) (int64, error) {
 	if offset < 0 || offset > l.size {
 		return 0, fs.ErrInvalid
 	}
-	return l.sr.Seek(offset, io.SeekStart)
+	// Read, ReadByte and WriteTo stop at size by this offset, and a seek
+	// from the current place starts at it, so it moves with the seek.
+	n, err := l.sr.Seek(offset, io.SeekStart)
+	if err != nil {
+		return 0, err
+	}
+	l.offset = n
+	return n, nil
 }
 
 func newLimitedReader(f archiveFile, size int64) archiveFile {

@@ -1,11 +1,13 @@
 package rardecode
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"path"
 	"path/filepath"
 	"testing"
@@ -277,6 +279,135 @@ func TestReadOfNoBytes(t *testing.T) {
 				if got := sha256Hex(data); got != w.Files[h.Name] {
 					t.Fatalf("Reader at %s: sha256 %s, want %s", h.Name, got, w.Files[h.Name])
 				}
+			}
+		})
+	}
+}
+
+// checkSeeks moves about in rs, a file that holds data and has just
+// been opened, and compares every place it reports and every byte it
+// reads there with data.
+func checkSeeks(t *testing.T, name string, rs io.ReadSeeker, data []byte) {
+	t.Helper()
+
+	size := int64(len(data))
+
+	seek := func(offset int64, whence int, want int64) {
+		t.Helper()
+
+		got, err := rs.Seek(offset, whence)
+		if err != nil || got != want {
+			t.Fatalf("%s: Seek(%d, %d) = %d, %v, want %d and nil", name, offset, whence, got, err, want)
+		}
+	}
+
+	read := func(from, n int64) {
+		t.Helper()
+
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(rs, buf); err != nil {
+			t.Fatalf("%s: read %d bytes at %d: %v", name, n, from, err)
+		}
+
+		if !bytes.Equal(buf, data[from:from+n]) {
+			t.Fatalf("%s: the %d bytes read at %d are not the file's", name, n, from)
+		}
+	}
+
+	// To the end, back to the start, and to the end again.
+	read(0, size)
+	seek(0, io.SeekStart, 0)
+	read(0, size)
+
+	if n, err := rs.Read(make([]byte, 8)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("%s: Read at the end = %d, %v, want 0 and io.EOF", name, n, err)
+	}
+
+	// From each of the three places a seek counts from, to anywhere.
+	rng := rand.New(rand.NewPCG(1, uint64(size)))
+	pos := size
+
+	for range 300 {
+		target := rng.Int64N(size + 1)
+
+		switch whence := rng.IntN(3); whence {
+		case io.SeekStart:
+			seek(target, whence, target)
+		case io.SeekCurrent:
+			seek(target-pos, whence, target)
+		case io.SeekEnd:
+			seek(target-size, whence, target)
+		}
+
+		n := rng.Int64N(min(96, size-target) + 1)
+		read(target, n)
+		pos = target + n
+
+		seek(0, io.SeekCurrent, pos)
+	}
+
+	// Nowhere outside the file, and a refused seek moves nothing.
+	for _, bad := range []struct {
+		offset int64
+		whence int
+	}{{-1, io.SeekStart}, {1, io.SeekEnd}, {-pos - 1, io.SeekCurrent}, {size - pos + 1, io.SeekCurrent}, {0, 3}} {
+		if got, err := rs.Seek(bad.offset, bad.whence); !errors.Is(err, fs.ErrInvalid) {
+			t.Fatalf("%s: Seek(%d, %d) = %d, %v, want fs.ErrInvalid", name, bad.offset, bad.whence, got, err)
+		}
+
+		seek(0, io.SeekCurrent, pos)
+	}
+
+	// A copy, which goes by WriteTo, starts where the seek left off too.
+	seek(size/3, io.SeekStart, size/3)
+
+	var rest bytes.Buffer
+	if _, err := io.Copy(&rest, rs); err != nil {
+		t.Fatalf("%s: copy from %d: %v", name, size/3, err)
+	}
+
+	if !bytes.Equal(rest.Bytes(), data[size/3:]) {
+		t.Fatalf("%s: a copy from %d gave %d bytes that are not the file's last %d", name, size/3, rest.Len(), size-size/3)
+	}
+}
+
+// TestSeekInStoredFile seeks in stored files that lie across volumes.
+// The file system opens a stored file that has no checksum left to
+// check as an io.ReadSeeker. Its Seek moved the packed data and left
+// the count of bytes read where it was, and that count is what a seek
+// from the current place starts from and what ends a read at the size
+// of the file.
+func TestSeekInStoredFile(t *testing.T) {
+	for _, set := range storedSets {
+		t.Run(set, func(t *testing.T) {
+			dir := filepath.Join(rarmapSets, set)
+			w := readWant(t, dir)
+
+			// A file whose checksum is still to be checked is read from
+			// its start to its end and cannot seek.
+			fsys, err := OpenFS(firstVolume(t, dir), SkipCheck)
+			if err != nil {
+				t.Fatalf("OpenFS: %v", err)
+			}
+
+			for name, sum := range w.Files {
+				data, err := fsys.ReadFile(name)
+				if err != nil || sha256Hex(data) != sum {
+					t.Fatalf("ReadFile(%q): %d bytes, %v, that are not the file's", name, len(data), err)
+				}
+
+				f, err := fsys.Open(name)
+				if err != nil {
+					t.Fatalf("Open(%q): %v", name, err)
+				}
+
+				rs, ok := f.(io.ReadSeeker)
+				if !ok {
+					t.Fatalf("Open(%q) is a %T, want an io.ReadSeeker", name, f)
+				}
+
+				checkSeeks(t, name, rs, data)
+				_ = f.Close()
 			}
 		})
 	}
