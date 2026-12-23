@@ -3,12 +3,14 @@ package usenet_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -194,9 +196,10 @@ func verify(t *testing.T, job engine.Job, index string, names []string, h *par2.
 	return rep, counted.read.Load()
 }
 
-// A download hashes its files while it writes them: verification afterwards
-// reads only the 16 KiB that identify each file, and for a file with a
-// missing article only from the gap on. It finds exactly what a
+// A download hashes its files slice by slice while it writes them:
+// verification afterwards reads only the 16 KiB that identify each file,
+// each file's last slice, which is hashed with its padding, and the
+// slices a missing article reaches into. It finds exactly what a
 // verification that reads everything finds.
 func TestSinglePassHashesWhileWriting(t *testing.T) {
 	a, b := random(2, 300_000), random(3, 123_457)
@@ -214,9 +217,10 @@ func TestSinglePassHashesWhileWriting(t *testing.T) {
 		needed   int
 		wantRead int64
 	}{
-		{name: "clean", wantRead: 2 * 16384},
+		// The last slices hold 300000 and 123457 bytes modulo 4096.
+		{name: "clean", wantRead: 2*16384 + 992 + 577},
 		// Part 12 of b.bin holds bytes 110000-119999: slices 26 to 29.
-		{name: "missing article", drop: map[string]bool{"b.bin-12@test": true}, needed: 4, wantRead: 2*16384 + 123_457 - 110_000},
+		{name: "missing article", drop: map[string]bool{"b.bin-12@test": true}, needed: 4, wantRead: 2*16384 + 992 + 577 + 4*4096},
 	} {
 		srv := usenet.NewTestServer(t)
 		job := srv.Post(t, files, 10_000, c.drop)
@@ -249,6 +253,118 @@ func TestSinglePassHashesWhileWriting(t *testing.T) {
 
 		if read != c.wantRead {
 			t.Fatalf("%s: got %d bytes read back, want %d (reading everything takes %d)", c.name, read, c.wantRead, all)
+		}
+	}
+}
+
+// Slices are whatever the poster chose: the size of an article, two
+// articles, half an article, or a size that is no multiple either way,
+// where a lost article damages every slice it reaches into. One file
+// posted as it is, with one article lost in the middle and one at the
+// very end: the download's hashing finds exactly the slices a
+// verification that reads everything finds, verification reads those
+// slices and the file's last one and nothing else, and after repair the
+// file is the one that was posted.
+func TestSinglePassSliceSizes(t *testing.T) {
+	const (
+		article = 10_000
+		size    = 20*article + 4_321
+	)
+
+	data := random(11, size)
+
+	for _, sliceSize := range []int64{article, 2 * article, article / 2, 4096, 7_000, 12_344, 64_000} {
+		for _, lost := range [][]int{nil, {8}, {21}, {3, 4, 15}} {
+			t.Run(fmt.Sprintf("slices of %d/lost %v", sliceSize, lost), func(t *testing.T) {
+				set := par2test.New(int(sliceSize), []par2test.File{{Name: "movie.mkv", Data: data}})
+
+				total := (size + sliceSize - 1) / sliceSize
+				blocks := int(total)
+
+				files := map[string][]byte{
+					"movie.mkv": data, "movie.par2": set.Index(), par2test.VolumeName("movie", 0, blocks): set.Volume(0, blocks),
+				}
+
+				// What reading everything must find, and what hashing while
+				// writing leaves to read: the slices the lost articles
+				// reach into and the file's last one, once each.
+				drop := map[string]bool{}
+				unread := map[int64]bool{total - 1: true}
+				bad := map[int64]bool{}
+
+				for _, part := range lost {
+					drop[fmt.Sprintf("movie.mkv-%d@test", part)] = true
+
+					off := int64(part-1) * article
+					end := min(off+article, size)
+
+					for i := off / sliceSize; i*sliceSize < end; i++ {
+						unread[i], bad[i] = true, true
+					}
+				}
+
+				wantRead := int64(16384)
+				for i := range unread {
+					wantRead += min(sliceSize, size-i*sliceSize)
+				}
+
+				srv := usenet.NewTestServer(t)
+				job := srv.Post(t, files, article, drop)
+				e := srv.Engine(t, 6)
+
+				if _, err := e.Download(context.Background(), job, nil); err != nil {
+					t.Fatal(err)
+				}
+
+				proof := e.TakeProof(job.Dir)
+				if proof == nil || proof.Hasher == nil {
+					t.Fatal("got no hashing from the download")
+				}
+
+				names := []string{"data/movie.mkv"}
+				plain, all := verify(t, job, "movie.par2", names, nil)
+				got, read := verify(t, job, "movie.par2", names, proof.Hasher)
+
+				if !reflect.DeepEqual(got.Files[0].Bad, plain.Files[0].Bad) || len(plain.Files[0].Bad) != len(bad) {
+					t.Fatalf("got bad slices %v with the download's hashing and %v reading everything, want the %d the lost articles reach into",
+						got.Files[0].Bad, plain.Files[0].Bad, len(bad))
+				}
+
+				if read != wantRead {
+					t.Fatalf("got %d bytes read back, want %d (reading everything takes %d)", read, wantRead, all)
+				}
+
+				// The same release again, assembled with the download's
+				// hashing: the file is repaired.
+				srv = usenet.NewTestServer(t)
+				job = srv.Post(t, files, article, drop)
+				e = srv.Engine(t, 6)
+
+				res, err := e.Download(context.Background(), job, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				job.Notes = &engine.Notes{}
+
+				done, err := (&postproc.Assembler{Log: slog.New(slog.DiscardHandler), Fetcher: e}).Assemble(context.Background(), job, res)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if len(done.Files) != 1 {
+					t.Fatalf("got files %+v, want the one that was posted", done.Files)
+				}
+
+				out, err := os.ReadFile(filepath.Join(job.Dir, done.Files[0].Path))
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if !bytes.Equal(out, data) {
+					t.Fatalf("got a file that differs from the one posted after assembly with %d lost articles", len(lost))
+				}
+			})
 		}
 	}
 }

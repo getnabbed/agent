@@ -486,6 +486,18 @@ type download struct {
 	gaps map[int]span
 	// hasher hashes the files as they are written; feeds holds each NZB
 	// file's part in it, nil for a file that is not hashed.
+	// behind wakes writeBehind; nil where the system cannot write behind.
+	behind chan struct{}
+
+	// probeLost lists the probed articles no provider had, as file and
+	// article index, and blocks counts the PAR2 slices missing articles
+	// have damaged; nil when that cannot be told. See blockTally.
+	probeLost [][2]int
+	blocks    *blockTally
+	// blocksGrew is set when a written article added to the count, for
+	// the scheduler to look at it again.
+	blocksGrew atomic.Bool
+
 	hasher *par2.Hasher
 	feeds  []*par2.FileHasher
 	// partLen is the length of each hashed file's first article.
@@ -551,6 +563,12 @@ func (d *download) run(ctx context.Context, progress func(engine.Progress)) (*en
 		defer bg.Done()
 		d.background(stop, progress)
 	}()
+
+	if canWriteBehind {
+		d.behind = make(chan struct{}, 1)
+
+		bg.Go(func() { d.writeBehind(stop) })
+	}
 
 	// A run that starts from nothing learns what the files are from their
 	// first articles before it fetches the rest. A resumed one carries on
@@ -693,6 +711,32 @@ func (d *download) beyondRepair(missing, missingBytes, checked int64) error {
 		missing, checked, humanBytes(missingBytes), humanBytes(d.recovery))
 }
 
+// beyondRepairBlocks returns a failure once the articles missing from
+// every provider have damaged more PAR2 slices than the release's PAR2
+// files can hold recovery slices. Repair restores whole slices, so such a
+// release cannot be repaired however few bytes it lacks: with slices of
+// two articles every lost article costs a slice twice its size, and with
+// slices that do not line up with the articles it costs two.
+//
+// It is the same stop as beyondRepair, counted in what repair counts in,
+// and as careful: blockTally counts a slice only where it is certain that
+// verification will find it damaged, and counts as recovery data whatever
+// could be. It returns nil when the probe read no recovery set, and
+// wherever beyondRepair would not judge either.
+func (d *download) beyondRepairBlocks(missing, checked int64) error {
+	lost, recovery, beyond := d.blocks.beyond()
+	if !beyond {
+		return nil
+	}
+
+	d.e.log.Info("usenet release cannot be repaired; stopping early",
+		"missing_articles", missing, "damaged_blocks", lost, "recovery_blocks", recovery, "checked", checked)
+
+	return engine.Fail(pb.FailureClass_FAILURE_CLASS_INCOMPLETE, false,
+		"%d of the %d articles checked are missing and have damaged %d PAR2 blocks, more than the %d recovery blocks the release's PAR2 files can hold",
+		missing, checked, lost, recovery)
+}
+
 // recoveryCapacity returns the most data PAR2 repair could restore for
 // nzb, and whether that figure can be trusted.
 //
@@ -794,12 +838,17 @@ func (d *download) write(part *Part, it workItem) error {
 		d.noteSpan(it, off, int64(len(part.Data)))
 	}
 
-	// Hashed from the bytes that were written, before their buffer goes
-	// back to its pool.
+	// Hashed from the bytes that were written, by the hasher's own
+	// goroutines: the part's memory is theirs too until they are done.
 	if d.feeds != nil {
 		if fh := d.feeds[it.file]; fh != nil {
-			fh.Wrote(off, part.Data)
+			part.retain()
+			fh.WroteOwned(off, part.Data, part.Release)
 		}
+	}
+
+	if d.blocks.wrote(it.file, it.seg, off, int64(len(part.Data)), part.FileSize, it.segment.Bytes) {
+		d.blocksGrew.Store(true)
 	}
 
 	d.ckpt.markDone(it.file, it.seg, part.FileSize)
@@ -821,6 +870,11 @@ type outFile struct {
 	// done is set, under filesMu, once every article of the file is
 	// finished: flush closes the file after syncing it.
 	done bool
+	// unsent counts the bytes written since the kernel was last asked to
+	// start writing the file out, and behind is who to tell when they are
+	// many; see writeBehind.
+	unsent atomic.Int64
+	behind chan<- struct{}
 }
 
 // WriteAt writes b at off and gives the file back.
@@ -830,9 +884,60 @@ func (o *outFile) WriteAt(b []byte, off int64) (int, error) {
 	// Dirty only once the data is written, so that the flush clearing the
 	// mark syncs after the write. See flush.
 	o.dirty.Store(true)
+
+	if o.behind != nil && o.unsent.Add(int64(n)) >= writeBehindBytes {
+		select {
+		case o.behind <- struct{}{}:
+		default:
+		}
+	}
+
 	o.users.Add(-1)
 
 	return n, err
+}
+
+// writeBehindBytes is how much is written to a file before the kernel is
+// asked to start writing it out.
+const writeBehindBytes = 8 << 20
+
+// writeBehind has the kernel start writing out what the download has
+// written, a few megabytes at a time, instead of leaving it all to the
+// fsync at the end: on a fast connection that fsync would otherwise find
+// most of the release still in memory and wait for all of it, after the
+// last article has arrived. Nothing is promised by it. The fsync before
+// each checkpoint is what makes data durable, as before; it has less left
+// to do.
+func (d *download) writeBehind(stop <-chan struct{}) {
+	var files []*outFile
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-d.behind:
+		}
+
+		// The files are held like a writer holds them, so that none is
+		// closed under the call.
+		d.filesMu.Lock()
+		for _, o := range d.files {
+			if o.unsent.Load() >= writeBehindBytes {
+				o.users.Add(1)
+				files = append(files, o)
+			}
+		}
+		d.filesMu.Unlock()
+
+		for _, o := range files {
+			o.unsent.Store(0)
+			startWriteback(o.f)
+			o.users.Add(-1)
+		}
+
+		clear(files)
+		files = files[:0]
+	}
 }
 
 // Truncate sets the file's size and gives the file back.
@@ -871,7 +976,7 @@ func (d *download) file(i int) (*outFile, error) {
 		return nil, err
 	}
 
-	o := &outFile{f: f}
+	o := &outFile{f: f, behind: d.behind}
 	o.users.Add(1)
 	d.files[i] = o
 

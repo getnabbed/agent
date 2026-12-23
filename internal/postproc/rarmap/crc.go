@@ -1,7 +1,9 @@
 package rarmap
 
 import (
+	"fmt"
 	"hash/crc32"
+	"io"
 	"sort"
 )
 
@@ -60,12 +62,34 @@ func CombineCRC(a, b uint32, lenB int64) uint32 {
 // Adjacent pieces are merged as they arrive, so a download that writes
 // roughly in order keeps only a few entries. A Tally is not safe for
 // concurrent use.
+//
+// A tally made Fine keeps its pieces apart instead, up to a size, so that
+// it survives a repair: Drop takes out the pieces a repair wrote over,
+// Fill reads those parts of the file again, and the rest of the file is
+// still vouched for by what was tallied when it was written.
 type Tally struct {
 	m      *Mapping
 	file   int
 	pieces []tallyPiece // sorted by offset, never overlapping
 	bad    bool
+	// grain, when not zero, is the most bytes a merged piece may hold.
+	grain int64
 }
+
+// Fine makes the tally keep pieces apart rather than merge all that touch:
+// a merged piece holds at most a megabyte, or a two-thousandth of the
+// file if that is more, so that a file of any size keeps a few thousand.
+// It returns the tally.
+func (t *Tally) Fine() *Tally {
+	if !t.bad {
+		t.grain = max(1<<20, t.m.Files[t.file].Size/2048)
+	}
+
+	return t
+}
+
+// merges reports whether pieces of a and b bytes may become one.
+func (t *Tally) merges(a, b int64) bool { return t.grain == 0 || a+b <= t.grain }
 
 type tallyPiece struct {
 	off, n int64
@@ -112,14 +136,14 @@ func (t *Tally) Add(off, n int64, crc uint32) {
 
 	// Merge with the piece after and the piece before, when they touch
 	// and lie in the same part of the file.
-	if k < len(t.pieces) && t.pieces[k].off == off+n && t.pieces[k].off < ext.FileOff+ext.Len {
+	if k < len(t.pieces) && t.pieces[k].off == off+n && t.pieces[k].off < ext.FileOff+ext.Len && t.merges(n, t.pieces[k].n) {
 		next := t.pieces[k]
 		p.crc = CombineCRC(p.crc, next.crc, next.n)
 		p.n += next.n
 		t.pieces = append(t.pieces[:k], t.pieces[k+1:]...)
 	}
 
-	if k > 0 && t.pieces[k-1].off+t.pieces[k-1].n == off && off > ext.FileOff {
+	if k > 0 && t.pieces[k-1].off+t.pieces[k-1].n == off && off > ext.FileOff && t.merges(t.pieces[k-1].n, p.n) {
 		prev := &t.pieces[k-1]
 		prev.crc = CombineCRC(prev.crc, p.crc, p.n)
 		prev.n += p.n
@@ -155,30 +179,45 @@ func (t *Tally) Check() (damaged []int, complete bool) {
 	}
 
 	f := &t.m.Files[t.file]
-	if !f.Complete || len(t.pieces) != len(f.Extents) {
+	if !f.Complete {
 		return nil, false
 	}
 
 	var (
 		whole          uint32
 		unchecked, all []int
+		k              int
 	)
 
-	for i, e := range f.Extents {
-		p := t.pieces[i]
-		if p.off != e.FileOff || p.n != e.Len {
+	for _, e := range f.Extents {
+		// The pieces that tile this part of the file, end to end.
+		var (
+			part uint32
+			at   = e.FileOff
+		)
+
+		for ; k < len(t.pieces) && t.pieces[k].off == at && at < e.FileOff+e.Len; k++ {
+			part = CombineCRC(part, t.pieces[k].crc, t.pieces[k].n)
+			at += t.pieces[k].n
+		}
+
+		if at != e.FileOff+e.Len {
 			return nil, false
 		}
 
-		whole = CombineCRC(whole, p.crc, p.n)
+		whole = CombineCRC(whole, part, e.Len)
 		all = append(all, e.Volume)
 
 		switch {
 		case !e.HasCRC32:
 			unchecked = append(unchecked, e.Volume)
-		case p.crc != e.CRC32:
+		case part != e.CRC32:
 			damaged = append(damaged, e.Volume)
 		}
+	}
+
+	if k != len(t.pieces) {
+		return nil, false
 	}
 
 	if len(damaged) > 0 || f.Size == 0 || whole == f.CRC32 {
@@ -190,4 +229,119 @@ func (t *Tally) Check() (damaged []int, complete bool) {
 	}
 
 	return unchecked, true
+}
+
+// Drop takes out of the tally every piece that shares a byte with the n
+// bytes at off, as after something else wrote there: a repair. What it
+// takes out is no longer vouched for until it is added again; see Fill.
+func (t *Tally) Drop(off, n int64) {
+	if t.bad || n <= 0 {
+		return
+	}
+
+	lo := sort.Search(len(t.pieces), func(i int) bool { return t.pieces[i].off+t.pieces[i].n > off })
+	hi := sort.Search(len(t.pieces), func(i int) bool { return t.pieces[i].off >= off+n })
+
+	if lo < hi {
+		t.pieces = append(t.pieces[:lo], t.pieces[hi:]...)
+	}
+}
+
+// Fill reads from r, the file, every part of it the tally does not cover
+// and adds it, and returns how many bytes that was. After it, Check finds
+// the tally complete: of bytes as they were written where the tally had
+// them, and as they are in the file now everywhere else.
+func (t *Tally) Fill(r io.ReaderAt) (int64, error) {
+	if t.bad {
+		return 0, nil
+	}
+
+	f := &t.m.Files[t.file]
+
+	var (
+		gaps []Range
+		k    int
+	)
+
+	for _, e := range f.Extents {
+		for at, end := e.FileOff, e.FileOff+e.Len; at < end; {
+			if k < len(t.pieces) && t.pieces[k].off == at {
+				at += t.pieces[k].n
+				k++
+
+				continue
+			}
+
+			next := end
+			if k < len(t.pieces) && t.pieces[k].off < end {
+				next = t.pieces[k].off
+			}
+
+			gaps = append(gaps, Range{Off: at, Len: next - at})
+			at = next
+		}
+	}
+
+	var (
+		buf  []byte
+		read int64
+	)
+
+	for _, g := range gaps {
+		if buf == nil {
+			buf = make([]byte, copyBuffer)
+		}
+
+		sum := crc32.NewIEEE()
+
+		n, err := io.CopyBuffer(sum, io.NewSectionReader(r, g.Off, g.Len), buf)
+		if err == nil && n != g.Len {
+			err = io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return read, fmt.Errorf("read %q at %d: %w", f.Name, g.Off+n, err)
+		}
+
+		t.Add(g.Off, g.Len, sum.Sum32())
+		read += g.Len
+	}
+
+	return read, nil
+}
+
+// MoveTo returns a tally of the file numbered file of m that holds what
+// this one holds, for a mapping that extends the one this was made for:
+// the same file, with more of its parts known. Pieces that do not fit the
+// file there spoil the result.
+func (t *Tally) MoveTo(m *Mapping, file int) *Tally {
+	out := m.NewTally(file)
+	out.bad = out.bad || t.bad
+
+	if t.grain != 0 {
+		out.Fine()
+	}
+
+	for _, p := range t.pieces {
+		out.Add(p.off, p.n, p.crc)
+	}
+
+	return out
+}
+
+// Locate calls fn for each run of payload in the range [off, off+n) of
+// the mapped volume vol: the file it belongs to, by its index in Files,
+// and where in that file it lies.
+func (m *Mapping) Locate(vol int, off, n int64, fn func(file int, at, n int64)) error {
+	vm, err := m.volume(vol)
+	if err != nil {
+		return err
+	}
+
+	return vm.each(off, n, func(file int, at, lo, hi int64) error {
+		if file != Sidecar {
+			fn(file, at, hi-lo)
+		}
+
+		return nil
+	})
 }

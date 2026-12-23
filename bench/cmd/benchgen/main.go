@@ -18,10 +18,11 @@ func main() { os.Exit(run()) }
 
 func run() int {
 	var (
-		o    gen.Options
-		kind string
-		size string
-		vol  string
+		o     gen.Options
+		kind  string
+		size  string
+		vol   string
+		slice string
 	)
 
 	flag.StringVar(&o.Out, "out", "", "directory to write the release under")
@@ -36,6 +37,8 @@ func run() int {
 	flag.Float64Var(&o.DropPercent, "drop", 2, "percent of RAR articles a repair release lacks")
 	flag.BoolVar(&o.ObfuscatePAR2, "obfuscate-par2", false, "obfuscated kind: give the PAR2 files hex names with no extension too")
 	flag.BoolVar(&o.EscapeLeadingDot, "escape-leading-dot", false, "escape a dot that starts a line as =n instead of NNTP dot-stuffing it")
+	flag.BoolVar(&o.Plain, "plain", false, "post the payload as one file with a PAR2 set and no RAR set")
+	flag.StringVar(&slice, "slice-bytes", "", "PAR2 block size; by default the article size, or the multiple of it the format's limit needs")
 	flag.BoolVar(&o.KeepWork, "keep-work", false, "keep the RAR and PAR2 files in OUT/NAME/work")
 	flag.BoolVar(&o.Force, "force", false, "replace an existing release")
 	flag.StringVar(&o.RAR, "rar", "rar", "rar program")
@@ -55,6 +58,13 @@ func run() int {
 	if o.VolumeBytes, err = gen.ParseSize(vol); err != nil {
 		log.Error("bad -volume-size", "err", err)
 		return 2
+	}
+
+	if slice != "" {
+		if o.SliceBytes, err = gen.ParseSize(slice); err != nil {
+			log.Error("bad -slice-bytes", "err", err)
+			return 2
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)

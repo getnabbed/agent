@@ -366,6 +366,15 @@ func (s *sched) pipeline(pl *pool, i int, c *conn, first *task) (reuse, yield bo
 		switch {
 		case err == nil:
 			s.wrote(t, pl)
+
+			// The article may be the one that says where a run of missing
+			// ones ends.
+			if s.d.blocksGrew.Swap(false) {
+				if f := s.d.beyondRepairBlocks(s.d.missing.Load(), s.d.checked.Load()); f != nil {
+					s.fatal(f)
+					return false, false, nil
+				}
+			}
 		case errors.Is(err, ErrArticleNotFound), errors.Is(err, errDamaged):
 			// The reply was read to its end: the connection is in step.
 			s.failed(t, pl, err)
@@ -499,9 +508,14 @@ func (s *sched) failed(t *task, pl *pool, err error) {
 	checked := d.checked.Add(1)
 	missing := d.missing.Add(1)
 
-	d.gap(t.it.file, t.it.segment.Number, t.it.segment.Bytes)
+	d.gap(t.it.file, t.it.seg, t.it.segment.Number, t.it.segment.Bytes)
 
 	if f := d.beyondRepair(missing, d.missingBytes.Add(t.it.segment.Bytes), checked); f != nil {
+		s.fatal(f)
+		return
+	}
+
+	if f := d.beyondRepairBlocks(missing, checked); f != nil {
 		s.fatal(f)
 		return
 	}

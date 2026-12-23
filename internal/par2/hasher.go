@@ -47,6 +47,21 @@ type Hasher struct {
 
 	mu    sync.Mutex
 	files map[string]*FileHasher
+
+	// bySlice makes the Hasher hash slices as they fill, on up to workers
+	// goroutines of its own, instead of files in order; see
+	// NewSliceHasher. queue holds the slices that are whole and not yet
+	// taken by one of the running goroutines.
+	bySlice bool
+	workers int
+	// lanes is how many slices a goroutine hashes side by side.
+	lanes int
+	qmu   sync.Mutex
+	queue []*sliceJob
+	// running counts the goroutines hashing; flushing is set while Wait
+	// has them hash what is queued without waiting for a full batch.
+	running  int
+	flushing bool
 }
 
 // Detach makes Wrote return as soon as it has hashed its own piece. The
@@ -61,8 +76,18 @@ type Hasher struct {
 func (h *Hasher) Detach() { h.detached.Store(true) }
 
 // Wait returns once every piece handed to the Hasher so far is hashed or
-// held behind a gap. It must not run alongside Wrote or Stored.
-func (h *Hasher) Wait() { h.wg.Wait() }
+// held behind a gap. It must not run alongside Wrote or Stored. A Hasher
+// that hashes by slice then lets go of the pieces of slices that never
+// became whole.
+func (h *Hasher) Wait() {
+	if !h.bySlice {
+		h.wg.Wait()
+		return
+	}
+
+	h.flush()
+	h.settle()
+}
 
 // NewHasher returns a Hasher for files of a recovery set with the given
 // slice size (Set.SliceSize). It holds up to buffer bytes of pieces that
@@ -84,6 +109,10 @@ func (h *Hasher) File(name string) *FileHasher {
 	f, ok := h.files[name]
 	if !ok {
 		f = &FileHasher{h: h, st: newHashState()}
+		if h.bySlice {
+			f.sl = newSliceFile(h)
+		}
+
 		h.files[name] = f
 	}
 
@@ -118,6 +147,12 @@ func (h *Hasher) forget(name string) {
 		f.taint()
 		f.mu.Unlock()
 
+		if f.sl != nil {
+			f.sl.mu.Lock()
+			f.sl.taint()
+			f.sl.mu.Unlock()
+		}
+
 		delete(h.files, name)
 	}
 }
@@ -125,7 +160,7 @@ func (h *Hasher) forget(name string) {
 // state returns a copy of the hashing of the file called name, or false
 // when there is none that can be trusted.
 func (h *Hasher) state(name string, sliceSize int64) (*hashState, bool) {
-	if h == nil || h.sliceSize != sliceSize {
+	if h == nil || h.bySlice || h.sliceSize != sliceSize {
 		return nil, false
 	}
 
@@ -185,6 +220,8 @@ type FileHasher struct {
 	gap    int64
 	// src, if set, reads the file back; see ReadBack.
 	src io.ReaderAt
+	// sl is the file's hashing by slice, in a Hasher that works that way.
+	sl *sliceFile
 }
 
 // ReadBack gives the hasher a way to read the file that is being written.
@@ -194,10 +231,32 @@ type FileHasher struct {
 // a fast download without losing what it has done, and holds no more
 // memory. src must return the bytes of every piece Wrote was given.
 func (f *FileHasher) ReadBack(src io.ReaderAt) {
+	if f.sl != nil {
+		f.sl.mu.Lock()
+		f.sl.src = src
+		f.sl.mu.Unlock()
+
+		return
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.src = src
+}
+
+// WroteOwned is Wrote for a caller that gives p up: the hasher keeps p,
+// without copying it, until it has hashed it, and then calls release,
+// once, from any goroutine. A Hasher that hashes in file order copies
+// what it needs as Wrote does and calls release before it returns.
+func (f *FileHasher) WroteOwned(off int64, p []byte, release func()) {
+	if f.sl != nil && len(p) > 0 {
+		f.sl.wrote(off, int64(len(p)), p, release)
+		return
+	}
+
+	f.Wrote(off, p)
+	release()
 }
 
 // Wrote records that p has been written to the file at off. It hashes p,
@@ -206,6 +265,11 @@ func (f *FileHasher) ReadBack(src io.ReaderAt) {
 // overlap: a second write to any byte makes Verify read the whole file.
 func (f *FileHasher) Wrote(off int64, p []byte) {
 	if len(p) == 0 {
+		return
+	}
+
+	if f.sl != nil {
+		f.sl.wroteCopy(off, p)
 		return
 	}
 
@@ -276,6 +340,11 @@ func (f *FileHasher) Stored(off, n int64, load func(p []byte) error) {
 		return
 	}
 
+	if f.sl != nil {
+		f.sl.stored(off, n, load)
+		return
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -306,6 +375,15 @@ func (f *FileHasher) Stored(off, n int64, load func(p []byte) error) {
 // that is only a guess costs nothing but reading: too low and Verify reads
 // more of the file, too high and some pieces are held that are no use.
 func (f *FileHasher) Gap(off int64) {
+	// By slice, only the slice the piece would have reached is lost.
+	if f.sl != nil {
+		f.sl.mu.Lock()
+		f.sl.kill(off / f.h.sliceSize)
+		f.sl.mu.Unlock()
+
+		return
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -376,6 +454,14 @@ func (f *FileHasher) drain() {
 // pieces it holds behind a gap can be let go. Verify reads the file from
 // the gap on. Calling it is optional; it frees buffer for other files.
 func (f *FileHasher) Done() {
+	if f.sl != nil {
+		f.sl.mu.Lock()
+		f.sl.settle()
+		f.sl.mu.Unlock()
+
+		return
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 

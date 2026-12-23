@@ -25,6 +25,8 @@ type Part struct {
 
 	// pooled marks a part whose memory Release may hand to a later article.
 	pooled bool
+	// holds counts who holds the part besides its reader; see retain.
+	holds int32
 }
 
 // ErrYEncCRC is returned when a part's checksum does not match its data.

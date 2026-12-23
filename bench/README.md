@@ -60,7 +60,7 @@ child process), so step 2 can be skipped:
 ## benchgen
 
 ```
-benchgen -out DIR -name NAME -kind clean|repair|obfuscated -size 1GiB -seed N
+benchgen -out DIR -name NAME -kind clean|repair|obfuscated -size 1GiB -seed N [-plain] [-slice-bytes N]
 ```
 
 writes `DIR/NAME/`:
@@ -110,6 +110,18 @@ Kinds:
   With `-obfuscate-par2` they too become bare hex names, as fully
   obfuscated posts are; a client then has to find the PAR2 files by their
   contents.
+
+Two flags change the shape of any kind:
+
+- `-plain` posts the payload as the one file it is, with a PAR2 set and no
+  RAR set around it, as many posts are made today. The file the client
+  downloads is the finished file.
+- `-slice-bytes N` sets the PAR2 block size. By default it is the article
+  size, so a missing article costs one block. Posts are also made with
+  blocks of two articles, of half an article, and of sizes that are no
+  multiple of the article size either way: every missing article then
+  damages each block it reaches into, usually two. A `repair` release
+  withholds fewer articles accordingly, so that repair can still succeed.
 
 The same name, seed and flags give the same NZB and articles (a test
 checks this), with the same versions of rar and par2.

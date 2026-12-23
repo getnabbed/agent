@@ -26,9 +26,12 @@ import (
 //     index is fetched in full at once, because its slice size is needed
 //     to hash the other files while they are written (par2.Hasher), which
 //     spares verification from reading them back.
-//   - RAR volumes are parsed (rarmap). When they form one complete set of
-//     stored files, every later article of a volume is written straight
-//     into the file it is part of: see direct.go.
+//   - RAR volumes are parsed (rarmap). When they form one set of stored
+//     files, every later article of a volume is written straight into the
+//     file it is part of: see direct.go. A volume whose headers cannot be
+//     read, because an article that holds them is missing, is downloaded
+//     as a file of its own, and so are the volumes whose place in the
+//     files then cannot be told; the rest are still written once.
 //
 // Probe articles are written to disk like any other, so nothing is held
 // in memory beyond the few being parsed, and a release that turns out to
@@ -86,6 +89,10 @@ const (
 
 type probeFile struct {
 	class fileClass
+	// unread marks a file that may be a RAR volume whose headers cannot be
+	// read: its first article is missing, so nothing tells what it is, or
+	// an article that holds headers of the volume is.
+	unread bool
 }
 
 type probe struct {
@@ -97,6 +104,8 @@ type probe struct {
 	layout *rarmap.Layout
 	// volFile maps a volume number to the NZB file that is that volume.
 	volFile map[int]int
+	// last is set once the set's last volume has been read.
+	last bool
 	// refused is why the release's RAR volumes are not written once, or
 	// "" while they may be.
 	refused string
@@ -125,10 +134,10 @@ func (d *download) spansOf(i int) []span {
 	return out
 }
 
-// gap records that no provider has the article with the given number of
-// file i, of the given encoded size. The file's hashing stops there: verification reads the file from
-// that point.
-func (d *download) gap(i, number int, bytes int64) {
+// gap records that no provider has article seg of file i, which has the
+// given number and encoded size. The file's hashing stops there:
+// verification reads the file from that point.
+func (d *download) gap(i, seg, number int, bytes int64) {
 	if d.probing.Load() {
 		d.spansMu.Lock()
 		if d.gaps == nil {
@@ -137,8 +146,11 @@ func (d *download) gap(i, number int, bytes int64) {
 
 		g := d.gaps[i]
 		d.gaps[i] = span{seg: g.seg + 1, n: g.n + bytes}
+		d.probeLost = append(d.probeLost, [2]int{i, seg})
 		d.spansMu.Unlock()
 	}
+
+	d.blocks.missing(i, seg)
 
 	if d.feeds == nil {
 		return
@@ -147,7 +159,7 @@ func (d *download) gap(i, number int, bytes int64) {
 	// Where the article would have been is a guess from its number: right
 	// when every article but the last is as long as the first, as posts
 	// are made, and harmless when not (see par2.FileHasher.Gap).
-	if fh := d.feeds[i]; fh != nil {
+	if fh := d.feeds[i]; fh != nil && d.partLen[i] > 0 {
 		fh.Gap(int64(number-1) * d.partLen[i])
 	}
 }
@@ -193,10 +205,26 @@ func (d *download) single(ctx context.Context, fatal context.CancelCauseFunc, in
 
 	if len(round) > 0 {
 		p.refuse("a volume's headers reach past %d rounds of articles", probeRounds)
+
+		// What the last round asked for was never fetched: it is left to
+		// the rest of the download.
+		for _, it := range round {
+			delete(p.asked, [2]int{it.file, it.seg})
+		}
 	}
 
-	sliceSize := p.sliceSize()
+	set, only := p.recoverySet()
+
+	var sliceSize int64
+	if set != nil {
+		sliceSize = set.SliceSize
+	}
+
 	put := p.deferVolumes(sliceSize)
+
+	if only {
+		p.startTally(set)
+	}
 
 	p.startDirect()
 	p.startHasher(sliceSize)
@@ -332,10 +360,11 @@ func (p *probe) classifyFile(i int) []workItem {
 		}
 	}
 
-	// Without its first article a file cannot be told apart. If it is a
-	// volume of the set, the set is incomplete and takes the ordinary path.
+	// Without its first article a file cannot be told apart. It may be a
+	// volume of the set: one that PAR2 has to repair before its headers
+	// can be read.
 	if head == nil {
-		pf.class = classOther
+		pf.class, pf.unread = classOther, true
 		return nil
 	}
 
@@ -363,11 +392,11 @@ func (p *probe) classifyFile(i int) []workItem {
 		pf.class = classOther
 		return nil
 	case errors.As(err, &need):
+		// An article that holds headers is missing, or is not where the
+		// rule of covering puts it: the volume is read after repair.
 		more, ok := p.covering(i, need, spans[0].n)
 		if !ok {
-			p.refuse("the headers of %s cannot be fetched", f.Name)
-			pf.class = classRAR
-
+			pf.class, pf.unread = classRAR, true
 			return nil
 		}
 
@@ -395,6 +424,7 @@ func (p *probe) classifyFile(i int) []workItem {
 		}
 
 		p.volFile[v.Number] = i
+		p.last = p.last || v.Last
 	}
 
 	return nil
@@ -428,33 +458,70 @@ func (p *probe) covering(i int, need *rarmap.NeedError, partLen int64) ([]workIt
 	return more, len(more) > 0
 }
 
-// sliceSize returns the slice size of the release's recovery set from the
-// first PAR2 index that reads, or 0.
-func (p *probe) sliceSize() int64 {
+// recoverySet returns the release's recovery set as the first PAR2 index
+// that reads describes it, or nil. It reports whether that is the one set
+// verification will go by: every PAR2 index of the release was read whole
+// and describes the same set.
+func (p *probe) recoverySet() (set *par2.Set, only bool) {
+	only = true
+
 	for _, i := range p.included {
-		if p.files[i].class != classIndex || !p.complete(i) {
+		name := p.d.nzb.Files[i].Name
+
+		if p.files[i].class != classIndex {
+			// A file named as an index that could not be told to be one
+			// may hold another set.
+			if p.files[i].class != classVolume && strings.EqualFold(path.Ext(name), ".par2") {
+				only = false
+			}
+
 			continue
 		}
 
-		f, err := p.d.data.Open(p.d.nzb.Files[i].Name)
-		if err != nil {
+		s := p.readIndex(i)
+		if s == nil {
+			only = false
 			continue
 		}
 
-		parser := par2.NewParser()
-		err = parser.Read(io.LimitReader(f, maxIndexBytes))
-		_ = f.Close()
-
-		if err != nil {
-			continue
+		if set == nil {
+			set = s
 		}
 
-		if set, err := parser.Set(); err == nil {
-			return set.SliceSize
+		if s.ID != set.ID || s.SliceSize != set.SliceSize {
+			only = false
 		}
 	}
 
-	return 0
+	return set, only && set != nil
+}
+
+// readIndex parses PAR2 index i, or returns nil when not every article of
+// it is on disk or it does not describe a set.
+func (p *probe) readIndex(i int) *par2.Set {
+	if !p.complete(i) {
+		return nil
+	}
+
+	f, err := p.d.data.Open(p.d.nzb.Files[i].Name)
+	if err != nil {
+		return nil
+	}
+
+	parser := par2.NewParser()
+	err = parser.Read(io.LimitReader(f, maxIndexBytes))
+	_ = f.Close()
+
+	if err != nil {
+		return nil
+	}
+
+	set, err := parser.Set()
+	if err != nil {
+		return nil
+	}
+
+	return set
 }
 
 // complete reports whether every article of file i is on disk.
@@ -546,7 +613,9 @@ func (d *download) discard(i int) {
 }
 
 // startDirect lays the release's RAR set out for writing once, if it is
-// one complete set of stored files.
+// one set of stored files: all of it when every volume's headers were
+// read, and otherwise the volumes whose place the headers that were read
+// determine.
 func (p *probe) startDirect() {
 	d := p.d
 
@@ -554,48 +623,115 @@ func (p *probe) startDirect() {
 		return
 	}
 
-	if p.refused == "" && !p.layout.Complete() {
-		p.refuse("not every volume's headers could be read (missing %v)", p.layout.Missing())
-	}
-
-	var m *rarmap.Mapping
-
-	if p.refused == "" {
-		var err error
-		if m, err = p.layout.Resolve(); err != nil {
-			p.refuse("%v", err)
-		}
-	}
-
-	if p.refused == "" && len(p.volFile) != len(m.Volumes) {
-		p.refuse("%d files for %d volumes", len(p.volFile), len(m.Volumes))
-	}
-
-	if p.refused == "" && len(m.Files) > maxDirectFiles {
-		p.refuse("the set holds %d files, more than the %d kept open at once", len(m.Files), maxDirectFiles)
-	}
+	m, files, staged := p.resolve()
 
 	if p.refused != "" {
 		d.e.log.Info("rar set takes the ordinary path", "reason", p.refused)
 		return
 	}
 
-	files := make([]int, len(m.Volumes))
-	for n := range files {
-		files[n] = p.volFile[n]
-	}
-
-	if err := d.setupDirect(m, files); err != nil {
+	if err := d.setupDirect(m, files, staged); err != nil {
 		d.e.log.Warn("cannot lay the rar set out for writing once; it takes the ordinary path", "err", err)
 		return
 	}
 
 	d.e.log.Info("writing rar set once", "volumes", len(m.Volumes), "files", len(m.Files), "format", m.Format.String())
+
+	if m.Partial {
+		d.e.log.Info("staging the rar volumes whose headers cannot be read", "written_once", len(files), "staged", len(staged))
+	}
 }
 
-// startHasher starts hashing the files as they are written. The probed
-// articles are already in the files: each is read back and hashed when
-// its turn comes in file order.
+// resolve returns the mapping to write the set under, the NZB file that
+// is each volume it places, and the NZB files that may be the volumes it
+// does not place. It records in p.refused why there is none.
+func (p *probe) resolve() (m *rarmap.Mapping, files map[int]int, staged []int) {
+	if p.refused != "" {
+		return nil, nil, nil
+	}
+
+	var err error
+
+	if p.layout.Complete() {
+		m, err = p.layout.Resolve()
+	} else {
+		m, staged, err = p.resolvePartial()
+	}
+
+	if err != nil {
+		p.refuse("%v", err)
+		return nil, nil, nil
+	}
+
+	files = map[int]int{}
+
+	for n := range m.Volumes {
+		i, known := p.volFile[n]
+
+		switch {
+		case m.Volumes[n].State == rarmap.VolumeMapped && !known:
+			p.refuse("no file is volume %d", n)
+			return nil, nil, nil
+		case m.Volumes[n].State == rarmap.VolumeMapped:
+			files[n] = i
+		case known:
+			// Its headers were read, but where its payload goes hangs on
+			// a volume that was not.
+			staged = append(staged, i)
+		}
+	}
+
+	if !m.Partial && len(p.volFile) != len(m.Volumes) {
+		p.refuse("%d files for %d volumes", len(p.volFile), len(m.Volumes))
+	}
+
+	if len(m.Files) > maxDirectFiles {
+		p.refuse("the set holds %d files, more than the %d kept open at once", len(m.Files), maxDirectFiles)
+	}
+
+	return m, files, staged
+}
+
+// resolvePartial maps the set around the volumes whose headers could not
+// be read, when the release has files that may be those volumes: then
+// PAR2 can restore them, and their payload is copied into place after.
+// It returns the mapping and those files.
+func (p *probe) resolvePartial() (*rarmap.Mapping, []int, error) {
+	var unread []int
+
+	for _, i := range p.included {
+		if p.files[i].unread {
+			unread = append(unread, i)
+		}
+	}
+
+	// A volume below the highest one read, and one more when the set's
+	// last volume was not read.
+	missing := len(p.layout.Missing())
+	if !p.last {
+		missing++
+	}
+
+	if len(unread) < missing {
+		return nil, nil, fmt.Errorf("not every volume's headers could be read (missing %v) and only %d files may be those volumes",
+			p.layout.Missing(), len(unread))
+	}
+
+	m, err := p.layout.ResolvePartial()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if !slices.ContainsFunc(m.Volumes, func(v rarmap.VolumeMap) bool { return v.State == rarmap.VolumeMapped }) {
+		return nil, nil, errors.New("no volume's place is determined by the headers that could be read")
+	}
+
+	return m, unread, nil
+}
+
+// startHasher starts hashing the files as they are written, slice by
+// slice. The probed articles are already in the files: each is read back
+// when the slice it lies in is hashed.
 func (p *probe) startHasher(sliceSize int64) {
 	d := p.d
 
@@ -603,10 +739,9 @@ func (p *probe) startHasher(sliceSize int64) {
 		return
 	}
 
-	// The goroutines that write are the ones that read the connections:
-	// they must not stop to hash a file's backlog.
-	d.hasher = par2.NewHasher(sliceSize, 0)
-	d.hasher.Detach()
+	// The goroutines that write are the ones that read the connections.
+	// They hand each article over and go on; the hasher's goroutines hash.
+	d.hasher = par2.NewSliceHasher(sliceSize, 0)
 	d.feeds = make([]*par2.FileHasher, len(d.nzb.Files))
 	d.partLen = make([]int64, len(d.nzb.Files))
 
@@ -615,26 +750,17 @@ func (p *probe) startHasher(sliceSize int64) {
 			continue
 		}
 
-		spans := d.spansOf(i)
+		fh := d.hasher.File(path.Join(dataDir, d.nzb.Files[i].Name))
+		fh.ReadBack(d.readBack(i))
+		d.feeds[i] = fh
 
-		// A file whose first article is missing is read by verification
-		// from its start; nothing can be hashed ahead of that.
-		if len(spans) == 0 || spans[0].off != 0 {
-			continue
-		}
+		for _, s := range d.spansOf(i) {
+			// The first article's length says where the others begin.
+			if s.off == 0 {
+				d.partLen[i] = s.n
+			}
 
-		name := d.nzb.Files[i].Name
-		src := d.readBack(i)
-
-		fh := d.hasher.File(path.Join(dataDir, name))
-		fh.ReadBack(src)
-		d.feeds[i], d.partLen[i] = fh, spans[0].n
-
-		for _, s := range spans {
-			fh.Stored(s.off, s.n, func(p []byte) error {
-				_, err := src.ReadAt(p, s.off)
-				return err
-			})
+			fh.Stored(s.off, s.n, nil)
 		}
 	}
 }

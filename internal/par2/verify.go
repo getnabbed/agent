@@ -337,10 +337,19 @@ func check(ctx context.Context, fsys fs.FS, p string, f *File, sliceSize int64, 
 }
 
 // hashCandidate is hashFile for the file at p, continued from what h hashed
-// of it while it was written, if anything.
+// of it while it was written, if anything. When h hashed it by slice and
+// the slices prove the file, the file's own MD5 is not computed and is
+// returned as the one the set gives; see sliced.check.
 func hashCandidate(ctx context.Context, fsys fs.FS, p string, f *File, sliceSize int64, h *Hasher) (bad []int, whole [16]byte, wholeOK bool, err error) {
 	// Hashing that ran past the declared size took in bytes that are not
 	// the file's.
+	if sl, ok := h.sliced(p, sliceSize); ok {
+		bad, judged, err := sl.check(ctx, fsys, p, f, sliceSize)
+		if err != nil || judged {
+			return bad, f.MD5, err == nil && len(bad) == 0, err
+		}
+	}
+
 	st, resumed := h.state(p, sliceSize)
 	if resumed && st.off > f.Size {
 		resumed = false

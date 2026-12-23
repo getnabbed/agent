@@ -9,6 +9,7 @@ import (
 	"io"
 	"strconv"
 	"sync"
+	"sync/atomic"
 )
 
 // The article reader turns the bytes of a BODY response into a decoded,
@@ -128,7 +129,17 @@ var partPool = sync.Pool{New: func() any { return &Part{Data: make([]byte, 0, pa
 // Release returns the part's memory for reuse by a later article. The part
 // and its Data must not be used afterwards. Calling it is optional.
 func (p *Part) Release() {
-	if p == nil || !p.pooled {
+	if p == nil {
+		return
+	}
+
+	// Whoever else holds the part lets go of it later; only the last one
+	// touches it from here on.
+	if atomic.AddInt32(&p.holds, -1) >= 0 {
+		return
+	}
+
+	if !p.pooled {
 		return
 	}
 
@@ -140,9 +151,13 @@ func (p *Part) Release() {
 	}
 }
 
+// retain makes the part outlive one more Release: its memory goes back to
+// the pool when everyone who holds it has let go.
+func (p *Part) retain() { atomic.AddInt32(&p.holds, 1) }
+
 func (a *articleReader) reset() {
 	p, _ := partPool.Get().(*Part)
-	p.Begin, p.End, p.FileSize, p.Data, p.pooled = 0, 0, 0, p.Data[:0], true
+	p.Begin, p.End, p.FileSize, p.Data, p.pooled, p.holds = 0, 0, 0, p.Data[:0], true, 0
 
 	a.mode, a.st = modePre, lineState{dot: dotBegin}
 	a.lineLen, a.line, a.unstuffed = 0, a.line[:0], 0

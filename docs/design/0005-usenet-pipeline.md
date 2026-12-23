@@ -38,6 +38,40 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
      hide recovery data, so then every article is still fetched. Fetches
      of recovery volumes for repair never stop early; the assembler
      decides whether repair can still work.
+
+     Repair restores whole slices, not bytes, so a release can be beyond
+     repair while it lacks far fewer bytes than its PAR2 files hold: with
+     slices of two articles each lost article costs a slice twice its
+     size, and with slices that do not line up with the articles it costs
+     two. The download therefore also counts damaged slices against
+     recovery slices (`blockTally`), and stops the same way once the first
+     outnumber the second. Both figures err on the side of going on:
+
+     - A slice counts only when a run of missing articles is known to
+       reach into it: from the end of the written article before the run
+       to the start of the written article after it, or to the file's
+       ends. Where a missing article would have been is never guessed
+       from its number.
+     - A file counts only when it is a file of the recovery set the
+       probe read: by its size and the MD5 of its first 16 KiB, or by its
+       name when its first article is missing. A set file that two NZB
+       files claim is left out, and so is a file whose written articles
+       are not in the order of their numbers or do not fit its size.
+     - The recovery slices are counted from the size of the PAR2 files:
+       a recovery slice cannot take less room than its size and its
+       68 byte header, so `bytes / (slice size + 68)` per file is never
+       too few. The NZB gives the encoded size, which is larger still;
+       if the articles written so far held more than the NZB said,
+       nothing is concluded.
+     - Nothing is counted when the release has more than one recovery
+       set or an index that does not read whole, when the byte rule
+       above does not apply, or on a resumed download.
+
+     What both rules assume is that an article's bytes are found in no
+     other article of the release. On a release with 8% recovery data in
+     slices of 1,000,000 bytes and articles of 716,800, the byte rule
+     stops once a little over 8% of the articles are gone and this one
+     at about 3.5%.
 2. **Verify and rename (done).** The PAR2 index is downloaded with the
    data; recovery volumes are deferred. Each protected file is matched by
    size and the MD5 of its first 16 KiB, so obfuscated names are found and
@@ -60,15 +94,12 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
      one core by a two-lane MD5 in assembly (amd64, arm64; elsewhere on
      two goroutines with the standard library's), and files are hashed in
      parallel.
-   - **Hashing while writing (in `par2`, not yet used by the engine).**
-     `par2.Hasher` takes each piece the downloader writes, in any order,
-     and hashes the file in file order, holding pieces that arrive early
-     (32 MiB across files by default). `Verify` then continues from it: a
-     file whose pieces all arrived is not read back, a file with a gap is
-     read from the gap on, and a file with any byte written twice is read
-     in full. This proves the same MD5s as reading back, of the bytes
-     handed to the file system rather than the bytes later read from it,
-     so damage on the way to or on the disk is not seen. PAR2's per-slice
+   - **Hashing while writing.** `par2.Hasher` takes each piece the
+     downloader writes, in any order, so that `Verify` need not read back
+     what it saw; "The single pass" below says how the engine uses it and
+     what it proves. It hashes either in file order (`NewHasher`), holding
+     pieces that arrive early, or slice by slice on its own goroutines
+     (`NewSliceHasher`), which is what the engine uses. PAR2's per-slice
      CRC32 could be combined from pieces in any order without holding
      them, but 32 bits against accidents is weaker than what verification
      gives today, so it is not used as proof.
@@ -229,16 +260,87 @@ Probed articles are written to their files like any other, so the probe
 holds nothing in memory beyond the few articles it is parsing.
 
 **Hashing while writing.** The index gives the slice size, so every other
-file is fed to a `par2.Hasher` as its articles are written. MD5 runs in
-file order: an article ahead of its turn is copied into a 32 MiB buffer
-shared by all files, and beyond that it is read back from the file when
-its turn comes, so memory stays bounded however far hashing falls behind.
-Hashing a file's backlog runs on a goroutine of its own, never on one
-that reads a connection. Verification then continues from where the
-hashing got to: a complete file is not read at all, a file with a missing
-article is read from the gap on. What that proves is what reading proves,
-about the bytes handed to the file system rather than the bytes read back
-from it (see `par2.Hasher`).
+file is handed to a `par2.Hasher` as its articles are written, and hashed
+slice by slice (`par2.NewSliceHasher`). A file's own MD5 can only be
+computed in file order by one core; its slices' MD5s have no order among
+them. So an article is cut where slices end, a slice is queued once its
+bytes are all there, and goroutines of the hasher take queued slices a
+batch at a time and hash a batch side by side (two lanes today;
+`md5WriteEach` is the one call to point at a wider kernel). A goroutine
+that reads a connection only hands its article over: it does not hash,
+copy, or wait. The article's buffer stays out of the article pool until
+the slices it reaches into are hashed (`Part.retain`).
+
+Memory is bounded by the hasher's 32 MiB of articles held, the same
+figure as before. An article beyond that is not held: its bytes are read
+back from the file when its slice is hashed, a quarter megabyte per lane
+at a time, so hashing that cannot keep up degrades to reading back and
+never to holding more or to stalling the download. Batches wait to be
+full, so that the kernel runs at its width, unless the download is over
+or half the room is taken. The probed articles, written before there was
+a hasher, are read back the same way. A slice a missing article reaches
+into is given up at once, and whatever is still incomplete when the last
+article is in is let go.
+
+Verification then takes the slices the download hashed and reads only the
+others: the slices around a missing article, and each file's last slice,
+which is hashed with its zero padding and which the download cannot tell
+is the last. What that proves about a slice is what reading proves, about
+the bytes handed to the file system rather than the bytes read back from
+it (see `par2.Hasher`).
+
+*The file's own MD5 is not computed* when the slices prove the file
+(`sliced.check` in `par2`). The argument: the recovery set gives an MD5
+for every slice of the file; each of them matched; and the file is
+exactly as long as the set says. A file is its slices end to end, so two
+files of that length with the same slice MD5s differ only if two
+different slices have the same MD5, and the file's own MD5 rests on
+nothing stronger than that. Where the argument does not hold, the file
+is hashed whole as before, MD5 of its own included:
+
+- the file's length is not the set's. The last slice is hashed padded
+  with zeros, so slices alone cannot tell a file from one that is longer
+  or shorter by zeros at the end; only the length can;
+- the file is no longer than one slice, where its single padded slice
+  says less than the two hashes together;
+- the set has no slice checksums for the file, or not one for each slice;
+- the download handed over bytes past the file's end, or any byte twice.
+
+One thing is accepted this way that hashing the whole file refuses: a
+recovery set that contradicts itself, with a file MD5 that is not the MD5
+of the bytes its own slice checksums describe. Verification without the
+download's hashing (a resume, a repaired file, `NABBED_USENET_WRITE_ONCE=0`)
+still computes both. The RAR checksum of each file written once is an
+end-to-end check that does not depend on any of this.
+
+*Slices are whatever the poster chose.* Nothing above depends on how a
+slice relates to an article. Slices of one article are common, and so are
+slices of two articles, of half an article, and of sizes that are no
+multiple either way, where every lost article damages the two slices it
+reaches into. An article is cut at slice boundaries wherever they fall,
+and a slice is hashed once the articles that make it up are all there, in
+whatever order they came. Tests run a file through the download with
+slices of 1, 2, 1/2, 0.41, 0.7, 1.23 and 6.4 articles, with articles lost
+in the middle and at the end, and require the same damaged slices as a
+verification that reads everything, and exactly those slices and the
+file's last one read back (`TestSinglePassSliceSizes`).
+
+*One file posted as it is* — no RAR set, only PAR2 — takes this path and
+no other: its articles are written to their places in the one file,
+which is hashed by slice on every core while it downloads, verified
+without being read, and renamed into the library. Nothing is copied and
+nothing is read twice. On the rig (1 GiB, 20 connections) it took 2.1 s
+when the file was hashed in file order by one core, and takes 0.6 to 0.75 s.
+
+**Writing behind.** On Linux the download asks the kernel to start
+writing a file out every 8 MiB written to it (`sync_file_range`, without
+waiting). Nothing is promised by it: the fsync before each checkpoint is
+what makes data durable, as before. But on a fast connection that fsync
+used to find most of the release still in memory after the last article
+had arrived, and wait for all of it; on the test rig that was 0.4 s of a
+1.05 s download of 1 GiB. Now the disk works while the network does, and
+the final fsync, which still runs exactly once for a download shorter
+than the checkpoint interval, has little left to do.
 
 **Writing a stored RAR set once.** A stored file inside a RAR set is the
 volumes' payload laid end to end. When every volume's headers parse and
@@ -257,10 +359,24 @@ Assembly sees every volume, byte for byte, through
   them, and repairs them in place (`par2.RepairOptions.Open`): a rebuilt
   slice lands in the final file at its mapped place, and repair checks the
   MD5 of every volume it rebuilt.
-- The RAR checksums of the files are checked too: from the tally when it
-  covers every byte, and by reading the files after a repair or a resume.
-  This is what extraction proves, and for a release without PAR2 files it
-  is the only proof.
+- The RAR checksums of the files are checked too, from the tally. Where
+  the tally has no checksum, those bytes are read from the file first
+  (`rarmap.Tally.Fill`): the articles that never arrived, and everything
+  a repair wrote. For the second, the tally keeps its pieces apart, a
+  megabyte at most each (`Tally.Fine`), and assembly takes out the pieces
+  that share a byte with a repaired slice before it checks
+  (`Tally.Drop`, through `Mapping.Locate`), whether or not the download
+  had tallied them: an article can arrive whole, pass its yEnc checksum
+  and still be wrong, and then the tally holds the checksum of the wrong
+  bytes. So after a repair each file's RAR checksum covers the bytes the
+  repair did not touch as they were written, and the bytes it did touch
+  as they are on disk now, read back; the cost is reading what was
+  repaired, not the release. A staged volume is tallied as it is copied
+  in, and the tally of the partial set moves to the whole one
+  (`Tally.MoveTo`). After a resume there is no tally and the files are
+  read whole. This is what extraction proves, and for a release without
+  PAR2 files it is the only proof. PAR2's own check of every volume it
+  rebuilt is separate from it and unchanged.
 - The archive reader walks the headers, as extraction does, and each entry
   goes through the same entry count, output budget and name sanitising:
   names come from RAR headers and are not trusted. A file entry is not
@@ -269,21 +385,79 @@ Assembly sees every volume, byte for byte, through
   for clean-up, so until clean-up runs a crash loses nothing, and import
   is a rename.
 
+**A volume whose headers cannot be read.** When an article that holds a
+volume's headers is missing (its first, its last, or one in between that
+the probe went back for), nothing is guessed about that volume, and the
+rest of the set is still written once. `rarmap.Layout.ResolvePartial`
+maps what the headers that were read determine: a file's parts are placed
+from its first byte onwards as far as the volumes are known in unbroken
+order, and from its last byte backwards likewise, since the parts of a
+stored file total its size. Three kinds of volume come out of that:
+
+- *placed*: written once, as above;
+- *unreadable*: the download cannot even tell which file of the NZB it
+  is. A file whose first article is missing may be it, and so may one
+  that is a RAR volume with a header article missing;
+- *read but not placed*: its headers are known, but where its payload
+  goes hangs on an unreadable volume before and after it.
+
+The last two are downloaded as volume files, exactly as on the ordinary
+path, and the checkpoint lists them as *staged* next to the partial
+mapping. The set is laid out this way only when at least one volume is
+placed and the release has at least as many files that may be the
+unreadable volumes as there are volumes unread; otherwise it takes the
+ordinary path as before.
+
+Assembly then runs PAR2 over all of it at once: the placed volumes
+through `rarmap.VirtualVolume`, the staged ones as the files they are. A
+repair restores the staged files like any damaged file. Before anything
+is checked against the RAR checksums or put in place, the set is
+*completed* (`postproc.directView.complete`):
+
+1. Every volume's headers are read again, the placed ones through their
+   virtual volumes and the staged ones from their files, all of them bytes
+   PAR2 has just proven. A staged file that is no RAR volume (an `.nfo`
+   that lost its first article) is left alone.
+2. The whole set is resolved and held against the partial mapping
+   (`rarmap.Mapping.Extends`): every placed volume must map byte for byte
+   as before, into files of the same name and size. So what was written
+   is where the whole mapping wants it, without having been trusted.
+3. `DirectSet.Extend` makes the files the partial mapping did not know of
+   and gives the new volumes room at the end of the sidecar; nothing that
+   exists moves. Each staged volume is copied to its place
+   (`rarmap.Mapping.CopyIn`), the set is synced, the checkpoint is made
+   to describe the whole set (`DirectSet.Commit`), and only then are the
+   staged files deleted.
+
+From there on the set is a whole one. A crash before the commit leaves
+the partial set and the staged files, and completion runs again from the
+start; after it, the leftover staged files are deleted when the set is
+next opened. If any step does not hold (a staged file claims a volume
+number that is taken, the whole set does not resolve, or it does not
+extend the partial one) the set is given up as described below, with the
+partial mapping still the one in force. A release that PAR2 cannot
+repair fails in the repair stage, before any of this, with the failure
+and the notes of the ordinary path.
+
 **When it is not used.** The set takes the ordinary path, unchanged, when
 it is compressed, encrypted, solid, or anything else `rarmap` does not
-call eligible; when it is 7z or ZIP; when a volume's headers cannot be
-fetched (its first or last article is missing) or fail their checksum;
-when two files claim one volume number; when it holds more than 64
-files; when the work directory cannot hard-link; and when the download is a resume of one that did not start
-this way. The decision is made once, before any payload is written.
+call eligible; when it is 7z or ZIP; when a volume's headers fail their
+checksum; when no volume's place can be told from the headers that could
+be read; when two files claim one volume number; when it holds more than
+64 files; when the work directory cannot hard-link; and when the
+download is a resume of one that did not start this way. The decision is
+made once, before any payload is written.
 
 Assembly can also give the set up afterwards. If a file fails its RAR
 checksum after PAR2 has passed, if the archive reader lists anything the
 mapping does not account for (an entry, a size, a volume), or if a link
 fails, nothing is guessed: every volume is written out as the file it
-would have been, the set's own files are deleted, and assembly starts
-again the ordinary way, so the outcome, failures included, is the
-ordinary one. That costs a copy of the release and needs its space.
+would have been, under the name it has by then, the set's own files are
+deleted, and the files are unpacked the ordinary way. Verification,
+renaming and repair are not done again: they were done on the volumes'
+bytes, as the ordinary path does them on files, and their notes stand,
+so the outcome, failures and notes included, is the ordinary one. That
+costs a copy of the release and needs its space.
 
 **Resume and durability.** The checkpoint records the mapping, which NZB
 file is which volume, and a layout version. It is stored only after the
@@ -295,12 +469,18 @@ checkpoint that speaks of their data. A resumed download writes into the
 same files. It has neither hashing nor tally, both lived in memory, so
 PAR2 and the RAR checksums are proven by reading. A checkpoint with
 another layout version, or one whose files are not all there in full, is
-not continued: the set's volumes are downloaded again as files.
+not continued: the set's volumes are downloaded again as files. The
+checkpoint also names the file that stores each file of the set and
+where each volume's part of the sidecar begins, so that completing a
+partial set never has to move or rename anything, and for a partial set
+the staged files; a resumed download goes on writing the placed volumes
+once and the staged ones as files.
 
-Not done: a set with a missing header article could still be written
-once in part (`rarmap.ResolvePartial`); today it takes the ordinary path
-as a whole. The final files live in the work directory, not yet on the
+Not done: the final files live in the work directory, not yet on the
 library's file system, so import is a rename only when both are on one.
+A volume whose first article is present but whose end is missing is
+staged, although a RAR 5 volume could be placed from its first article
+alone when its file continues in the next volume.
 
 An early availability check (`STAT` on a sample of articles before
 downloading) waits for stage 2. It is only useful once the agent knows how

@@ -353,12 +353,32 @@ func writeMarker(root *os.Root, m *marker) error {
 //
 // dv is the RAR set the download wrote once, or nil. Its files are
 // checked against the RAR checksums and linked into extractDir instead of
-// extracted; repaired says PAR2 repair has written to them.
+// extracted; repaired, when not nil, says PAR2 repair has run and what it
+// rebuilt.
 func (a *Assembler) unpack(
-	ctx context.Context, root *os.Root, job engine.Job, files, par2Files []string, dv *directView, repaired bool, log *slog.Logger,
+	ctx context.Context, root *os.Root, job engine.Job, files, par2Files []string, dv *directView, repaired []damage, log *slog.Logger,
 ) (*engine.Result, error) {
 	if dv != nil {
-		if err := dv.prove(ctx, repaired); err != nil {
+		// A set laid out around volumes that could not be read is made
+		// whole first, now that PAR2 has had its say on every volume.
+		partial := dv.set.Mapping.Partial
+
+		dv.forget(repaired)
+
+		err := dv.complete(ctx, log)
+		if err == nil && partial {
+			log.Info("laid out the rar volumes that were staged", "volumes", len(dv.set.Volumes), "files", len(dv.set.Files))
+		}
+
+		if err == nil {
+			err = dv.prove(ctx)
+		}
+
+		if err == nil {
+			log.Debug("checked the rar set against its checksums", "read_bytes", dv.reread)
+		}
+
+		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
