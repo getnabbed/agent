@@ -9,6 +9,12 @@
 // slices from the volume files where the parser found them rather than
 // holding them in memory. Design 0005 describes how the agent uses it.
 //
+// The arithmetic and the hashing have assembly for amd64 and arm64, chosen
+// at run time, and portable code for everything else; the scalar code the
+// package started with is kept as the reference the tests compare against.
+// A Hasher lets a downloader hash files as it writes them, so that Verify
+// need not read them back.
+//
 // All input is untrusted: packets are bounded in size, checked against their
 // MD5, and ignored when they belong to another recovery set. Repair bounds
 // its memory and refuses sets larger than PAR 2.0 allows.
@@ -109,7 +115,10 @@ type File struct {
 	Slices []Slice
 }
 
-// SliceCount is the number of slices the file occupies.
+// SliceCount is the number of slices the file occupies. A count too large
+// for a 32-bit int, far beyond what a recovery set may hold, is returned as
+// the largest one, so that it is refused on every platform rather than
+// wrapping round to something small.
 func (f *File) SliceCount(sliceSize int64) int {
 	if sliceSize <= 0 {
 		return 0
@@ -513,3 +522,47 @@ func IsVolume(name string) bool {
 	_, ok := VolumeBlocks(name)
 	return ok
 }
+
+// Kind is what the first bytes of a file say about it.
+type Kind int
+
+// Kind values.
+const (
+	// NotPAR2 is a file that does not start with a PAR2 packet.
+	NotPAR2 Kind = iota
+	// Index is a PAR2 file with no recovery slice among its first packets:
+	// the small file that describes the set.
+	Index
+	// Volume is a PAR2 file that holds recovery slices.
+	Volume
+)
+
+// Sniff tells from the start of a file, such as its first article, whether
+// it is a PAR2 file whatever its name, and whether it carries recovery
+// slices. It follows the packets from the first byte for as long as head
+// holds their headers. A file whose first recovery slice starts beyond
+// head is taken for an index, which only costs downloading it.
+func Sniff(head []byte) Kind {
+	if !bytes.HasPrefix(head, magic) {
+		return NotPAR2
+	}
+
+	for off := 0; off+headerSize <= len(head) && bytes.Equal(head[off:off+len(magic)], magic); {
+		if [16]byte(head[off+48:off+64]) == typeRecv {
+			return Volume
+		}
+
+		length := binary.LittleEndian.Uint64(head[off+8:])
+		if length < headerSize || length%4 != 0 || length > maxPacket {
+			break
+		}
+
+		off += int(length)
+	}
+
+	return Index
+}
+
+// IsPAR2 reports whether head, the first bytes of a file, starts a PAR2
+// packet.
+func IsPAR2(head []byte) bool { return bytes.HasPrefix(head, magic) }
