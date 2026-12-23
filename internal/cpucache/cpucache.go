@@ -7,17 +7,17 @@ import "sync"
 // Sizes describes the data caches one core sees.
 type Sizes struct {
 	// L1D is the first-level data cache of a core, in bytes.
-	L1D int
+	L1D int `json:"l1d"`
 	// L2 is the second-level cache, in bytes, and L2Shared the number of
 	// cores that share it.
-	L2       int
-	L2Shared int
+	L2       int `json:"l2"`
+	L2Shared int `json:"l2_shared"`
 	// Source says where the sizes come from: "sysfs", "midr" for a table
 	// of known cores, or "default".
-	Source string
+	Source string `json:"source"`
 	// Core names the core where the processor says which it is, as on
 	// ARM: "cortex-a72".
-	Core string
+	Core string `json:"core,omitempty"`
 }
 
 // L2PerCore is a core's share of the second-level cache.
