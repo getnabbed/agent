@@ -559,7 +559,10 @@ much damage PAR2 can repair, and that comes from parsing the index file.
   - *Providers that cannot do it.* Until a provider has answered a
     request sent ahead, one connection sends one pair and nothing after
     it, with 15 s for the second reply; the others send one request at a
-    time. A provider that drops, refuses or hangs up on the pair gets one
+    time. The pair goes on a connection known to be alive: one that sat
+    idle answers a request first, because a failure on its first use
+    counts against nothing (above) and would leave the question open for
+    the next connection. A provider that drops, refuses or hangs up on the pair gets one
     request at a time for five minutes, doubling up to a day each time it
     fails again. Three failures with requests in flight, more than two
     seconds apart and with no run of 100 good replies between them, do

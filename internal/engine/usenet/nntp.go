@@ -155,7 +155,8 @@ type conn struct {
 	// answers such commands at all.
 	probeWait time.Duration
 	// reused is set by the pool when it hands out the connection after it
-	// sat idle: the provider may have closed it since.
+	// sat idle: the provider may have closed it since. It is cleared by the
+	// first reply read to its end, which shows it has not.
 	reused bool
 	// replyWait is how long the last reply to a command sent ahead took to
 	// start arriving, from when it was asked for.

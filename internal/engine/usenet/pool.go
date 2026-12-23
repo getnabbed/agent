@@ -475,6 +475,11 @@ func (pl *pool) pipeDepth(c *conn) (int, time.Duration) {
 		return 1, 0
 	case ps.proven:
 		return ps.depth, 0
+	case c != nil && c.reused:
+		// The provider may have closed a connection that sat idle, and a
+		// failure on its first use is put down to that. It would say nothing
+		// about requests sent ahead, so the connection answers one request
+		// before it may be the one to try them.
 	case ps.prober == nil || ps.prober == c:
 		ps.prober = c
 
