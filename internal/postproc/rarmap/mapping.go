@@ -366,6 +366,10 @@ const copyBuffer = 1 << 20
 // volume that was staged as a file and is mapped now: after repair, or
 // for the articles that arrived before the layout was complete. To stop
 // a long copy, return an error from write.
+//
+// src must hold the whole range. If it gives out part of the way, the
+// bytes it did return are still put in their place, and the error says
+// where it stopped: io.ErrUnexpectedEOF when src simply ends early.
 func (m *Mapping) CopyIn(vol int, src io.ReaderAt, off, n int64, write WriteFunc) error {
 	vm, err := m.volume(vol)
 	if err != nil {
@@ -380,16 +384,29 @@ func (m *Mapping) CopyIn(vol int, src io.ReaderAt, off, n int64, write WriteFunc
 
 	for n > 0 {
 		p := buf[:min(n, int64(len(buf)))]
-		if _, err := src.ReadAt(p, off); err != nil {
-			return fmt.Errorf("read staged rar volume %d at %d: %w", vol, off, err)
-		}
 
-		if err := m.Split(vol, off, p, write); err != nil {
+		// An io.ReaderAt may return bytes together with an error, and
+		// io.EOF together with the last bytes of its source. So the count
+		// decides: the bytes read are routed first, and only a short read
+		// is a failure.
+		got, readErr := src.ReadAt(p, off)
+
+		if err := m.Split(vol, off, p[:got], write); err != nil {
 			return err
 		}
 
-		off += int64(len(p))
-		n -= int64(len(p))
+		off += int64(got)
+		n -= int64(got)
+
+		if got == len(p) {
+			continue
+		}
+
+		if readErr == nil || errors.Is(readErr, io.EOF) {
+			readErr = io.ErrUnexpectedEOF
+		}
+
+		return fmt.Errorf("read staged rar volume %d at %d: %w", vol, off, readErr)
 	}
 
 	return nil
