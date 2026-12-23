@@ -59,6 +59,10 @@ func TestArticleEdgeCases(t *testing.T) {
 		begin + abc + "=y\r\n" + end,
 		begin + "=y" + abc + end,
 		begin + "=yend" + abc + end,
+		// A line that starts as a control line and is data, ending in an
+		// escape with nothing to escape.
+		begin + "=y\x8b\x8c=\r\n" + end,
+		begin + "=y=\r\n" + abc + end,
 		begin + "\x8b=yend\r\n\x8c\x8d\r\n" + end,
 		begin + "\x8b\x8c\x8d=\r\n" + end,
 		begin + "\x8b\x8c\x8d=\n" + end,

@@ -221,8 +221,8 @@ func encode(set *Set, data map[string][]byte, e uint32) []byte {
 				in[w] = binary.LittleEndian.Uint16(raw[2*w:])
 			}
 
-			g.table(g.coefficient(global, e), &tab)
-			mulAdd(acc, in, &tab)
+			refTable(g, g.coefficient(global, e), &tab)
+			refMulAdd(acc, in, &tab)
 			global++
 		}
 	}

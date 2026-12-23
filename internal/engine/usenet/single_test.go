@@ -21,6 +21,7 @@ import (
 	"github.com/getnabbed/agent/internal/par2"
 	"github.com/getnabbed/agent/internal/par2/par2test"
 	"github.com/getnabbed/agent/internal/postproc"
+	"github.com/getnabbed/agent/internal/testsize"
 )
 
 func random(seed uint64, n int) []byte {
@@ -267,6 +268,8 @@ func TestSinglePassHashesWhileWriting(t *testing.T) {
 // slices and the file's last one and nothing else, and after repair the
 // file is the one that was posted.
 func TestSinglePassSliceSizes(t *testing.T) {
+	t.Parallel()
+
 	const (
 		article = 10_000
 		size    = 20*article + 4_321
@@ -274,8 +277,23 @@ func TestSinglePassSliceSizes(t *testing.T) {
 
 	data := random(11, size)
 
-	for _, sliceSize := range []int64{article, 2 * article, article / 2, 4096, 7_000, 12_344, 64_000} {
-		for _, lost := range [][]int{nil, {8}, {21}, {3, 4, 15}} {
+	// Under the race detector with coverage (testsize) three of the seven
+	// slice sizes are run: the article's, one smaller that does not line
+	// up with it and one of several articles. The loss of article 8 alone
+	// is left to the run that loses 3, 4 and 15. A slice inside an
+	// article, one that is an article and one across several are still
+	// there, with nothing lost, the last article lost, and two lost side
+	// by side. The sizes stay, since what is read back is counted in
+	// bytes; the data is decoded as BulkEngineWith says.
+	sliceSizes := []int64{article, 2 * article, article / 2, 4096, 7_000, 12_344, 64_000}
+	losses := [][]int{nil, {8}, {21}, {3, 4, 15}}
+
+	if testsize.Reduced() {
+		sliceSizes, losses = []int64{article, 4096, 64_000}, [][]int{nil, {21}, {3, 4, 15}}
+	}
+
+	for _, sliceSize := range sliceSizes {
+		for _, lost := range losses {
 			t.Run(fmt.Sprintf("slices of %d/lost %v", sliceSize, lost), func(t *testing.T) {
 				set := par2test.New(int(sliceSize), []par2test.File{{Name: "movie.mkv", Data: data}})
 
@@ -311,7 +329,7 @@ func TestSinglePassSliceSizes(t *testing.T) {
 
 				srv := usenet.NewTestServer(t)
 				job := srv.Post(t, files, article, drop)
-				e := srv.EngineWith(t, 6, fast.HashWhileWriting)
+				e := srv.BulkEngineWith(t, 6, fast.HashWhileWriting)
 
 				if _, err := e.Download(context.Background(), job, nil); err != nil {
 					t.Fatal(err)
@@ -339,7 +357,7 @@ func TestSinglePassSliceSizes(t *testing.T) {
 				// hashing: the file is repaired.
 				srv = usenet.NewTestServer(t)
 				job = srv.Post(t, files, article, drop)
-				e = srv.EngineWith(t, 6, fast.HashWhileWriting)
+				e = srv.BulkEngineWith(t, 6, fast.HashWhileWriting)
 
 				res, err := e.Download(context.Background(), job, nil)
 				if err != nil {

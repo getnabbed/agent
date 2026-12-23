@@ -16,9 +16,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	upstream "github.com/nwaples/rardecode/v2"
+
+	"github.com/getnabbed/agent/internal/testsize"
 )
 
 // The tests in the fast_*_test.go files compare three decoders on the
@@ -300,17 +303,65 @@ func run(im impl, open func() (*archive, error), mode readMode, limit int64, kee
 	return walk(a, mode, limit, keep)
 }
 
+// sameCalls counts the calls of sampled, apart for each number of
+// decoders compared: each list of decoders takes its own turns, whatever
+// is compared in between.
+var sameCalls [8]atomic.Int64
+
+// sampled returns the decoders and the ways of reading that one comparison
+// uses: all of them, unless the race detector and coverage are both on
+// (testsize).
+//
+// Every test here decodes on one goroutine, so the race detector has
+// nothing to find in it; what it does is make coverage, which counts
+// every block of this package's decoding loops, cost a synchronised atomic
+// for each count. Decoding every archive with every decoder, read both
+// ways, took five minutes for the suite there. So there a comparison is
+// the first decoder of the list, which is the reference, against one of
+// the others, read one way; each call takes the next pairing, so the
+// decoders and the ways of reading all take part, each with a share of
+// the archives. Two decoders are both kept. Which archive meets which
+// pairing follows from the order of the calls and is the same in every
+// run: this is a sample, not the proof. The proof is a plain run, or one
+// under the race detector alone, which compare everything every time.
+func sampled(impls []impl, modes []readMode) ([]impl, []readMode) {
+	if !testsize.Reduced() {
+		return impls, modes
+	}
+
+	k := int(sameCalls[min(len(impls), len(sameCalls)-1)].Add(1) - 1)
+	mode := modes[k%len(modes)]
+
+	if others := impls[1:]; len(others) > 1 {
+		impls = []impl{impls[0], others[k/len(modes)%len(others)]}
+	}
+
+	return impls, []readMode{mode}
+}
+
 // same fails the test unless every implementation gives the same trace
-// when read the same way. It returns the trace of the first, read by
-// WriteTo.
+// when read the same way, for the implementations and the ways of
+// reading that sampled keeps. It returns the trace of the first, read
+// the last way.
 func same(t *testing.T, impls []impl, open func(im impl) (*archive, error), limit int64, modes ...readMode) trace {
 	t.Helper()
-
-	var out trace
 
 	if len(modes) == 0 {
 		modes = []readMode{byRead, byWriteTo}
 	}
+
+	impls, modes = sampled(impls, modes)
+
+	return compare(t, impls, open, limit, modes...)
+}
+
+// compare fails the test unless every implementation gives the same
+// trace when read in each of the given ways. It returns the trace of the
+// first, read the last way.
+func compare(t *testing.T, impls []impl, open func(im impl) (*archive, error), limit int64, modes ...readMode) trace {
+	t.Helper()
+
+	var out trace
 
 	for _, mode := range modes {
 		var (
