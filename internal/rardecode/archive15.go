@@ -166,7 +166,16 @@ func decodeName(buf []byte) string {
 	flags := encName.byte()
 	flagBits := 8
 	var wchars []uint16 // decoded characters are UTF-16
-	for len(wchars) < len(name) && len(encName) > 0 {
+	// Upstream stops at as many characters as the plain name has bytes.
+	// The Unicode name can be the longer one: rar adds a marker to a
+	// name it could not convert (see names.go), and upstream then loses
+	// the last character, "a\ufffe\ue0c3\ue0a9.mk" for a .mkv. unrar
+	// lists such a name whole, so the encoded name is read to its end.
+	limit := len(name)
+	if !upstreamNames {
+		limit = len(buf)
+	}
+	for len(wchars) < limit && len(encName) > 0 {
 		if flagBits == 0 {
 			flags = encName.byte()
 			flagBits = 8
@@ -186,7 +195,7 @@ func decodeName(buf []byte) string {
 			wchars = append(wchars, encName.uint16())
 		case 3:
 			n := encName.byte()
-			b := name[len(wchars):]
+			b := name[min(len(wchars), len(name)):]
 			if l := int(n&0x7f) + 2; l < len(b) {
 				b = b[:l]
 			}
@@ -322,6 +331,7 @@ func (a *archive15) parseFileHeader(h *blockHeader15) (*fileBlockHeader, error) 
 	} else {
 		f.Name = decodeName(name)
 	}
+	f.Name = restoreName(f.Name)
 	// Rar 4.x uses '\' as file separator
 	f.Name = strings.Replace(f.Name, "\\", "/", -1)
 

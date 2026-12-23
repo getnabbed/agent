@@ -4,8 +4,9 @@
 // its handling of filters, in its file system and in its readers. Its
 // exported names are upstream's. An archive upstream reads gives the same
 // bytes here, with the one exception below. The archives upstream refuses
-// that are read here are listed below, and so is what the file system and
-// the readers do that upstream's do not.
+// that are read here are listed below, and so are the one kind of file
+// name that is returned differently and what the file system and the
+// readers do that upstream's do not.
 //
 // The differences from upstream in how packed data is decoded, which
 // change the speed and nothing else:
@@ -45,6 +46,12 @@
 // over the hash, so it checks nothing; here ErrBadFileChecksum is
 // returned at the end of the file (parseFileHashRecord, blake2sp.go).
 //
+// Names differ from upstream's in one case: a name that rar on Unix
+// could not convert to Unicode, because it ran without a UTF-8 locale,
+// is stored with its bytes as private use characters. Upstream returns
+// it so, and in a RAR 4 header without its last character; here the
+// bytes are put back when they are UTF-8, as unrar does (names.go).
+//
 // The differences in the file system OpenFS returns and in the files it
 // opens (fs.go, reader.go), where upstream does not keep to what io/fs
 // and io ask:
@@ -69,10 +76,10 @@
 //     the same ones again when n <= 0, and never io.EOF, so reading a
 //     directory until io.EOF does not end (dirFile.ReadDir).
 //
-// Files named fast_*.go, blake2sp.go, fs_test.go and this file are new;
-// the rest is upstream's with the changes above. Three package variables
-// let the tests compare with the upstream module on the same input:
-// fastDecode turns the new loops off, upstreamFilterPositions places
-// filters as upstream does, faults included, and upstreamSkipsHash passes
-// over the BLAKE2sp hash.
+// Files named fast_*.go, blake2sp.go, names.go, fs_test.go and this file
+// are new; the rest is upstream's with the changes above. Four package
+// variables let the tests compare with the upstream module on the same
+// input: fastDecode turns the new loops off, upstreamFilterPositions
+// places filters as upstream does, faults included, upstreamSkipsHash
+// passes over the BLAKE2sp hash, and upstreamNames leaves names as stored.
 package rardecode

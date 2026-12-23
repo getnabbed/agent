@@ -491,7 +491,7 @@ func (a *archive50) parseFileHeader(h *blockHeader50) (*fileBlockHeader, error) 
 	if h.data.len() < nlen {
 		return nil, ErrCorruptFileHeader
 	}
-	f.Name = string(h.data.bytes(nlen))
+	f.Name = restoreName(string(h.data.bytes(nlen)))
 
 	// parse optional extra records
 	for _, e := range h.extra {

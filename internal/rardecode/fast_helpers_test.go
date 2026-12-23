@@ -51,8 +51,8 @@ type impl struct {
 	name string
 	// fast is the value of fastDecode while it runs; upstream ignores it.
 	fast bool
-	// asUpstream is the value of upstreamFilterPositions and of
-	// upstreamSkipsHash while it runs.
+	// asUpstream is the value of upstreamFilterPositions, of
+	// upstreamSkipsHash and of upstreamNames while it runs.
 	asUpstream bool
 	open       func(name, pass string) (*archive, error)
 	read       func(data []byte, pass string, maxDict int64) (*archive, error)
@@ -329,13 +329,15 @@ func walk(a *archive, mode readMode, limit int64, keep func(name string, data []
 	}
 }
 
-// run decodes with one implementation, with fastDecode,
-// upstreamFilterPositions and upstreamSkipsHash set as it asks.
+// run decodes with one implementation, with fastDecode and the three
+// variables that make the package do as upstream does set as it asks.
 func run(im impl, open func() (*archive, error), mode readMode, limit int64, keep func(string, []byte)) trace {
-	old, oldPositions, oldHash := fastDecode, upstreamFilterPositions, upstreamSkipsHash
-	fastDecode, upstreamFilterPositions, upstreamSkipsHash = im.fast, im.asUpstream, im.asUpstream
+	old, oldPositions, oldHash, oldNames := fastDecode, upstreamFilterPositions, upstreamSkipsHash, upstreamNames
+	fastDecode, upstreamFilterPositions, upstreamSkipsHash, upstreamNames = im.fast, im.asUpstream, im.asUpstream, im.asUpstream
 
-	defer func() { fastDecode, upstreamFilterPositions, upstreamSkipsHash = old, oldPositions, oldHash }()
+	defer func() {
+		fastDecode, upstreamFilterPositions, upstreamSkipsHash, upstreamNames = old, oldPositions, oldHash, oldNames
+	}()
 
 	a, err := open()
 	if err != nil {
