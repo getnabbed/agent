@@ -461,6 +461,8 @@ func payload(kind string, size int, seed uint64) []byte {
 		return runBytes(rng, size)
 	case "mixed":
 		return mixedBytes(rng, size)
+	case "tiles":
+		return tileBytes(rng, size)
 	}
 
 	panic("unknown payload kind " + kind)
@@ -533,6 +535,26 @@ func tableBytes(rng *rand.Rand, size int) []byte {
 	}
 
 	return out
+}
+
+// tileBytes is one tile over and over: 64 KiB of tables and sound in
+// pieces of 2 KiB. rar sets a filter for every piece or so, and the
+// repeats cost it next to nothing, so a small archive has a great many
+// filters.
+func tileBytes(rng *rand.Rand, size int) []byte {
+	const piece = 2 << 10
+
+	tile := make([]byte, 0, 64<<10)
+
+	for i := 0; len(tile) < cap(tile); i++ {
+		if i%2 == 0 {
+			tile = append(tile, tableBytes(rng, piece)...)
+		} else {
+			tile = append(tile, wavBytes(rng, piece+44)[44:]...)
+		}
+	}
+
+	return bytes.Repeat(tile, size/len(tile)+1)[:size]
 }
 
 // rgbBytes is a 24-bit picture as a BMP file holds it: a smooth gradient

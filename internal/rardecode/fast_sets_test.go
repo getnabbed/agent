@@ -327,6 +327,10 @@ var setCases = []setCase{
 	// for a block in the next, after a window without filters. rar 3.00
 	// to 4.11 name a filter that far before the 32 KiB it is for; upstream
 	// runs it a window early and the checksum fails.
+	// More filters in one window than upstream will queue: 36 MiB that
+	// change kind every 2 KiB, with a dictionary that holds all of it.
+	{name: "r5-many-filters", files: one("tiles", 36<<20), args: []string{"-m3", "-md64m"}, fixture: true,
+		upstream: "rardecode: too many filters"},
 	{name: "r4-filter-window-ahead", files: one("runs+table@262200", 290000), args: []string{"-m3", "-md64"}, rar4: true,
 		program: "rar393", fixture: true, upstream: "rardecode: bad file checksum"},
 

@@ -27,6 +27,11 @@ filters as upstream does (`upstreamFilterPositions`), and requires this
 package as shipped to read the set. `filter_queue_test.go` has the same
 two faults without an archive.
 
+`r5-many-filters` (rar 7.00, `-md64m`) is a fourth: 36 MiB that change
+kind every 2 KiB, so that one window has more filters than upstream will
+queue, and upstream ends with `rardecode: too many filters`. The file is
+one tile of 64 KiB over and over, which is why 125 KB hold it.
+
 The sets are written by `TestGenerated`, which also builds larger sets
 that are not committed. Input files are made from seeds (`payload` in
 `fast_helpers_test.go`), so none are committed. To rebuild the fixtures
