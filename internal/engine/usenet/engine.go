@@ -489,6 +489,15 @@ type download struct {
 	// behind wakes writeBehind; nil where the system cannot write behind.
 	behind chan struct{}
 
+	// probeLost lists the probed articles no provider had, as file and
+	// article index, and blocks counts the PAR2 slices missing articles
+	// have damaged; nil when that cannot be told. See blockTally.
+	probeLost [][2]int
+	blocks    *blockTally
+	// blocksGrew is set when a written article added to the count, for
+	// the scheduler to look at it again.
+	blocksGrew atomic.Bool
+
 	hasher *par2.Hasher
 	feeds  []*par2.FileHasher
 	// partLen is the length of each hashed file's first article.
@@ -702,6 +711,32 @@ func (d *download) beyondRepair(missing, missingBytes, checked int64) error {
 		missing, checked, humanBytes(missingBytes), humanBytes(d.recovery))
 }
 
+// beyondRepairBlocks returns a failure once the articles missing from
+// every provider have damaged more PAR2 slices than the release's PAR2
+// files can hold recovery slices. Repair restores whole slices, so such a
+// release cannot be repaired however few bytes it lacks: with slices of
+// two articles every lost article costs a slice twice its size, and with
+// slices that do not line up with the articles it costs two.
+//
+// It is the same stop as beyondRepair, counted in what repair counts in,
+// and as careful: blockTally counts a slice only where it is certain that
+// verification will find it damaged, and counts as recovery data whatever
+// could be. It returns nil when the probe read no recovery set, and
+// wherever beyondRepair would not judge either.
+func (d *download) beyondRepairBlocks(missing, checked int64) error {
+	lost, recovery, beyond := d.blocks.beyond()
+	if !beyond {
+		return nil
+	}
+
+	d.e.log.Info("usenet release cannot be repaired; stopping early",
+		"missing_articles", missing, "damaged_blocks", lost, "recovery_blocks", recovery, "checked", checked)
+
+	return engine.Fail(pb.FailureClass_FAILURE_CLASS_INCOMPLETE, false,
+		"%d of the %d articles checked are missing and have damaged %d PAR2 blocks, more than the %d recovery blocks the release's PAR2 files can hold",
+		missing, checked, lost, recovery)
+}
+
 // recoveryCapacity returns the most data PAR2 repair could restore for
 // nzb, and whether that figure can be trusted.
 //
@@ -810,6 +845,10 @@ func (d *download) write(part *Part, it workItem) error {
 			part.retain()
 			fh.WroteOwned(off, part.Data, part.Release)
 		}
+	}
+
+	if d.blocks.wrote(it.file, it.seg, off, int64(len(part.Data)), part.FileSize, it.segment.Bytes) {
+		d.blocksGrew.Store(true)
 	}
 
 	d.ckpt.markDone(it.file, it.seg, part.FileSize)

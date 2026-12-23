@@ -134,10 +134,10 @@ func (d *download) spansOf(i int) []span {
 	return out
 }
 
-// gap records that no provider has the article with the given number of
-// file i, of the given encoded size. The file's hashing stops there: verification reads the file from
-// that point.
-func (d *download) gap(i, number int, bytes int64) {
+// gap records that no provider has article seg of file i, which has the
+// given number and encoded size. The file's hashing stops there:
+// verification reads the file from that point.
+func (d *download) gap(i, seg, number int, bytes int64) {
 	if d.probing.Load() {
 		d.spansMu.Lock()
 		if d.gaps == nil {
@@ -146,8 +146,11 @@ func (d *download) gap(i, number int, bytes int64) {
 
 		g := d.gaps[i]
 		d.gaps[i] = span{seg: g.seg + 1, n: g.n + bytes}
+		d.probeLost = append(d.probeLost, [2]int{i, seg})
 		d.spansMu.Unlock()
 	}
+
+	d.blocks.missing(i, seg)
 
 	if d.feeds == nil {
 		return
@@ -202,10 +205,26 @@ func (d *download) single(ctx context.Context, fatal context.CancelCauseFunc, in
 
 	if len(round) > 0 {
 		p.refuse("a volume's headers reach past %d rounds of articles", probeRounds)
+
+		// What the last round asked for was never fetched: it is left to
+		// the rest of the download.
+		for _, it := range round {
+			delete(p.asked, [2]int{it.file, it.seg})
+		}
 	}
 
-	sliceSize := p.sliceSize()
+	set, only := p.recoverySet()
+
+	var sliceSize int64
+	if set != nil {
+		sliceSize = set.SliceSize
+	}
+
 	put := p.deferVolumes(sliceSize)
+
+	if only {
+		p.startTally(set)
+	}
 
 	p.startDirect()
 	p.startHasher(sliceSize)
@@ -439,33 +458,70 @@ func (p *probe) covering(i int, need *rarmap.NeedError, partLen int64) ([]workIt
 	return more, len(more) > 0
 }
 
-// sliceSize returns the slice size of the release's recovery set from the
-// first PAR2 index that reads, or 0.
-func (p *probe) sliceSize() int64 {
+// recoverySet returns the release's recovery set as the first PAR2 index
+// that reads describes it, or nil. It reports whether that is the one set
+// verification will go by: every PAR2 index of the release was read whole
+// and describes the same set.
+func (p *probe) recoverySet() (set *par2.Set, only bool) {
+	only = true
+
 	for _, i := range p.included {
-		if p.files[i].class != classIndex || !p.complete(i) {
+		name := p.d.nzb.Files[i].Name
+
+		if p.files[i].class != classIndex {
+			// A file named as an index that could not be told to be one
+			// may hold another set.
+			if p.files[i].class != classVolume && strings.EqualFold(path.Ext(name), ".par2") {
+				only = false
+			}
+
 			continue
 		}
 
-		f, err := p.d.data.Open(p.d.nzb.Files[i].Name)
-		if err != nil {
+		s := p.readIndex(i)
+		if s == nil {
+			only = false
 			continue
 		}
 
-		parser := par2.NewParser()
-		err = parser.Read(io.LimitReader(f, maxIndexBytes))
-		_ = f.Close()
-
-		if err != nil {
-			continue
+		if set == nil {
+			set = s
 		}
 
-		if set, err := parser.Set(); err == nil {
-			return set.SliceSize
+		if s.ID != set.ID || s.SliceSize != set.SliceSize {
+			only = false
 		}
 	}
 
-	return 0
+	return set, only && set != nil
+}
+
+// readIndex parses PAR2 index i, or returns nil when not every article of
+// it is on disk or it does not describe a set.
+func (p *probe) readIndex(i int) *par2.Set {
+	if !p.complete(i) {
+		return nil
+	}
+
+	f, err := p.d.data.Open(p.d.nzb.Files[i].Name)
+	if err != nil {
+		return nil
+	}
+
+	parser := par2.NewParser()
+	err = parser.Read(io.LimitReader(f, maxIndexBytes))
+	_ = f.Close()
+
+	if err != nil {
+		return nil
+	}
+
+	set, err := parser.Set()
+	if err != nil {
+		return nil
+	}
+
+	return set
 }
 
 // complete reports whether every article of file i is on disk.

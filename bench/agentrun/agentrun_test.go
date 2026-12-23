@@ -37,10 +37,31 @@ func TestPipelineOnGeneratedReleases(t *testing.T) {
 		kind gen.Kind
 		// stages are stage names the report must list.
 		stages []string
+		// plain posts the payload with no RAR set around it; slice, if
+		// set, is the PAR2 block size, and recovery the redundancy.
+		plain    bool
+		slice    int64
+		recovery int
 	}{
-		{"clean", gen.KindClean, []string{"download", "verify", "extract", "place"}},
-		{"repair", gen.KindRepair, []string{"download", "verify", "repair_fetch", "repair", "extract", "place"}},
-		{"obfuscated", gen.KindObfuscated, []string{"download", "verify", "extract", "place"}},
+		{name: "clean", kind: gen.KindClean, stages: []string{"download", "verify", "extract", "place"}},
+		{name: "repair", kind: gen.KindRepair, stages: []string{"download", "verify", "repair_fetch", "repair", "extract", "place"}},
+		{name: "obfuscated", kind: gen.KindObfuscated, stages: []string{"download", "verify", "extract", "place"}},
+		{name: "plain", kind: gen.KindClean, stages: []string{"download", "verify", "place"}, plain: true},
+		// Blocks that are no multiple of the article size: every withheld
+		// article damages two.
+		{
+			name: "plain-repair", kind: gen.KindRepair, stages: []string{"download", "verify", "repair_fetch", "repair", "place"},
+			plain: true, slice: 100_000, recovery: 40,
+		},
+		// Blocks of two articles and of half an article.
+		{
+			name: "repair-two", kind: gen.KindRepair, stages: []string{"download", "verify", "repair_fetch", "repair", "extract", "place"},
+			slice: 128 << 10, recovery: 40,
+		},
+		{
+			name: "plain-repair-half", kind: gen.KindRepair, stages: []string{"download", "verify", "repair_fetch", "repair", "place"},
+			plain: true, slice: 32 << 10, recovery: 20,
+		},
 	}
 
 	manifests := map[string]*gen.Manifest{}
@@ -49,9 +70,24 @@ func TestPipelineOnGeneratedReleases(t *testing.T) {
 		m, err := gen.Generate(context.Background(), gen.Options{
 			Out: root, Name: c.name, Kind: c.kind, Size: 3<<20 + 12345, Seed: uint64(i) + 1,
 			VolumeBytes: 1 << 20, ArticleBytes: 64 << 10, Log: quiet,
+			Plain: c.plain, SliceBytes: c.slice, RecoveryPercent: c.recovery,
 		})
 		if err != nil {
 			t.Fatalf("generate %s: %v", c.name, err)
+		}
+
+		if c.slice != 0 && m.SliceBytes != c.slice {
+			t.Fatalf("got %s made with blocks of %d bytes, want %d", c.name, m.SliceBytes, c.slice)
+		}
+
+		if c.kind == gen.KindRepair && m.Posted.Dropped < 1 {
+			t.Fatalf("got %s with no article withheld, want a release to repair", c.name)
+		}
+
+		for posted := range m.Names {
+			if c.plain && filepath.Ext(posted) == ".rar" {
+				t.Fatalf("got %s posted in a plain release, want no RAR set", posted)
+			}
 		}
 
 		manifests[c.name] = m

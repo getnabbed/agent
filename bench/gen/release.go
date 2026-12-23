@@ -67,6 +67,15 @@ type Options struct {
 	ObfuscatePAR2 bool
 	// EscapeLeadingDot selects "=n" over NNTP dot-stuffing.
 	EscapeLeadingDot bool
+	// Plain posts the payload as the one file it is, with no RAR set
+	// around it: only the PAR2 set is made.
+	Plain bool
+	// SliceBytes is the PAR2 block size. Default: the article size, as
+	// posters usually choose it, or the multiple of it that keeps the set
+	// within the format's limit. Posts are also made with blocks of two
+	// articles, of half an article, and of sizes that are no multiple of
+	// the article size either way, where a lost article damages two.
+	SliceBytes int64
 	// KeepWork keeps the RAR and PAR2 files in Out/Name/work.
 	KeepWork bool
 	// Force replaces an existing release directory.
@@ -213,12 +222,22 @@ func Generate(ctx context.Context, o Options) (*Manifest, error) {
 
 	start = time.Now()
 
-	rars, err := makeRAR(ctx, o, work, payload)
-	if err != nil {
-		return nil, err
-	}
+	var rars []string
 
-	o.Log.Info("rar set made", "volumes", len(rars), "took", time.Since(start).Round(time.Millisecond))
+	if o.Plain {
+		// The file is posted as it is: PAR2 and the poster read it from
+		// the work directory under its own name.
+		rars = []string{filepath.Join(work, filepath.Base(payload))}
+		if err := linkOrCopy(payload, rars[0]); err != nil {
+			return nil, fmt.Errorf("stage payload: %w", err)
+		}
+	} else {
+		if rars, err = makeRAR(ctx, o, work, payload); err != nil {
+			return nil, err
+		}
+
+		o.Log.Info("rar set made", "volumes", len(rars), "took", time.Since(start).Round(time.Millisecond))
+	}
 
 	start = time.Now()
 
@@ -318,6 +337,33 @@ func writePayload(path string, size int64, seed uint64) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// linkOrCopy makes to the same file as from, or a copy of it where the
+// file system cannot link.
+func linkOrCopy(from, to string) error {
+	if err := os.Link(from, to); err == nil {
+		return nil
+	}
+
+	in, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = in.Close() }()
+
+	out, err := os.Create(to)
+	if err != nil {
+		return err
+	}
+
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+
+	return out.Close()
+}
+
 // writeSums writes sums in sha256sum's format, names relative to
 // expected/.
 func writeSums(path string, sums map[string]string) error {
@@ -385,6 +431,13 @@ func makePAR2(ctx context.Context, o Options, m *Manifest, work string, rars []s
 	slice := int64(o.ArticleBytes+3) / 4 * 4
 	for mult := int64(2); total/slice+int64(len(rars)) > maxSlices; mult++ {
 		slice = int64(o.ArticleBytes+3) / 4 * 4 * mult
+	}
+
+	if o.SliceBytes > 0 {
+		slice = (o.SliceBytes + 3) / 4 * 4
+		if total/slice+int64(len(rars)) > maxSlices {
+			return nil, fmt.Errorf("blocks of %d bytes make more than the %d a PAR2 set may have", slice, maxSlices)
+		}
 	}
 
 	m.SliceBytes = slice
@@ -476,12 +529,18 @@ func plan(o Options, m *Manifest, rars, pars []string) ([]PostFile, error) {
 		total += parts[i]
 	}
 
-	// Each withheld article damages at most one block, since blocks are
-	// whole multiples of the article size from the start of each file.
-	// Stay within half the recovery blocks so repair always has enough.
+	// Each withheld article damages at most one block when blocks are
+	// whole multiples of the article size from the start of each file,
+	// and otherwise every block it reaches into. Stay within half the
+	// recovery blocks so repair always has enough.
+	per := 1
+	if a := int64(o.ArticleBytes); m.SliceBytes%a != 0 {
+		per = int((a+m.SliceBytes-1)/m.SliceBytes) + 1
+	}
+
 	drops := max(int(float64(total)*o.DropPercent/100+0.5), 1)
-	if drops > m.RecoveryBlocks/2 {
-		drops = m.RecoveryBlocks / 2
+	if drops > m.RecoveryBlocks/2/per {
+		drops = m.RecoveryBlocks / 2 / per
 	}
 
 	if drops < 1 {

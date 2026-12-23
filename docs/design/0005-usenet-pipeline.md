@@ -38,6 +38,40 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
      hide recovery data, so then every article is still fetched. Fetches
      of recovery volumes for repair never stop early; the assembler
      decides whether repair can still work.
+
+     Repair restores whole slices, not bytes, so a release can be beyond
+     repair while it lacks far fewer bytes than its PAR2 files hold: with
+     slices of two articles each lost article costs a slice twice its
+     size, and with slices that do not line up with the articles it costs
+     two. The download therefore also counts damaged slices against
+     recovery slices (`blockTally`), and stops the same way once the first
+     outnumber the second. Both figures err on the side of going on:
+
+     - A slice counts only when a run of missing articles is known to
+       reach into it: from the end of the written article before the run
+       to the start of the written article after it, or to the file's
+       ends. Where a missing article would have been is never guessed
+       from its number.
+     - A file counts only when it is a file of the recovery set the
+       probe read: by its size and the MD5 of its first 16 KiB, or by its
+       name when its first article is missing. A set file that two NZB
+       files claim is left out, and so is a file whose written articles
+       are not in the order of their numbers or do not fit its size.
+     - The recovery slices are counted from the size of the PAR2 files:
+       a recovery slice cannot take less room than its size and its
+       68 byte header, so `bytes / (slice size + 68)` per file is never
+       too few. The NZB gives the encoded size, which is larger still;
+       if the articles written so far held more than the NZB said,
+       nothing is concluded.
+     - Nothing is counted when the release has more than one recovery
+       set or an index that does not read whole, when the byte rule
+       above does not apply, or on a resumed download.
+
+     What both rules assume is that an article's bytes are found in no
+     other article of the release. On a release with 8% recovery data in
+     slices of 1,000,000 bytes and articles of 716,800, the byte rule
+     stops once a little over 8% of the articles are gone and this one
+     at about 3.5%.
 2. **Verify and rename (done).** The PAR2 index is downloaded with the
    data; recovery volumes are deferred. Each protected file is matched by
    size and the MD5 of its first 16 KiB, so obfuscated names are found and
@@ -262,6 +296,25 @@ of the bytes its own slice checksums describe. Verification without the
 download's hashing (a resume, a repaired file, `NABBED_USENET_WRITE_ONCE=0`)
 still computes both. The RAR checksum of each file written once is an
 end-to-end check that does not depend on any of this.
+
+*Slices are whatever the poster chose.* Nothing above depends on how a
+slice relates to an article. Slices of one article are common, and so are
+slices of two articles, of half an article, and of sizes that are no
+multiple either way, where every lost article damages the two slices it
+reaches into. An article is cut at slice boundaries wherever they fall,
+and a slice is hashed once the articles that make it up are all there, in
+whatever order they came. Tests run a file through the download with
+slices of 1, 2, 1/2, 0.41, 0.7, 1.23 and 6.4 articles, with articles lost
+in the middle and at the end, and require the same damaged slices as a
+verification that reads everything, and exactly those slices and the
+file's last one read back (`TestSinglePassSliceSizes`).
+
+*One file posted as it is* — no RAR set, only PAR2 — takes this path and
+no other: its articles are written to their places in the one file,
+which is hashed by slice on every core while it downloads, verified
+without being read, and renamed into the library. Nothing is copied and
+nothing is read twice. On the rig (1 GiB, 20 connections) it took 2.1 s
+when the file was hashed in file order by one core, and takes 0.6 to 0.75 s.
 
 **Writing behind.** On Linux the download asks the kernel to start
 writing a file out every 8 MiB written to it (`sync_file_range`, without
