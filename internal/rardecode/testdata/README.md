@@ -9,12 +9,23 @@ the RAR 5 filters (x86, ARM, delta), the RAR 4 filters that run in its
 virtual machine (x86, Itanium, delta, RGB, audio) and its PPM text model.
 
 `TestFixtures` (`fast_sets_test.go`) decodes each of them, and the sets
-of `internal/postproc/rarmap/testdata/sets`, three ways: with upstream
+of `internal/postproc/rarmap/testdata/sets`, with upstream
 `github.com/nwaples/rardecode/v2`, with this package, and with this
-package's fast loops turned off. All three must agree with each other,
-with `want.json`, and with `unrar x` where unrar is installed. It needs no
+package's fast loops turned off. All must agree with each other, with
+`want.json`, and with `unrar x` where unrar is installed. It needs no
 rar program. `TestDamaged`, `TestVersion7`, `TestBrokenVolumes`,
 `TestSkippedEntries` and `FuzzDecode` start from the same sets.
+
+Three sets are ones that upstream fails on and unrar reads, because of
+two faults in where upstream runs a filter (`doc.go` describes them):
+`r5-filter-across-window` (rar 7.00, solid) and `r4-filter-across-window`
+(rar 6.24, RAR 4 format, solid, volumes) for the first,
+`r4-filter-window-ahead` (rar 3.93) for the second. Their `want.json`
+has `upstream`, the error upstream ends with. For these the test
+requires that error of upstream, and of this package when it places
+filters as upstream does (`upstreamFilterPositions`), and requires this
+package as shipped to read the set. `filter_queue_test.go` has the same
+two faults without an archive.
 
 The sets are written by `TestGenerated`, which also builds larger sets
 that are not committed. Input files are made from seeds (`payload` in
@@ -32,10 +43,19 @@ run `./gen.sh`, which needs:
 rar is shareware and only makes the fixtures; nothing of it is in the
 repository or the agent.
 
+`./gen.sh` writes every set again, and none comes out as it was: an
+archive holds the time its files were made. To add or replace some,
+name them: `./gen.sh -run 'TestGenerated/(r5-filter-across-window)$'`.
+
 Without `-update-fixtures` the same command only builds and checks the
 sets, large ones included, and skips what it has no rar program for:
 
     RARMAP_RAR_DIR=/path/to/old/rars go test ./internal/rardecode/ -run TestGenerated
+
+`TestCorpus` (`corpus_test.go`) decodes sets made outside the tests, any
+number of them, and is how the faults above were found: a directory of
+sets in this layout that unrar tests without complaint, named by
+`RARDECODE_CORPUS`.
 
 No rar program at hand writes the RAR 7 packing (it needs a dictionary of
 more than 4 GiB), so there is no genuine set of it. `TestVersion7`

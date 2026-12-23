@@ -21,10 +21,17 @@ import (
 	upstream "github.com/nwaples/rardecode/v2"
 )
 
-// The tests in the fast_*_test.go files compare three decoders on the
-// same archives: the upstream module, this package with its fast loops
-// on, and this package with them off. They must agree on every entry's
+// The tests in the fast_*_test.go files compare decoders on the same
+// archives: the upstream module, this package with its fast loops on,
+// and this package with them off. They must agree on every entry's
 // name, every byte of output and the text of every error.
+//
+// This package places filters differently from upstream where upstream
+// is at fault (upstreamFilterPositions), so it runs twice more, placing
+// them as upstream does. Those two must agree with upstream on any
+// input at all, which is what proves the fast loops. The two that run as
+// the package is shipped must agree with each other on any input, and
+// with upstream on every archive that does not meet upstream's faults.
 
 // archive is what the tests need of either package's reader.
 type archive struct {
@@ -39,8 +46,10 @@ type impl struct {
 	name string
 	// fast is the value of fastDecode while it runs; upstream ignores it.
 	fast bool
-	open func(name, pass string) (*archive, error)
-	read func(data []byte, pass string, maxDict int64) (*archive, error)
+	// asUpstream is the value of upstreamFilterPositions while it runs.
+	asUpstream bool
+	open       func(name, pass string) (*archive, error)
+	read       func(data []byte, pass string, maxDict int64) (*archive, error)
 }
 
 func forkOptions(pass string, maxDict int64) []Option {
@@ -104,10 +113,11 @@ func upstreamArchive(r *upstream.Reader, closer func()) *archive {
 // readerOnly hides WriteTo, so that a copy goes through Read.
 type readerOnly struct{ io.Reader }
 
-func forkImpl(name string, fast bool) impl {
+func forkImpl(name string, fast, asUpstream bool) impl {
 	return impl{
-		name: name,
-		fast: fast,
+		name:       name,
+		fast:       fast,
+		asUpstream: asUpstream,
 		open: func(name, pass string) (*archive, error) {
 			rc, err := OpenReader(name, forkOptions(pass, 0)...)
 			if err != nil {
@@ -148,9 +158,17 @@ var (
 			return upstreamArchive(r, func() {}), nil
 		},
 	}
-	implFast = forkImpl("fast", true)
-	implSlow = forkImpl("slow", false)
-	allImpls = []impl{implUpstream, implFast, implSlow}
+	implFast   = forkImpl("fast", true, false)
+	implSlow   = forkImpl("slow", false, false)
+	implFastUp = forkImpl("fast, filters placed as upstream", true, true)
+	implSlowUp = forkImpl("slow, filters placed as upstream", false, true)
+
+	// upstreamImpls agree on any input.
+	upstreamImpls = []impl{implUpstream, implFastUp, implSlowUp}
+	// ownImpls are the package as shipped; they agree on any input.
+	ownImpls = []impl{implFast, implSlow}
+	// allImpls agree on input that does not meet upstream's faults.
+	allImpls = []impl{implUpstream, implFastUp, implSlowUp, implFast, implSlow}
 )
 
 // readMode is how an entry's bytes are taken from the reader.
@@ -197,6 +215,27 @@ func (t trace) String() string {
 	fmt.Fprintf(&b, "  end: %q", t.Err)
 
 	return b.String()
+}
+
+// failed tells whether anything went wrong in the walk.
+func (t trace) failed() bool {
+	for _, e := range t.Entries {
+		if e.Err != "" {
+			return true
+		}
+	}
+
+	return t.Err != ""
+}
+
+// failsWith tells whether the walk ended in the given error, on an
+// entry or between entries.
+func (t trace) failsWith(text string) bool {
+	if n := len(t.Entries); n > 0 && t.Entries[n-1].Err == text {
+		return true
+	}
+
+	return t.Err == text
 }
 
 var errOutputLimit = errors.New("test: output limit reached")
@@ -283,12 +322,13 @@ func walk(a *archive, mode readMode, limit int64, keep func(name string, data []
 	}
 }
 
-// run decodes with one implementation, with fastDecode set as it asks.
+// run decodes with one implementation, with fastDecode and
+// upstreamFilterPositions set as it asks.
 func run(im impl, open func() (*archive, error), mode readMode, limit int64, keep func(string, []byte)) trace {
-	old := fastDecode
-	fastDecode = im.fast
+	old, oldPositions := fastDecode, upstreamFilterPositions
+	fastDecode, upstreamFilterPositions = im.fast, im.asUpstream
 
-	defer func() { fastDecode = old }()
+	defer func() { fastDecode, upstreamFilterPositions = old, oldPositions }()
 
 	a, err := open()
 	if err != nil {
@@ -382,6 +422,18 @@ func password(args string) string {
 // arguments. The kinds are made to pack: each gives the compressor, and
 // so the decoder, something different to do.
 func payload(kind string, size int, seed uint64) []byte {
+	// "runs+wav@4000" is runs for 4000 bytes and a WAV file after them.
+	if first, rest, ok := strings.Cut(kind, "+"); ok {
+		second, at, _ := strings.Cut(rest, "@")
+
+		n, err := strconv.Atoi(at)
+		if err != nil || n > size {
+			panic("bad payload kind " + kind)
+		}
+
+		return append(payload(first, n, seed), payload(second, size-n, seed+1)...)
+	}
+
 	rng := rand.New(rand.NewPCG(seed, uint64(len(kind))))
 
 	switch kind {

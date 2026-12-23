@@ -1,0 +1,8 @@
+{
+  "program": "rar393",
+  "args": "-m3 -md64",
+  "files": {
+    "movie.mkv": "5bbd4721e2fafa65ed1e042d862f5b01b1ed99643d27bad8349a4d32ef6b50de"
+  },
+  "upstream": "rardecode: bad file checksum"
+}

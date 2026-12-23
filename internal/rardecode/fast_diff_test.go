@@ -54,6 +54,19 @@ func sameBytes(t *testing.T, data []byte, pass string, maxDict, limit int64, mod
 	return same(t, allImpls, func(im impl) (*archive, error) { return im.read(data, pass, maxDict) }, limit, modes...)
 }
 
+// sameBytesApart is sameBytes for an archive that may meet upstream's
+// faults in placing filters: upstream and this package placing them its
+// way must agree, and this package as shipped must agree with itself,
+// fast loops on and off. It returns what the package as shipped made.
+func sameBytesApart(t *testing.T, data []byte, pass string, maxDict, limit int64, modes ...readMode) trace {
+	t.Helper()
+
+	open := func(im impl) (*archive, error) { return im.read(data, pass, maxDict) }
+	same(t, upstreamImpls, open, limit, modes...)
+
+	return same(t, ownImpls, open, limit, modes...)
+}
+
 // vint reads a RAR 5 variable-length integer and returns it with its
 // length, or a length of 0 if there is none.
 func vint(b []byte) (uint64, int) {
@@ -204,8 +217,11 @@ func mutate(rng *rand.Rand, data []byte) []byte {
 }
 
 // TestDamaged decodes damaged copies of the small committed archives with
-// all three decoders. Whatever the damage does, they must write the same
-// bytes and fail with the same error at the same place. Set
+// every decoder. Whatever the damage does, they must write the same
+// bytes and fail with the same error at the same place: all of them for
+// a set that upstream reads, and for one it does not (sameBytesApart)
+// upstream with this package placing filters its way, and this package
+// as shipped with fast loops on and off. Set
 // RARDECODE_DAMAGED to the number of copies of each to try.
 func TestDamaged(t *testing.T) {
 	rounds := 40
@@ -233,6 +249,11 @@ func TestDamaged(t *testing.T) {
 				n = max(1, rounds/8)
 			}
 
+			check := sameBytes
+			if upstreamFails(t, name) {
+				check = sameBytesApart
+			}
+
 			for i := range n {
 				damaged := mutate(rng, data)
 
@@ -243,7 +264,7 @@ func TestDamaged(t *testing.T) {
 						}
 					}()
 
-					sameBytes(t, damaged, pass, 4<<20, 8<<20)
+					check(t, damaged, pass, 4<<20, 8<<20)
 				}()
 			}
 		})
@@ -267,14 +288,19 @@ func TestVersion7(t *testing.T) {
 		seen++
 
 		t.Run(name, func(t *testing.T) {
-			got := sameBytes(t, patched, "", 0, 64<<20)
+			check := sameBytes
+			if upstreamFails(t, name) {
+				check = sameBytesApart
+			}
+
+			got := check(t, patched, "", 0, 64<<20)
 			if len(got.Entries) == 0 {
 				t.Fatalf("no entry decoded: %v", got)
 			}
 
 			rng := rand.New(rand.NewPCG(uint64(len(data)), 70))
 			for range 40 {
-				sameBytes(t, mutate(rng, patched), "", 4<<20, 8<<20)
+				check(t, mutate(rng, patched), "", 4<<20, 8<<20)
 			}
 		})
 	}
