@@ -17,6 +17,7 @@ import (
 	"github.com/getnabbed/agent/internal/fast"
 	"github.com/getnabbed/agent/internal/par2/par2test"
 	"github.com/getnabbed/agent/internal/postproc"
+	"github.com/getnabbed/agent/internal/testsize"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
@@ -28,6 +29,8 @@ import (
 // repaired, with not one recovery slice to spare, never does: it
 // downloads, repairs and comes out whole.
 func TestBeyondRepairByBlocks(t *testing.T) {
+	t.Parallel()
+
 	const (
 		article = 10_000
 		parts   = 200
@@ -54,7 +57,21 @@ func TestBeyondRepairByBlocks(t *testing.T) {
 		return len(bad)
 	}
 
-	for _, sliceSize := range []int64{article, 2 * article, article / 2, 12_344, 7_000, 64_000} {
+	// Under the race detector with coverage (testsize) two of the six slice
+	// sizes are run, one that lines up with the articles and one that does
+	// not, each with three articles lost, where no recovery slice is to
+	// spare. The other sizes and the losses of one and two articles go
+	// through the same code with other numbers. The articles keep their
+	// size, which the count of recovery blocks depends on, and are decoded
+	// as BulkEngineWith says.
+	sliceSizes := []int64{article, 2 * article, article / 2, 12_344, 7_000, 64_000}
+	fewest := 1
+
+	if testsize.Reduced() {
+		sliceSizes, fewest = []int64{2 * article, 12_344}, 3
+	}
+
+	for _, sliceSize := range sliceSizes {
 		// As many recovery slices as the first three lost articles need.
 		blocks := reached(sliceSize, order[:3])
 
@@ -84,14 +101,14 @@ func TestBeyondRepairByBlocks(t *testing.T) {
 				defer cancel()
 			}
 
-			e = srv.EngineWith(t, 4, fast.StopEarly)
+			e = srv.BulkEngineWith(t, 4, fast.StopEarly)
 			res, err = e.Download(ctx, job, nil)
 
 			return srv, job, e, res, err
 		}
 
 		t.Run(fmt.Sprintf("slices of %d/repairable", sliceSize), func(t *testing.T) {
-			for n := 1; n <= 3; n++ {
+			for n := fewest; n <= 3; n++ {
 				_, job, e, res, err := run(t, order[:n], 0)
 				if err != nil {
 					t.Fatalf("got %v with %d articles lost that reach into %d slices, want the download to finish: there are %d recovery slices",
@@ -169,7 +186,7 @@ func TestBeyondRepairByBlocks(t *testing.T) {
 				srv := usenet.NewTestServer(t)
 				job := srv.Post(t, files, article, drop)
 
-				res, err := srv.EngineOnly(t, 4, on).Download(context.Background(), job, nil)
+				res, err := srv.BulkEngineOnly(t, 4, on).Download(context.Background(), job, nil)
 				if err != nil || res.MissingArticles != len(lost) {
 					t.Fatalf("fast paths %v: got %v and %+v, want the download to finish with %d articles missing", on, err, res, len(lost))
 				}
@@ -248,6 +265,8 @@ func TestBeyondRepairByBytesStillStops(t *testing.T) {
 // cannot be matched one to one with one recovery set downloads to the end,
 // for verification to judge.
 func TestBeyondRepairByBlocksKnowsItsLimits(t *testing.T) {
+	t.Parallel()
+
 	const (
 		article   = 20_000
 		parts     = 120
@@ -333,7 +352,7 @@ func TestBeyondRepairByBlocksKnowsItsLimits(t *testing.T) {
 				defer cancel()
 			}
 
-			res, err := srv.EngineWith(t, 4, fast.StopEarly).Download(ctx, job, nil)
+			res, err := srv.BulkEngineWith(t, 4, fast.StopEarly).Download(ctx, job, nil)
 
 			if !tc.stops {
 				if err != nil || res.MissingArticles != 4 {

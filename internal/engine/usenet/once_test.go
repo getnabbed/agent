@@ -17,13 +17,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/getnabbed/agent/internal/engine"
 	"github.com/getnabbed/agent/internal/engine/usenet"
 	"github.com/getnabbed/agent/internal/par2/par2test"
 	"github.com/getnabbed/agent/internal/postproc"
 	"github.com/getnabbed/agent/internal/postproc/rarmap"
+	"github.com/getnabbed/agent/internal/testsize"
 )
 
 // These tests run the same release through a download that writes a
@@ -420,6 +420,8 @@ func (f fixture) holds(t *testing.T, o outcome) {
 // the same both ways. The sets that can be laid out directly are, with no
 // falling back, and hold exactly the files rar packed.
 func TestWriteOnceMatchesOrdinaryPathOnEveryFixture(t *testing.T) {
+	t.Parallel()
+
 	entries, err := os.ReadDir(setsDir)
 	if err != nil {
 		t.Fatal(err)
@@ -479,6 +481,19 @@ func TestWriteOnceMatchesOrdinaryPathOnEveryFixture(t *testing.T) {
 // the sets the damage tests run on: both formats, one file and several.
 var damageSets = []string{"one-file-rar700-rar5", "one-file-rar420-rar4", "several-files-rar700-rar5", "several-files-rar420-rar4"}
 
+// damaged returns the fixtures the tests of damaged releases run on:
+// damageSets, or two of the four under the race detector with coverage
+// (testsize), where each release costs seconds. The two still have both
+// RAR formats between them, a set of one file and a set of several; the
+// other two pairings of format and shape go through the same code.
+func damaged() []string {
+	if testsize.Reduced() {
+		return []string{"one-file-rar420-rar4", "several-files-rar700-rar5"}
+	}
+
+	return damageSets
+}
+
 // parts returns how many articles a fixture volume is posted in.
 func (f fixture) parts(volume int) int {
 	return (len(f.volumes[volume].Data) + partSize - 1) / partSize
@@ -488,7 +503,9 @@ func (f fixture) parts(volume int) int {
 // with holes, PAR2 repairs the volumes, and the repaired slices land in
 // the files the set holds.
 func TestWriteOnceRepairsMissingArticles(t *testing.T) {
-	for _, name := range damageSets {
+	t.Parallel()
+
+	for _, name := range damaged() {
 		t.Run(name, func(t *testing.T) {
 			f := loadFixture(t, name)
 			rel := f.post(postOptions{recovery: 12})
@@ -551,7 +568,9 @@ func (f fixture) stagedAndCompleted(t *testing.T, o outcome) {
 // read, the whole set is resolved and held against what was written, and
 // its payload is copied into place. Every volume of every set, both ends.
 func TestWriteOnceStagesVolumesWhoseHeadersAreMissing(t *testing.T) {
-	for _, name := range damageSets {
+	t.Parallel()
+
+	for _, name := range damaged() {
 		f := loadFixture(t, name)
 		rel := f.post(postOptions{recovery: 12})
 
@@ -588,7 +607,9 @@ func TestWriteOnceStagesVolumesWhoseHeadersAreMissing(t *testing.T) {
 // that cannot be read and in one that is written once, and a volume is
 // missing altogether, so that repair makes its file from nothing.
 func TestWriteOnceStagesSeveralVolumes(t *testing.T) {
-	for _, name := range damageSets {
+	t.Parallel()
+
+	for _, name := range damaged() {
 		f := loadFixture(t, name)
 		rel := f.post(postOptions{recovery: 40})
 		last := len(f.volumes) - 1
@@ -664,7 +685,9 @@ func TestWriteOnceStagesSeveralVolumes(t *testing.T) {
 // No volume's headers can be read: there is nothing to lay out, and the
 // release takes the ordinary path from the start.
 func TestWriteOnceNeedsOneReadableVolume(t *testing.T) {
-	for _, name := range damageSets {
+	t.Parallel()
+
+	for _, name := range damaged() {
 		t.Run(name, func(t *testing.T) {
 			f := loadFixture(t, name)
 			rel := f.post(postOptions{recovery: 40})
@@ -692,7 +715,9 @@ func TestWriteOnceNeedsOneReadableVolume(t *testing.T) {
 // that has no PAR2 files at all, fails exactly as the ordinary path does
 // and leaves nothing that looks like a finished file.
 func TestWriteOnceStagedBeyondRepair(t *testing.T) {
-	for _, name := range damageSets {
+	t.Parallel()
+
+	for _, name := range damaged() {
 		for _, par2 := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/par2 %v", name, par2), func(t *testing.T) {
 				f := loadFixture(t, name)
@@ -728,7 +753,9 @@ func TestWriteOnceStagedBeyondRepair(t *testing.T) {
 // is a file that PAR2 renames, the others have no file to rename, and the
 // set is completed under the names PAR2 gave.
 func TestWriteOnceStagedObfuscated(t *testing.T) {
-	for _, name := range damageSets {
+	t.Parallel()
+
+	for _, name := range damaged() {
 		for _, hide := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/par2 hidden %v", name, hide), func(t *testing.T) {
 				f := loadFixture(t, name)
@@ -756,7 +783,9 @@ func TestWriteOnceStagedObfuscated(t *testing.T) {
 // is written once as ever; with one unreadable, the file is staged with
 // it and found not to be a volume once PAR2 has repaired both.
 func TestWriteOnceStagesAFileThatIsNoVolume(t *testing.T) {
-	for _, name := range damageSets {
+	t.Parallel()
+
+	for _, name := range damaged() {
 		for _, alsoVolume := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/volume unreadable %v", name, alsoVolume), func(t *testing.T) {
 				f := loadFixture(t, name)
@@ -802,7 +831,9 @@ func TestWriteOnceStagesAFileThatIsNoVolume(t *testing.T) {
 // written out as the file it would have been. What was done before that
 // is told once, as the ordinary way tells it.
 func TestWriteOnceRepairedSetFallsBackToVolumeFiles(t *testing.T) {
-	for _, name := range damageSets {
+	t.Parallel()
+
+	for _, name := range damaged() {
 		for _, staged := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/staged %v", name, staged), func(t *testing.T) {
 				f := loadFixture(t, name)
@@ -879,6 +910,8 @@ func (f fixture) headerParts(t *testing.T, volume int) []int {
 // the ordinary path's, and the set is written once around the unreadable
 // volume whenever another volume's place is known.
 func TestWriteOnceAnyMissingHeaderArticle(t *testing.T) {
+	t.Parallel()
+
 	entries, err := os.ReadDir(setsDir)
 	if err != nil {
 		t.Fatal(err)
@@ -886,8 +919,25 @@ func TestWriteOnceAnyMissingHeaderArticle(t *testing.T) {
 
 	var runs, staged atomic.Int64
 
+	// Every fixture and every header article make 446 releases, each
+	// downloaded twice. Under the race detector with coverage (testsize)
+	// three fixtures stand for the rest: a set of one file, one of several
+	// (see damaged), and one with recovery records, whose headers lie in
+	// the middle of its volumes. Of each of their volumes the first
+	// header article, the last and one between are missing in turn.
+	wantRuns, wantStaged := int64(400), int64(250)
+	sample := append([]string{"recovery-record-rar700-rar5"}, damaged()...)
+
+	if testsize.Reduced() {
+		wantRuns, wantStaged = 20, 12
+	}
+
 	t.Run("sets", func(t *testing.T) {
 		for _, e := range entries {
+			if testsize.Reduced() && !slices.Contains(sample, e.Name()) {
+				continue
+			}
+
 			f := loadFixture(t, e.Name())
 			if !f.eligible || len(f.volumes) < 2 {
 				continue
@@ -896,7 +946,12 @@ func TestWriteOnceAnyMissingHeaderArticle(t *testing.T) {
 			rel := f.post(postOptions{recovery: 12})
 
 			for v := range f.volumes {
-				for _, part := range f.headerParts(t, v) {
+				parts := f.headerParts(t, v)
+				if testsize.Reduced() && len(parts) > 3 {
+					parts = []int{parts[0], parts[len(parts)/2], parts[len(parts)-1]}
+				}
+
+				for _, part := range parts {
 					t.Run(fmt.Sprintf("%s/volume %d/article %d", e.Name(), v, part), func(t *testing.T) {
 						t.Parallel()
 
@@ -931,8 +986,10 @@ func TestWriteOnceAnyMissingHeaderArticle(t *testing.T) {
 		}
 	})
 
-	if runs.Load() < 400 || staged.Load() < 250 {
-		t.Fatalf("got %d of %d releases written once around the unreadable volume, want at least 250 of 400", staged.Load(), runs.Load())
+	t.Logf("%d of %d releases written once around the unreadable volume", staged.Load(), runs.Load())
+
+	if runs.Load() < wantRuns || staged.Load() < wantStaged {
+		t.Fatalf("got %d of %d releases written once around the unreadable volume, want at least %d of %d", staged.Load(), runs.Load(), wantStaged, wantRuns)
 	}
 }
 
@@ -991,7 +1048,9 @@ func restarted(t *testing.T, srv *usenet.TestServer, job engine.Job, dir string)
 // by a new process: the checkpoint holds the partial layout and which
 // files are staged, so the rest goes where it would have gone.
 func TestWriteOnceStagedKillAndResume(t *testing.T) {
-	for _, name := range damageSets {
+	t.Parallel()
+
+	for _, name := range damaged() {
 		f := loadFixture(t, name)
 		rel := f.post(postOptions{recovery: 12})
 		drop := map[string]bool{rel.id(f.volumes[1].Name, 1): true}
@@ -1039,7 +1098,9 @@ func TestWriteOnceStagedKillAndResume(t *testing.T) {
 // the staged files not yet deleted. A new process, given the work
 // directory exactly as it was at that moment, ends with the same files.
 func TestWriteOnceStagedCrashStates(t *testing.T) {
-	for _, name := range damageSets {
+	t.Parallel()
+
+	for _, name := range damaged() {
 		f := loadFixture(t, name)
 		rel := f.post(postOptions{recovery: 12})
 		drop := map[string]bool{rel.id(f.volumes[1].Name, 1): true, rel.id(f.volumes[2].Name, 2): true}
@@ -1097,7 +1158,9 @@ func TestWriteOnceStagedCrashStates(t *testing.T) {
 // not laid out at all. In the payload the wrong bytes go into the file,
 // PAR2 finds them and the repair fixes the file in place.
 func TestWriteOnceCorruptPost(t *testing.T) {
-	for _, name := range damageSets {
+	t.Parallel()
+
+	for _, name := range damaged() {
 		for _, where := range []string{"header", "payload"} {
 			t.Run(name+"/"+where, func(t *testing.T) {
 				f := loadFixture(t, name)
@@ -1134,7 +1197,7 @@ func TestWriteOnceCorruptPost(t *testing.T) {
 // witness. Writing once must fail as extraction does, with nothing left
 // that looks like a finished file.
 func TestWriteOnceCorruptPostWithoutPAR2(t *testing.T) {
-	for _, name := range damageSets {
+	for _, name := range damaged() {
 		t.Run(name, func(t *testing.T) {
 			f := loadFixture(t, name)
 			rel := f.post(postOptions{noPAR2: true})
@@ -1161,7 +1224,7 @@ func TestWriteOnceCorruptPostWithoutPAR2(t *testing.T) {
 // A clean release without PAR2 files is proven by the RAR checksums
 // alone, which the download tallied while writing.
 func TestWriteOnceWithoutPAR2(t *testing.T) {
-	for _, name := range damageSets {
+	for _, name := range damaged() {
 		t.Run(name, func(t *testing.T) {
 			f := loadFixture(t, name)
 			rel := f.post(postOptions{noPAR2: true})
@@ -1184,7 +1247,9 @@ func TestWriteOnceWithoutPAR2(t *testing.T) {
 // under names that say nothing. PAR2 gives the volumes their names back,
 // without there being files to rename.
 func TestWriteOnceObfuscated(t *testing.T) {
-	for _, name := range damageSets {
+	t.Parallel()
+
+	for _, name := range damaged() {
 		for _, hide := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/par2 hidden %v", name, hide), func(t *testing.T) {
 				f := loadFixture(t, name)
@@ -1219,7 +1284,9 @@ func TestWriteOnceObfuscated(t *testing.T) {
 // More is missing than the recovery volumes can rebuild: both paths fail
 // the same way and neither leaves a finished file.
 func TestWriteOnceBeyondRepair(t *testing.T) {
-	for _, name := range damageSets {
+	t.Parallel()
+
+	for _, name := range damaged() {
 		t.Run(name, func(t *testing.T) {
 			f := loadFixture(t, name)
 			rel := f.post(postOptions{recovery: 3})
@@ -1251,19 +1318,22 @@ func TestWriteOnceBeyondRepair(t *testing.T) {
 	}
 }
 
-// settle waits until the server has served no article for a while: the
-// download has done what it can and hangs on the stalled ones.
-func settle(srv *usenet.TestServer) {
-	last, still := srv.Bodies(), 0
+// cutOff waits until the download that reports on failed has asked for an
+// article the server never answers, and cancels it there. The download is
+// a SteppingEngine's: it has written all it was sent by then.
+func cutOff(t *testing.T, srv *usenet.TestServer, cancel context.CancelFunc, failed <-chan error) {
+	t.Helper()
 
-	for still < 15 {
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-srv.Stalled():
+	case err := <-failed:
+		t.Fatalf("got %v from the download before it reached the stalled article", err)
+	}
 
-		if now := srv.Bodies(); now != last {
-			last, still = now, 0
-		} else {
-			still++
-		}
+	cancel()
+
+	if err := <-failed; !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v from the interrupted download, want it cancelled", err)
 	}
 }
 
@@ -1276,10 +1346,12 @@ func interrupted(stall string, single bool, after func(t *testing.T, job engine.
 
 		srv.Stall(stall)
 
-		first := srv.LoggedEngine(t, 1, log)
+		first := srv.SteppingEngine(t, log)
 		first.SetSinglePass(single)
 
 		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
 		failed := make(chan error, 1)
 
 		go func() {
@@ -1287,12 +1359,7 @@ func interrupted(stall string, single bool, after func(t *testing.T, job engine.
 			failed <- err
 		}()
 
-		settle(srv)
-		cancel()
-
-		if err := <-failed; !errors.Is(err, context.Canceled) {
-			t.Fatalf("got %v from the interrupted download, want it cancelled", err)
-		}
+		cutOff(t, srv, cancel, failed)
 
 		// The process is gone: nothing it knew in memory is left.
 		_ = first.Close()
@@ -1314,7 +1381,9 @@ func interrupted(stall string, single bool, after func(t *testing.T, job engine.
 // checkpoint holds the layout, so the rest goes into the same files; the
 // hashing is gone, so everything is proven by reading.
 func TestWriteOnceKillAndResume(t *testing.T) {
-	for _, name := range damageSets {
+	t.Parallel()
+
+	for _, name := range damaged() {
 		t.Run(name, func(t *testing.T) {
 			f := loadFixture(t, name)
 			rel := f.post(postOptions{recovery: 12})
@@ -1358,6 +1427,8 @@ func TestWriteOnceKillAndResume(t *testing.T) {
 
 // What a crash can leave between writing and recording.
 func TestWriteOnceCrashStates(t *testing.T) {
+	t.Parallel()
+
 	f := loadFixture(t, "several-files-rar700-rar5")
 	rel := f.post(postOptions{recovery: 12})
 	stall := rel.id(f.volumes[len(f.volumes)-2].Name, 3)
@@ -1524,7 +1595,7 @@ func TestWriteOnceTurnedOffBeforeResume(t *testing.T) {
 // finds none. The volumes are then written out as the files they would
 // have been, and the outcome is the ordinary one.
 func TestWriteOnceFallsBackToVolumeFiles(t *testing.T) {
-	for _, name := range damageSets {
+	for _, name := range damaged() {
 		t.Run(name, func(t *testing.T) {
 			f := loadFixture(t, name)
 			rel := f.post(postOptions{obfuscate: true, noPAR2: true})

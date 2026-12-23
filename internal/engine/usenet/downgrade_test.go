@@ -32,10 +32,12 @@ func handedDown(stall string, state func(t *testing.T, job engine.Job)) func(*te
 			// wanted, so the resumed part is done here instead.
 			srv.Stall(stall)
 
-			first := srv.LoggedEngine(t, 1, log)
+			first := srv.SteppingEngine(t, log)
 			first.SetSinglePass(true)
 
 			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
 			failed := make(chan error, 1)
 
 			go func() {
@@ -43,9 +45,7 @@ func handedDown(stall string, state func(t *testing.T, job engine.Job)) func(*te
 				failed <- err
 			}()
 
-			settle(srv)
-			cancel()
-			<-failed
+			cutOff(t, srv, cancel, failed)
 
 			_ = first.Close()
 		} else {
@@ -90,7 +90,9 @@ func handedDown(stall string, state func(t *testing.T, job engine.Job)) func(*te
 // outcome is the ordinary one, byte for byte, and nothing of the direct
 // layout is left.
 func TestFastPathsOffFinishWhatWriteOnceLeft(t *testing.T) {
-	for _, name := range damageSets {
+	t.Parallel()
+
+	for _, name := range damaged() {
 		f := loadFixture(t, name)
 		rel := f.post(postOptions{recovery: 12})
 
