@@ -639,3 +639,35 @@ func TestRepairCannotEscapeRoot(t *testing.T) {
 
 // tinyMemory forces the smallest chunk, so each slice takes several passes.
 const tinyMemory = 4096
+
+// The buffers repair plans for any number of lost slices, slice size and
+// kernel add up to no more than it was allowed, except at the floor of one
+// slice at a time in the smallest chunks; chunks are whole words; and a
+// batch is never larger than is of use.
+func TestRepairBuffersStayWithinMemory(t *testing.T) {
+	rng := rand.New(rand.NewPCG(41, 42))
+
+	eachKernel(t, func(t *testing.T, kern *kernel) {
+		for range 20000 {
+			k := 1 + rng.IntN(1<<rng.IntN(12))
+			j := &repairJob{kernel: kern, size: 4 * (1 + rng.Int64N(1<<rng.IntN(22)))}
+			avail := rng.Int64N(1 << (10 + rng.IntN(20)))
+
+			j.sizeBuffers(k, avail)
+
+			used := (int64(k)+2*int64(j.batch))*j.chunk + int64(tableSize(kern, j.batch, k))
+			floor := j.batch == 1 && j.chunk == min(minChunk, j.size)
+
+			switch {
+			case j.batch < 1 || j.batch > maxBatch || j.batch > max(k/2, minBatch):
+				t.Fatalf("k=%d size=%d avail=%d: got a batch of %d", k, j.size, avail, j.batch)
+			case j.chunk < 1 || j.chunk > j.size || j.chunk%4 != 0:
+				t.Fatalf("k=%d size=%d avail=%d: got chunks of %d", k, j.size, avail, j.chunk)
+			case used > avail && !floor:
+				t.Fatalf("k=%d size=%d avail=%d: got batch %d and chunk %d, which take %d", k, j.size, avail, j.batch, j.chunk, used)
+			case j.chunk < j.size && (int64(k)+2)*j.size+2*int64(tableSize(kern, 1, k)) <= avail:
+				t.Fatalf("k=%d size=%d avail=%d: got chunks of %d where whole slices fit", k, j.size, avail, j.chunk)
+			}
+		}
+	})
+}

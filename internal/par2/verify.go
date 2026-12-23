@@ -1,12 +1,13 @@
 package par2
 
 import (
-	"bytes"
 	"context"
 	"crypto/md5" //nolint:gosec // PAR2 is defined in terms of MD5.
 	"errors"
 	"io"
 	"io/fs"
+	"sync"
+	"sync/atomic"
 )
 
 // Status is a recovery-set file's state on disk.
@@ -70,6 +71,14 @@ type VerifyOptions struct {
 	// Target returns the path a recovery-set file should have among the
 	// candidates, so a damaged file can be found under its real name.
 	Target func(*File) string
+	// Workers is how many goroutines hash; 0 means every core with the
+	// fast path on (see Configure) and one without.
+	Workers int
+	// Hasher, if set, holds the hashing done while the candidates were
+	// written. Verify continues from it instead of reading back what was
+	// hashed then; see Hasher for what that does and does not prove. It is
+	// ignored unless it was made for the set's slice size.
+	Hasher *Hasher
 }
 
 type candidate struct {
@@ -102,13 +111,10 @@ func Verify(ctx context.Context, fsys fs.FS, set *Set, candidates []string, o Ve
 		byPath[c.path] = c
 	}
 
-	rep := &Report{}
+	rep := &Report{Files: make([]FileResult, len(set.Files))}
+	found := make([]string, len(set.Files))
 
-	for _, f := range set.Files {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-
+	for i, f := range set.Files {
 		// Prefer the real name when it also matches by content, then any
 		// candidate with the same size and 16k hash (an obfuscated name),
 		// then the real name holding damaged data.
@@ -117,39 +123,35 @@ func Verify(ctx context.Context, fsys fs.FS, set *Set, candidates []string, o Ve
 			target = o.Target(f)
 		}
 
-		found := ""
 		if c, ok := byPath[target]; ok && !used[target] && c.size == f.Size && c.h16k == f.MD5_16k {
-			found = target
+			found[i] = target
 		}
 
-		if found == "" {
+		if found[i] == "" {
 			for _, c := range cands {
 				if !used[c.path] && c.size == f.Size && c.h16k == f.MD5_16k {
-					found = c.path
+					found[i] = c.path
 					break
 				}
 			}
 		}
 
-		if found == "" {
+		if found[i] == "" {
 			if _, ok := byPath[target]; ok && !used[target] {
-				found = target
+				found[i] = target
 			}
 		}
 
-		if found == "" {
-			rep.Files = append(rep.Files, missing(f, set.SliceSize))
+		if found[i] == "" {
+			rep.Files[i] = missing(f, set.SliceSize)
 			continue
 		}
 
-		used[found] = true
+		used[found[i]] = true
+	}
 
-		res, err := check(ctx, fsys, found, f, set.SliceSize)
-		if err != nil {
-			return nil, err
-		}
-
-		rep.Files = append(rep.Files, res)
+	if err := checkAll(ctx, fsys, set, found, rep.Files, o); err != nil {
+		return nil, err
 	}
 
 	// A file whose first 16 KiB is damaged and whose name is obfuscated
@@ -165,7 +167,7 @@ func Verify(ctx context.Context, fsys fs.FS, set *Set, candidates []string, o Ve
 				continue
 			}
 
-			res, err := check(ctx, fsys, c.path, r.File, set.SliceSize)
+			res, err := check(ctx, fsys, c.path, r.File, set.SliceSize, o.Hasher)
 			if err != nil {
 				return nil, err
 			}
@@ -184,6 +186,83 @@ func Verify(ctx context.Context, fsys fs.FS, set *Set, candidates []string, o Ve
 	}
 
 	return rep, nil
+}
+
+// checkAll checks every file that has a candidate, several at a time, and
+// stores the results by index. It returns the error of the earliest file
+// that failed.
+func checkAll(ctx context.Context, fsys fs.FS, set *Set, found []string, out []FileResult, o VerifyOptions) error {
+	workers := o.Workers
+	if workers <= 0 {
+		workers = defaultWorkers()
+	}
+
+	// A file is hashed by one goroutine where its two MD5s can be paired
+	// and by two elsewhere, and its blocks count against the memory bound.
+	perFile := 2
+	if md5Paired {
+		perFile = 1
+	}
+
+	atOnce := max(1, min(int64(workers/perFile), hashMemory/planHash(set.SliceSize, true).memory(set.SliceSize)))
+
+	return forEach(ctx, len(found), int(atOnce), func(ctx context.Context, i int) error {
+		if found[i] == "" {
+			return nil
+		}
+
+		var err error
+		out[i], err = check(ctx, fsys, found[i], set.Files[i], set.SliceSize, o.Hasher)
+
+		return err
+	})
+}
+
+// forEach calls f for every index below n on up to workers goroutines and
+// returns the error of the lowest index that failed. The first failure
+// cancels the context the others run with.
+func forEach(ctx context.Context, n, workers int, f func(ctx context.Context, i int) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg   sync.WaitGroup
+		next atomic.Int64
+		errs = make([]error, n)
+	)
+
+	for range max(1, min(workers, n)) {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				i := int(next.Add(1)) - 1
+				if i >= n {
+					return
+				}
+
+				if errs[i] = f(ctx, i); errs[i] != nil {
+					cancel()
+				}
+			}
+		})
+	}
+
+	wg.Wait()
+
+	// A call that failed only because another's failure cancelled it is
+	// not the cause.
+	var cancelled error
+
+	for _, err := range errs {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			return err
+		}
+
+		if err != nil && cancelled == nil {
+			cancelled = err
+		}
+	}
+
+	return cancelled
 }
 
 func missing(f *File, sliceSize int64) FileResult {
@@ -229,48 +308,21 @@ func describe(fsys fs.FS, p string) (candidate, error) {
 
 // check compares the file at p with f slice by slice and as a whole. A
 // matching size and first 16 KiB only find the candidate; every byte is
-// hashed before a file counts as OK.
-func check(ctx context.Context, fsys fs.FS, p string, f *File, sliceSize int64) (FileResult, error) {
+// hashed before a file counts as OK, here or, with a Hasher, when it was
+// written.
+func check(ctx context.Context, fsys fs.FS, p string, f *File, sliceSize int64, h *Hasher) (FileResult, error) {
 	res := FileResult{File: f, Found: p, Status: OK}
 
-	r, err := fsys.Open(p)
+	bad, whole, wholeOK, err := hashCandidate(ctx, fsys, p, f, sliceSize, h)
 	if err != nil {
 		return res, err
 	}
 
-	defer func() { _ = r.Close() }()
-
-	whole := md5.New() //nolint:gosec // see import
-	total := f.SliceCount(sliceSize)
-	buf := make([]byte, sliceSize)
-	var read int64
-
-	for i := range total {
-		if err := ctx.Err(); err != nil {
-			return res, err
-		}
-
-		n, err := io.ReadFull(r, buf)
-		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-			return res, err
-		}
-
-		// Only the file's real length counts toward its MD5; slices are
-		// hashed zero-padded to the slice size.
-		want := min(sliceSize, f.Size-read)
-		valid := min(int64(n), want)
-		whole.Write(buf[:valid])
-		clear(buf[valid:])
-		read += want
-
-		if f.Slices != nil && md5.Sum(buf) != f.Slices[i].MD5 { //nolint:gosec // see import
-			res.Bad = append(res.Bad, i)
-		}
-	}
+	res.Bad = bad
 
 	// Without slice checksums any content mismatch means rebuilding it all.
 	// With them, a mismatch here means a collision; rebuild it all too.
-	if len(res.Bad) == 0 && !bytes.Equal(whole.Sum(nil), f.MD5[:]) {
+	if wholeOK && whole != f.MD5 {
 		res.Bad = allSlices(f, sliceSize)
 	}
 
@@ -283,6 +335,52 @@ func check(ctx context.Context, fsys fs.FS, p string, f *File, sliceSize int64) 
 	}
 
 	return res, nil
+}
+
+// hashCandidate is hashFile for the file at p, continued from what h hashed
+// of it while it was written, if anything. When h hashed it by slice and
+// the slices prove the file, the file's own MD5 is not computed and is
+// returned as the one the set gives; see sliced.check.
+func hashCandidate(ctx context.Context, fsys fs.FS, p string, f *File, sliceSize int64, h *Hasher) (bad []int, whole [16]byte, wholeOK bool, err error) {
+	// Hashing that ran past the declared size took in bytes that are not
+	// the file's.
+	if sl, ok := h.sliced(p, sliceSize); ok {
+		bad, judged, err := sl.check(ctx, fsys, p, f, sliceSize)
+		if err != nil || judged {
+			return bad, f.MD5, err == nil && len(bad) == 0, err
+		}
+	}
+
+	st, resumed := h.state(p, sliceSize)
+	if resumed && st.off > f.Size {
+		resumed = false
+	}
+
+	if resumed && st.off == f.Size {
+		return st.finish(ctx, nil, f.Size, sliceSize, f.Slices)
+	}
+
+	r, err := fsys.Open(p)
+	if err != nil {
+		return nil, whole, false, err
+	}
+
+	defer func() { _ = r.Close() }()
+
+	if resumed && st.off > 0 {
+		s, ok := r.(io.Seeker)
+		if !ok {
+			return hashFile(ctx, r, f.Size, sliceSize, f.Slices)
+		}
+
+		if _, err := s.Seek(st.off, io.SeekStart); err != nil {
+			return nil, whole, false, err
+		}
+
+		return st.finish(ctx, r, f.Size, sliceSize, f.Slices)
+	}
+
+	return hashFile(ctx, r, f.Size, sliceSize, f.Slices)
 }
 
 func sameSize(fsys fs.FS, p string, size int64) bool {
