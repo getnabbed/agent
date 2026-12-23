@@ -215,12 +215,6 @@ func TestDamaged(t *testing.T) {
 		rounds = 8
 	}
 
-	// Half of that again where coverage is counted under the race
-	// detector: see sampled.
-	if testsize.Reduced() {
-		rounds = 4
-	}
-
 	if n, err := strconv.Atoi(os.Getenv("RARDECODE_DAMAGED")); err == nil {
 		rounds = n
 	}
@@ -280,10 +274,8 @@ func TestVersion7(t *testing.T) {
 				t.Fatalf("no entry decoded: %v", got)
 			}
 
-			// Eight damaged copies, not forty, where coverage is counted
-			// under the race detector: see sampled.
 			rng := rand.New(rand.NewPCG(uint64(len(data)), 70))
-			for range testsize.Pick(40, 8) {
+			for range 40 {
 				sameBytes(t, mutate(rng, patched), "", 4<<20, 8<<20)
 			}
 		})
@@ -292,6 +284,31 @@ func TestVersion7(t *testing.T) {
 	if seen < 10 {
 		t.Fatalf("patched %d archives, want the RAR 5 ones", seen)
 	}
+}
+
+// One damaged archive is known to make the fast loop of the RAR 5 decoder
+// give up on a symbol no code stands for and leave it to the plain loop:
+// the fourteenth damaged copy TestVersion7 makes of r5-tiny-delta. That
+// test decodes it with the fast loops only when the copy falls to them,
+// which it does not where decoders are sampled (see sampled). Here every
+// decoder reads it both ways, in every kind of run. Nothing but a coverage
+// profile shows that the copy still does what it was picked for.
+func TestFastLoopLeavesAnUnknownSymbolToThePlainLoop(t *testing.T) {
+	data := singles(t)["r5-tiny-delta"]
+
+	patched, ok := patchCompression(data, func(info uint64) uint64 { return info&^0x3f | 1 })
+	if !ok {
+		t.Fatal("cannot patch r5-tiny-delta")
+	}
+
+	rng := rand.New(rand.NewPCG(uint64(len(data)), 70))
+
+	var damaged []byte
+	for range 14 {
+		damaged = mutate(rng, patched)
+	}
+
+	compare(t, allImpls, func(im impl) (*archive, error) { return im.read(damaged, "", 4<<20) }, 8<<20, byRead, byWriteTo)
 }
 
 // TestDictionaryLimit checks that an archive asking for a larger

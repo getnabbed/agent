@@ -340,18 +340,28 @@ func sampled(impls []impl, modes []readMode) ([]impl, []readMode) {
 }
 
 // same fails the test unless every implementation gives the same trace
-// when read the same way. It returns the trace of the first, read by
-// WriteTo.
+// when read the same way, for the implementations and the ways of
+// reading that sampled keeps. It returns the trace of the first, read
+// the last way.
 func same(t *testing.T, impls []impl, open func(im impl) (*archive, error), limit int64, modes ...readMode) trace {
 	t.Helper()
-
-	var out trace
 
 	if len(modes) == 0 {
 		modes = []readMode{byRead, byWriteTo}
 	}
 
 	impls, modes = sampled(impls, modes)
+
+	return compare(t, impls, open, limit, modes...)
+}
+
+// compare fails the test unless every implementation gives the same
+// trace when read in each of the given ways. It returns the trace of the
+// first, read the last way.
+func compare(t *testing.T, impls []impl, open func(im impl) (*archive, error), limit int64, modes ...readMode) trace {
+	t.Helper()
+
+	var out trace
 
 	for _, mode := range modes {
 		var (
