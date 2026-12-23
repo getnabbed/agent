@@ -22,6 +22,9 @@ make vuln         # govulncheck on code paths the agent calls
 make docker       # build the container image from source
 make snapshot     # unsigned GoReleaser build of every release archive
 make helm         # lint the Helm chart, kubeconform it, check its agent.yaml
+make commit-lint  # check this branch's commit subjects (BASE=origin/main)
+make changelog-preview # entries and version the unreleased commits ask for
+make release-prep VERSION=X.Y.Z # changelog section, chart pin, example tags
 ```
 
 Base images are pinned by digest in literal `FROM` lines (Dependabot updates
@@ -62,6 +65,32 @@ Publishing is CI's job, in `.github/workflows/proto-publish.yml`:
 
 `make proto-push` is the manual fallback. It refuses to run anywhere but a
 clean main that matches getnabbed/agent main.
+
+## Commits, changelog and releases
+
+CONTRIBUTING.md ("Commit messages", "Releasing") is the full description.
+What to keep to:
+
+- Every commit subject and every pull request title is a Conventional
+  Commit: `type(scope): description`, with type one of `feat`, `fix`,
+  `perf`, `revert`, `build`, `docs`, `test`, `ci`, `refactor`, `chore` and
+  scope the package or area (`usenet`, `par2`, `helm`, ...). The `Commits`
+  check fails otherwise. Pull requests merge with merge commits, so every
+  commit lands on main and every `feat`, `fix`, `perf` and `build` commit
+  becomes a changelog entry: write those descriptions for someone who
+  runs the agent, and use `test`, `refactor` or `chore` for the rest.
+- A breaking change has `!` before the colon and a `BREAKING CHANGE:`
+  footer that says what to do.
+- A change that only takes effect with a name in `usenet.fast` on has the
+  footer `Fast-path: <name>`.
+- `CHANGELOG.md` is written by `make release-prep VERSION=X.Y.Z` in a
+  release pull request (`chore(release): X.Y.Z`), not edited in feature
+  pull requests. The section for 0.3.0 is hand-written and marked so.
+- Never create or push a `v*` or `chart/v*` tag, and never create a GitHub
+  release. The owner pushes the tag and approves the `release`
+  environment; the Release workflow takes the notes from `CHANGELOG.md`.
+- In `.goreleaser.yaml`, never set `changelog.disable: true`: GoReleaser
+  then drops the notes passed with `--release-notes` too.
 
 ## Go style guide
 
