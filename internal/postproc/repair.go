@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/getnabbed/agent/internal/engine"
+	"github.com/getnabbed/agent/internal/fast"
 	"github.com/getnabbed/agent/internal/par2"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
@@ -37,7 +38,10 @@ type repair struct {
 func (r *repair) run(ctx context.Context) error {
 	// An extraction started while the download ran has read volumes that
 	// are about to change, and may still hold one open.
-	r.a.dropEarly(r.job.Dir, r.log)
+	if run := r.a.takeEarly(r.job.Dir); run != nil {
+		r.job.Paths.GaveUp(fast.EarlyExtract.String(), "the release needs repair; it is extracted afterwards")
+		run.drop(r.job.Dir, r.log)
+	}
 
 	damaged, missing := 0, 0
 	for _, f := range r.rep.Files {

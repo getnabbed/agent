@@ -49,6 +49,18 @@ type Selection struct {
 	HasherOK bool
 }
 
+// current is what Configure last chose.
+var current = Selection{Kernel: scalarKernel.name, MD5Lanes: 1, Workers: 1, HasherOK: true}
+
+// Current returns what Configure last chose: the scalar path until it is
+// called.
+func Current() Selection {
+	out := current
+	out.Failed = slices.Clone(out.Failed)
+
+	return out
+}
+
 // serial makes verification and repair use one goroutine when their
 // options do not ask for more. Configure sets it.
 var serial = true
@@ -68,6 +80,13 @@ var selfTestFault func(kernel string) bool
 // an error, with the processor's features, and the next that passes is
 // used instead; the scalar code is the last resort.
 func Configure(o Options) Selection {
+	current = choose(o)
+
+	return Current()
+}
+
+// choose is Configure without the record of what was chosen.
+func choose(o Options) Selection {
 	log := o.Log
 	if log == nil {
 		log = slog.Default()

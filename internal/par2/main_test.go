@@ -13,7 +13,7 @@ import (
 const kernelEnv = "NABBED_PAR2"
 
 // testOptions are the options the suite runs with: the fast path on or
-// off as NABBED_TEST_FAST says (on by default).
+// off as NABBED_USENET_FAST says (off unless it names par2 or all).
 func testOptions() Options {
 	return Options{Fast: fasttest.Set().Has(fast.PAR2), Hasher: true, Kernel: os.Getenv(kernelEnv)}
 }

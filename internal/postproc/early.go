@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/getnabbed/agent/internal/engine/usenet"
+	"github.com/getnabbed/agent/internal/fast"
 )
 
 // Extraction ahead of the download's end.
@@ -82,7 +83,14 @@ type earlyRun struct {
 // Follow implements usenet.Follower: it starts extracting the release's
 // RAR set, if it has exactly one archive and that is a RAR set with a
 // name of its own.
+//
+// It does nothing unless the early-extract fast path is on: extraction
+// then starts after verification, as it always did.
 func (a *Assembler) Follow(w *usenet.Watch) {
+	if !a.Fast.Has(fast.EarlyExtract) {
+		return
+	}
+
 	first, ok := earlyArchive(w.Files())
 	if !ok {
 		return
@@ -198,6 +206,7 @@ func (a *Assembler) extractEarly(ctx context.Context, w *usenet.Watch, run *earl
 		entries: a.maxEntries(),
 		used:    map[string]bool{},
 		out:     earlyDir,
+		fastRAR: a.Fast.Has(fast.RARFast),
 	}
 	run.x, run.granted = x, x.budget
 
@@ -343,9 +352,14 @@ func (r *earlyRun) adopt(ctx context.Context, x *extractor, archives []archive, 
 
 	if why != "" {
 		x.log.Info("not using what was extracted while downloading", "archive", r.archive, "reason", why)
+		x.paths.GaveUp(fast.EarlyExtract.String(), why)
 		r.drop(dir, x.log)
 
 		return nil
+	}
+
+	if r.x.fastRAR {
+		x.paths.Used(fast.RARFast.String(), "")
 	}
 
 	x.budget -= r.granted - r.x.budget

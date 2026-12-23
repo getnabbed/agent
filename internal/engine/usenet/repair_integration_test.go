@@ -55,7 +55,7 @@ func TestDamagedDownloadIsRepairedWithFetchedVolumes(t *testing.T) {
 
 	before := srv.Bodies()
 
-	a := &postproc.Assembler{Log: slog.New(slog.DiscardHandler), Fetcher: e}
+	a := &postproc.Assembler{Fast: e.Fast(), Log: slog.New(slog.DiscardHandler), Fetcher: e}
 
 	out, err := a.Assemble(context.Background(), job, res)
 	if err != nil {

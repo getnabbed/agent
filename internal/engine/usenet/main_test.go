@@ -10,9 +10,9 @@ import (
 	"github.com/getnabbed/agent/internal/par2"
 )
 
-// The suite runs with the fast paths NABBED_TEST_FAST names: all of them
-// by default, none of them with NABBED_TEST_FAST=none. A test that is
-// about one fast path turns it on itself. NABBED_YENC and NABBED_PAR2
+// The suite runs with the fast paths NABBED_USENET_FAST names: none by
+// default, as the agent does, and all of them with NABBED_USENET_FAST=all.
+// A test that is about one fast path turns it on itself. NABBED_YENC and NABBED_PAR2
 // name the kernels, as they do for the agent.
 func TestMain(m *testing.M) {
 	on := fasttest.Set()

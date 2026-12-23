@@ -117,7 +117,7 @@ func TestObfuscatedPAR2IsKnownByContent(t *testing.T) {
 			t.Fatalf("got %d missing articles and %d files, want 1 and %d", res.MissingArticles, len(res.Files), 4-len(res.Deferred))
 		}
 
-		a := &postproc.Assembler{Log: slog.New(slog.DiscardHandler), Fetcher: e}
+		a := &postproc.Assembler{Fast: e.Fast(), Log: slog.New(slog.DiscardHandler), Fetcher: e}
 
 		out, err := a.Assemble(context.Background(), job, res)
 		if err != nil {
@@ -348,7 +348,7 @@ func TestSinglePassSliceSizes(t *testing.T) {
 
 				job.Notes = &engine.Notes{}
 
-				done, err := (&postproc.Assembler{Log: slog.New(slog.DiscardHandler), Fetcher: e}).Assemble(context.Background(), job, res)
+				done, err := (&postproc.Assembler{Fast: e.Fast(), Log: slog.New(slog.DiscardHandler), Fetcher: e}).Assemble(context.Background(), job, res)
 				if err != nil {
 					t.Fatal(err)
 				}

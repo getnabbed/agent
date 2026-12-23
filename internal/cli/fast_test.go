@@ -13,6 +13,8 @@ import (
 
 func TestConfigPrintsFastPaths(t *testing.T) {
 	t.Setenv(config.EnvConfig, "/nonexistent/agent.yaml")
+	// The suite may itself be run with the variable set.
+	t.Setenv(config.EnvFast, "")
 
 	code, out, _ := run(t, "config")
 	if code != ExitOK || !strings.Contains(out, "fast: []") {

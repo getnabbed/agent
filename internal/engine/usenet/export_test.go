@@ -66,7 +66,7 @@ func (ts *TestServer) Bodies() int64 { return ts.s.bodies.Load() }
 const yencEnv = "NABBED_YENC"
 
 // SuiteOptions are the options the suite's engines are made with: the fast
-// paths NABBED_TEST_FAST names, all of them by default, and the kernel
+// paths NABBED_USENET_FAST names, none by default, and the kernel
 // NABBED_YENC names.
 func SuiteOptions() []Option {
 	return []Option{WithFast(fasttest.Set()), WithYEncKernel(os.Getenv(yencEnv))}

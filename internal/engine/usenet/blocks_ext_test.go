@@ -85,7 +85,7 @@ func TestBeyondRepairByBlocks(t *testing.T) {
 
 				job.Notes = &engine.Notes{}
 
-				done, err := (&postproc.Assembler{Log: slog.New(slog.DiscardHandler), Fetcher: e}).Assemble(context.Background(), job, res)
+				done, err := (&postproc.Assembler{Fast: e.Fast(), Log: slog.New(slog.DiscardHandler), Fetcher: e}).Assemble(context.Background(), job, res)
 				if err != nil {
 					t.Fatalf("got %v from assembly with %d articles lost, want the file repaired", err, n)
 				}
