@@ -305,7 +305,25 @@ func (pol *Policy) copyIntoBy(ctx context.Context, d *folder, name string, p Pla
 
 	d.removePartials(name)
 
-	part, by, err := pol.newPartial(in, d, name, p.Src)
+	by, err := pol.copyOnce(ctx, in, d, name, p, pol.Fast.Has(fast.Import))
+	if errors.Is(err, errCloneNotPlaced) {
+		// Nothing was read from the download for the clone, and nothing
+		// of the clone is left.
+		by, err = pol.copyOnce(ctx, in, d, name, p, false)
+	}
+
+	return by, err
+}
+
+// errCloneNotPlaced means a finished clone could not be renamed into the
+// library and has been removed. The file can still be copied there.
+var errCloneNotPlaced = errors.New("clone not placed")
+
+// copyOnce makes one partial copy of the download in and renames it to
+// name in d. The copy may be a clone made beside the download only if
+// clone is set.
+func (pol *Policy) copyOnce(ctx context.Context, in *os.File, d *folder, name string, p Placement, clone bool) (string, error) {
+	part, by, err := pol.newPartial(in, d, name, p.Src, clone)
 	if err != nil {
 		return "", fmt.Errorf("create in library: %w", err)
 	}
@@ -364,8 +382,15 @@ func (pol *Policy) copyIntoBy(ctx context.Context, d *folder, name string, p Pla
 	if err := d.commit(part, name, p.Replace); err != nil {
 		part.remove()
 
-		if errors.Is(err, fs.ErrExist) {
+		switch {
+		case errors.Is(err, fs.ErrExist):
 			return by, fmt.Errorf("%w: %s", ErrExists, p.Rel)
+		case part.dir != d:
+			// The rename out of the download's folder is the one step a
+			// clone has that a copy made in the library does not. Whatever
+			// stopped it, such as a file system boundary the device
+			// numbers did not show, does not stop a copy.
+			return by, fmt.Errorf("%w: %w", errCloneNotPlaced, err)
 		}
 
 		return by, fmt.Errorf("copy into library: %w", err)
@@ -398,14 +423,14 @@ func (part *partial) release(d *folder) {
 }
 
 // newPartial makes the partial copy of the download in, whose path is src,
-// that will be named name in d, and opens it for writing. With the import
-// fast path on, and where the platform can clone a file under a new name
-// (macOS), it is first tried as a clone, and the result names the rung:
-// nothing is left to copy. Otherwise it is created in d, empty and
-// exclusively.
-func (pol *Policy) newPartial(in *os.File, d *folder, name, src string) (*partial, string, error) {
-	if pol.Fast.Has(fast.Import) {
-		if part := cloneBeside(in, src); part != nil {
+// that will be named name in d, and opens it for writing. With clone set,
+// which takes the import fast path, and where the platform can clone a
+// file under a new name (macOS), it is first tried as a clone, and the
+// result names the rung: nothing is left to copy. Otherwise it is created
+// in d, empty and exclusively.
+func (pol *Policy) newPartial(in *os.File, d *folder, name, src string, clone bool) (*partial, string, error) {
+	if clone {
+		if part := cloneBeside(in, src, d); part != nil {
 			return part, rungClone, nil
 		}
 	}

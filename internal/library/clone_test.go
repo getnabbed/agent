@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -403,23 +404,81 @@ func TestNoCloneCallMeansNoClone(t *testing.T) {
 	wantFile(t, left, []byte("left"))
 }
 
-// A clone left beside the download by a run that crashed is removed by the
+// A clone left beside the download by a run that died is removed by the
 // next, and a clone whose import fails or finds its name taken is removed
 // at once.
 func TestCloneIsNeverLeftBesideTheDownload(t *testing.T) {
+	// dieAtTheSync runs a placement that ends at the sync as a killed
+	// process would: with the clone made and nothing tidied up.
+	dieAtTheSync := func(t *testing.T, p *Policy, media, src string) {
+		t.Helper()
+
+		setHooks(t, func() {
+			hooks.cloneNew = cloneForTest(t, filepath.Dir(src))
+			hooks.syncFile = func(*os.File) error {
+				runtime.Goexit()
+
+				return nil
+			}
+		})
+
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+
+			_, _ = p.Place(context.Background(), Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: pb.ImportMode_IMPORT_MODE_COPY})
+		}()
+
+		<-done
+
+		if in, beside := partials(t, media), partials(t, filepath.Dir(src)); len(in) != 0 || len(beside) != 1 {
+			t.Fatalf("got partial copies %v in the library and %v beside the download after the crash, want none and one", in, beside)
+		}
+
+		if exists(filepath.Join(media, "ep.mkv")) {
+			t.Fatal("got the final name taken by a run that died before its rename")
+		}
+	}
+
 	t.Run("after a crash", func(t *testing.T) {
 		p, media, src, data := cloneSetup(t, 100_000)
 
-		setHooks(t, func() { hooks.cloneNew = cloneForTest(t, filepath.Dir(src)) })
+		dieAtTheSync(t, p, media, src)
 
+		// And half of one, as from a run that died sooner.
 		left := filepath.Join(filepath.Dir(src), partialName("download.mkv"))
 		if err := os.WriteFile(left, data[:1000], 0o600); err != nil {
 			t.Fatal(err)
 		}
 
+		setHooks(t, func() { hooks.syncFile = func(f *os.File) error { return f.Sync() } })
+
 		_, by, err := p.PlaceBy(context.Background(), Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: pb.ImportMode_IMPORT_MODE_COPY})
 		if err != nil || by != rungClone {
 			t.Fatalf("got %q, %v; want a clone", by, err)
+		}
+
+		wantFile(t, filepath.Join(media, "ep.mkv"), data)
+		wantNoPartials(t, media, src)
+	})
+
+	// The next run may be unable to clone. It still removes what the last
+	// one left.
+	t.Run("after a crash, when the next run cannot clone", func(t *testing.T) {
+		p, media, src, data := cloneSetup(t, 100_000)
+
+		dieAtTheSync(t, p, media, src)
+
+		if err := os.Chmod(filepath.Dir(src), 0o777); err != nil {
+			t.Fatal(err)
+		}
+
+		setHooks(t, func() { hooks.syncFile = func(f *os.File) error { return f.Sync() } })
+
+		_, by, err := p.PlaceBy(context.Background(), Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: pb.ImportMode_IMPORT_MODE_COPY})
+		if err != nil || by == rungClone || by == "" {
+			t.Fatalf("got %q, %v; want the bytes copied", by, err)
 		}
 
 		wantFile(t, filepath.Join(media, "ep.mkv"), data)
@@ -467,4 +526,51 @@ func TestCloneIsNeverLeftBesideTheDownload(t *testing.T) {
 		wantFile(t, src, data)
 		wantNoPartials(t, media, src)
 	})
+}
+
+// A clone that cannot be renamed into the library, for whatever reason,
+// does not fail the import: it is removed and the file is copied the
+// ordinary way, synced before it has its name like any copy.
+func TestCloneThatCannotBeBroughtInIsCopiedInstead(t *testing.T) {
+	p, media, src, data := cloneSetup(t, 100_000)
+	dst := filepath.Join(media, "ep.mkv")
+
+	synced := 0
+
+	setHooks(t, func() {
+		hooks.cloneNew = cloneForTest(t, filepath.Dir(src))
+		hooks.syncFile = func(f *os.File) error {
+			synced++
+
+			if exists(dst) {
+				t.Errorf("got the final name taken before sync %d", synced)
+			}
+
+			// The clone goes missing before its rename.
+			for _, name := range partials(t, filepath.Dir(src)) {
+				if err := os.Remove(filepath.Join(filepath.Dir(src), name)); err != nil {
+					t.Error(err)
+				}
+			}
+
+			return f.Sync()
+		}
+	})
+
+	method, by, err := p.PlaceBy(context.Background(), Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: pb.ImportMode_IMPORT_MODE_COPY})
+	if err != nil || method != "copy" {
+		t.Fatalf("got %q, %v; want a copy", method, err)
+	}
+
+	if by == rungClone || by == "" || synced != 2 {
+		t.Fatalf("got the copy made by %q after %d syncs, want the bytes copied and synced after the clone was", by, synced)
+	}
+
+	wantFile(t, dst, data)
+	wantFile(t, src, data)
+	wantNoPartials(t, media, src)
+
+	if fi, err := os.Stat(dst); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("got %v, %v for the copy, want mode 0644", fi, err)
+	}
 }

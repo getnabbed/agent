@@ -167,14 +167,21 @@ and a real fault such as a full disk is reported by the last one.
     permission for group or others, checked on the open folder. The agent
     creates its work folders that way. Otherwise there is no clone, and the
     copy is created exclusively in the library like any other.
+  - It is made only if the library folder is on the download's file
+    system. A clone is always on its download's volume, and one that
+    could not be renamed into the library would be no use.
   - What is opened there must be a regular file of the agent's user with
     one name, the download's size, and not the download itself; anything
     else is removed and the copy made the ordinary way.
-  - The finished clone is renamed from there straight to its name in the
-    library, with the same refusal to replace. That is one atomic rename:
-    a clone and its download are always on one volume.
+  - The finished clone gets its permissions and is synced where it is,
+    and is then renamed straight to its name in the library, with the same
+    refusal to replace; the library folder is synced after that. So the
+    order is that of any copy, and only the place of the partial copy
+    differs. If the rename fails for another reason than a taken name,
+    the clone is removed and the file is copied the ordinary way.
   - A clone left beside the download by a crash is removed by the next
-    run, as partial copies in the library are.
+    import of that download with the fast path on, whether or not that
+    one can clone, as partial copies in the library are.
   - The clone keeps the download's extended attributes. Its group and
     any inherited ACL are those of the download's folder, as for a
     renamed or hard-linked download, not those a file created in the
