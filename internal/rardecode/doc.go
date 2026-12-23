@@ -1,9 +1,10 @@
 // Package rardecode reads RAR archives. It is a copy of
 // github.com/nwaples/rardecode/v2 at v2.4.6 (BSD 2-clause, see LICENSE)
 // with faster decoding of compressed files. What it reads, what it
-// returns and its exported names are upstream's, but for the faults of
-// its file system listed below; an archive either decoder accepts gives
-// the same bytes from both, and one upstream refuses is refused here.
+// returns and its exported names are upstream's, but for the faults in
+// its file system and its readers listed below; an archive either
+// decoder accepts gives the same bytes from both, and one upstream
+// refuses is refused here.
 //
 // The differences from upstream in how packed data is decoded:
 //
@@ -21,13 +22,17 @@
 //     everything that is not a literal or a match, is decoded by
 //     upstream's code, unchanged.
 //
-// The differences in the file system OpenFS returns (fs.go), where
-// upstream does not keep to what io/fs asks:
+// The differences in the file system OpenFS returns and in the files it
+// opens (fs.go, reader.go), where upstream does not keep to what io/fs
+// and io ask:
 //
 //   - ReadLink of a directory the archive has no entry for, as the root
 //     always is and the parent of a file archived without its directory,
 //     returns a *fs.PathError of fs.ErrInvalid, as it does for a file
 //     that is not a link. Upstream panics.
+//   - A Read into a slice of no length returns 0 and nil. On a stored
+//     file upstream never returns from one, from Reader.Read as from a
+//     file of the file system (packedFileReader.Read).
 //
 // Files named fast_*.go, fs_test.go and this file are new; the rest is
 // upstream's with the changes above. The package variable fastDecode

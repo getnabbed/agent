@@ -302,6 +302,11 @@ func (f *packedFileReader) currFile() *fileBlockHeader { return f.h }
 
 // Read reads the packed data for the current file into p.
 func (f *packedFileReader) Read(p []byte) (int, error) {
+	// The loop below ends when a byte or an error arrives, and into no
+	// room at all neither ever does.
+	if len(p) == 0 {
+		return 0, nil
+	}
 	for {
 		n, err := f.v.Read(p)
 		if err == io.EOF {

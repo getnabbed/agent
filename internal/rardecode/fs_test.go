@@ -1,11 +1,15 @@
 package rardecode
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"io"
 	"io/fs"
 	"path"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // The tests in this file hold RarFS to what io/fs asks of a file system.
@@ -163,6 +167,117 @@ func TestImpliedDirectories(t *testing.T) {
 
 			// The root of a subtree is made up too.
 			checkImpliedDir(t, sub.(*RarFS), ".")
+		})
+	}
+}
+
+// rarmapSets is where the mapping package keeps its sets, which are
+// stored, not compressed, in volumes of 700 bytes.
+const rarmapSets = "../postproc/rarmap/testdata/sets"
+
+// storedSets are sets of stored files that lie across volumes, one in
+// each format.
+var storedSets = []string{"several-files-rar700-rar5", "several-files-rar420-rar4"}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+
+	return hex.EncodeToString(sum[:])
+}
+
+// readNothing reads into a slice of no length, which io.Reader allows
+// and which is to give 0 and nil at once. A read that never returns is
+// the fault it looks for, so it waits ten seconds and no longer; the
+// goroutine of such a read cannot be stopped and ends with the test.
+func readNothing(t *testing.T, what string, r io.Reader) {
+	t.Helper()
+
+	type result struct {
+		n   int
+		err error
+	}
+
+	done := make(chan result, 1)
+
+	go func() {
+		n, err := r.Read(nil)
+		done <- result{n, err}
+	}()
+
+	select {
+	case got := <-done:
+		if got.n != 0 || got.err != nil {
+			t.Fatalf("%s: Read of no bytes = %d, %v, want 0 and nil", what, got.n, got.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s: Read of no bytes has not returned in 10 seconds", what)
+	}
+}
+
+// readAround reads all of r, with a read of no bytes before the first
+// byte and another after the first few.
+func readAround(t *testing.T, what string, r io.Reader) []byte {
+	t.Helper()
+
+	readNothing(t, what+", at the start", r)
+
+	head := make([]byte, 64)
+	if _, err := io.ReadFull(r, head); err != nil {
+		t.Fatalf("%s: read the first %d bytes: %v", what, len(head), err)
+	}
+
+	readNothing(t, what+", after 64 bytes", r)
+
+	rest, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("%s: read the rest: %v", what, err)
+	}
+
+	return append(head, rest...)
+}
+
+// TestReadOfNoBytes reads no bytes from stored files, before their
+// first byte and after some, through the file system and through
+// Reader. The read of packed data went round for ever on such a read,
+// waiting for a byte or an error.
+func TestReadOfNoBytes(t *testing.T) {
+	for _, set := range storedSets {
+		t.Run(set, func(t *testing.T) {
+			dir := filepath.Join(rarmapSets, set)
+			w := readWant(t, dir)
+			fsys := openSetFS(t, dir)
+
+			for name, sum := range w.Files {
+				f, err := fsys.Open(name)
+				if err != nil {
+					t.Fatalf("Open(%q): %v", name, err)
+				}
+
+				data := readAround(t, "Open("+name+")", f)
+				_ = f.Close()
+
+				if got := sha256Hex(data); got != sum {
+					t.Fatalf("Open(%q): sha256 %s, want %s", name, got, sum)
+				}
+			}
+
+			rc, err := OpenReader(firstVolume(t, dir))
+			if err != nil {
+				t.Fatalf("OpenReader: %v", err)
+			}
+			defer func() { _ = rc.Close() }()
+
+			for range w.Files {
+				h, err := rc.Next()
+				if err != nil {
+					t.Fatalf("Next: %v", err)
+				}
+
+				data := readAround(t, "Reader at "+h.Name, rc)
+				if got := sha256Hex(data); got != w.Files[h.Name] {
+					t.Fatalf("Reader at %s: sha256 %s, want %s", h.Name, got, w.Files[h.Name])
+				}
+			}
 		})
 	}
 }
