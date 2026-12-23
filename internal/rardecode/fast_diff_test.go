@@ -56,6 +56,20 @@ func sameBytes(t *testing.T, data []byte, pass string, maxDict, limit int64, mod
 	return same(t, allImpls, func(im impl) (*archive, error) { return im.read(data, pass, maxDict) }, limit, modes...)
 }
 
+// sameBytesApart is sameBytes for an archive that upstream may read
+// differently (differsFromUpstream): upstream and this package doing as
+// upstream does must agree, and this package as shipped must agree with
+// itself, fast loops on and off. It returns what the package as shipped
+// made.
+func sameBytesApart(t *testing.T, data []byte, pass string, maxDict, limit int64, modes ...readMode) trace {
+	t.Helper()
+
+	open := func(im impl) (*archive, error) { return im.read(data, pass, maxDict) }
+	same(t, upstreamImpls, open, limit, modes...)
+
+	return same(t, ownImpls, open, limit, modes...)
+}
+
 // vint reads a RAR 5 variable-length integer and returns it with its
 // length, or a length of 0 if there is none.
 func vint(b []byte) (uint64, int) {
@@ -206,13 +220,23 @@ func mutate(rng *rand.Rand, data []byte) []byte {
 }
 
 // TestDamaged decodes damaged copies of the small committed archives with
-// all three decoders. Whatever the damage does, they must write the same
-// bytes and fail with the same error at the same place. Set
+// every decoder. Whatever the damage does, they must write the same
+// bytes and fail with the same error at the same place: all of them for
+// a set that upstream reads as this package does, and for the others
+// (sameBytesApart) upstream with this package doing as upstream does,
+// and this package as shipped with fast loops on and off. Set
 // RARDECODE_DAMAGED to the number of copies of each to try.
 func TestDamaged(t *testing.T) {
 	rounds := 40
 	if testing.Short() || raceEnabled {
 		rounds = 8
+	}
+
+	// Half of that again where coverage is counted under the race
+	// detector (see sampled): the package's tests reach the same blocks
+	// there with four copies as with eight.
+	if testsize.Reduced() {
+		rounds = 4
 	}
 
 	if n, err := strconv.Atoi(os.Getenv("RARDECODE_DAMAGED")); err == nil {
@@ -235,6 +259,11 @@ func TestDamaged(t *testing.T) {
 				n = max(1, rounds/8)
 			}
 
+			check := sameBytes
+			if differsFromUpstream(t, name) {
+				check = sameBytesApart
+			}
+
 			for i := range n {
 				damaged := mutate(rng, data)
 
@@ -245,7 +274,7 @@ func TestDamaged(t *testing.T) {
 						}
 					}()
 
-					sameBytes(t, damaged, pass, 4<<20, 8<<20)
+					check(t, damaged, pass, 4<<20, 8<<20)
 				}()
 			}
 		})
@@ -269,14 +298,27 @@ func TestVersion7(t *testing.T) {
 		seen++
 
 		t.Run(name, func(t *testing.T) {
-			got := sameBytes(t, patched, "", 0, 64<<20)
+			check := sameBytes
+			if differsFromUpstream(t, name) {
+				check = sameBytesApart
+			}
+
+			got := check(t, patched, "", 0, 64<<20)
 			if len(got.Entries) == 0 {
 				t.Fatalf("no entry decoded: %v", got)
 			}
 
+			// A quarter of the copies of an archive over 64 KiB where
+			// coverage is counted under the race detector (see sampled):
+			// those are the ones that take the time.
+			copies := 40
+			if testsize.Reduced() && len(data) > 64<<10 {
+				copies = 10
+			}
+
 			rng := rand.New(rand.NewPCG(uint64(len(data)), 70))
-			for range 40 {
-				sameBytes(t, mutate(rng, patched), "", 4<<20, 8<<20)
+			for range copies {
+				check(t, mutate(rng, patched), "", 4<<20, 8<<20)
 			}
 		})
 	}
@@ -439,7 +481,7 @@ func TestSkippedEntries(t *testing.T) {
 
 			var first3 trace
 
-			impls, _ := sampled(allImpls, []readMode{byRead})
+			impls, _ := sampled(t, allImpls, []readMode{byRead})
 
 			for i, im := range impls {
 				got := run(im, func() (*archive, error) {

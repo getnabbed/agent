@@ -1,0 +1,9 @@
+{
+  "program": "rar700",
+  "args": "-ma5 -m3 -s -md256k",
+  "files": {
+    "a.dbf": "502f48fb6ce1b9d7982f3116ef7c2b05f2890dedeb7c3a28db506c1fd75e737e",
+    "b.dbf": "ed36470c3a14fc6aad61910308268c8d0babd96cef0e985a715d8d684c13a59b"
+  },
+  "upstream": "rardecode: invalid filter"
+}

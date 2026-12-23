@@ -64,6 +64,9 @@ const (
 	file5ExtraRedirect = 5
 	file5ExtraOwner    = 6
 
+	// file hash record types
+	file5HashBlake2sp = 0
+
 	// file encryption record flags
 	file5ExtraCryptCheckPresent = 0x0001 // password check data is present
 	file5ExtraCryptUseMac       = 0x0002 // use MAC instead of plain checksum
@@ -400,6 +403,32 @@ func parseFileOwnerRecord(b *readBuf, f *fileBlockHeader) error {
 	return nil
 }
 
+// parseFileHashRecord reads the hash record rar writes for a file when
+// asked for BLAKE2 checksums (-htb): a hash type and the hash, where
+// type 0 is BLAKE2sp and its hash is 32 bytes. As with CRC32, the last
+// block of a file holds the hash of the unpacked file, and the blocks
+// before it in earlier volumes that of their packed data, which is not
+// checked. A file with this record has no CRC32. A record of another
+// type or a short one is passed over, as upstream passes over all of
+// them, and the file is read without a check.
+func parseFileHashRecord(b readBuf, f *fileBlockHeader) {
+	if upstreamSkipsHash {
+		return
+	}
+	if b.uvarint() != file5HashBlake2sp || b.len() < blake2sSize {
+		return
+	}
+	f.sum = slices.Clone(b.bytes(blake2sSize))
+	if f.first {
+		f.hash = newBlake2sp
+	}
+}
+
+// upstreamSkipsHash makes parseFileHashRecord pass over the record as
+// upstream v2.4.6 does, which reads a file that has a BLAKE2sp hash and
+// no CRC32 without any check of its bytes. Only tests set it.
+var upstreamSkipsHash = false
+
 func (a *archive50) parseFileHeader(h *blockHeader50) (*fileBlockHeader, error) {
 	f := new(fileBlockHeader)
 
@@ -462,7 +491,7 @@ func (a *archive50) parseFileHeader(h *blockHeader50) (*fileBlockHeader, error) 
 	if h.data.len() < nlen {
 		return nil, ErrCorruptFileHeader
 	}
-	f.Name = string(h.data.bytes(nlen))
+	f.Name = restoreName(string(h.data.bytes(nlen)))
 
 	// parse optional extra records
 	for _, e := range h.extra {
@@ -473,7 +502,7 @@ func (a *archive50) parseFileHeader(h *blockHeader50) (*fileBlockHeader, error) 
 				f.errs = append(f.errs, encErr)
 			}
 		case file5ExtraHash:
-			// TODO: hash
+			parseFileHashRecord(e.data, f)
 		case file5ExtraTime:
 			err = parseFilePrecisionTimeRecord(&e.data, f)
 		case file5ExtraVersion:
