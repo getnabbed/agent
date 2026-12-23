@@ -169,6 +169,9 @@ func (r release) id(volume string, part int) string {
 type logs struct {
 	mu   sync.Mutex
 	msgs []string
+	// reread is what assembly says it read of a set written once to check
+	// it against its RAR checksums, or -1.
+	reread int64
 	// on, if set, is called with every message, in the goroutine that logs.
 	on func(msg string)
 }
@@ -180,6 +183,17 @@ func (l *logs) WithGroup(string) slog.Handler            { return l }
 func (l *logs) Handle(_ context.Context, r slog.Record) error {
 	l.mu.Lock()
 	l.msgs = append(l.msgs, r.Message)
+
+	if r.Message == msgChecked {
+		r.Attrs(func(a slog.Attr) bool {
+			if a.Key == "read_bytes" {
+				l.reread = a.Value.Int64()
+			}
+
+			return true
+		})
+	}
+
 	l.mu.Unlock()
 
 	if l.on != nil {
@@ -216,12 +230,16 @@ type outcome struct {
 	// staged says the set was laid out around volumes whose headers could
 	// not be read, and completed that assembly laid those out after repair.
 	staged, completed bool
+	// reread is how many bytes of the set's files assembly read to check
+	// them against the RAR checksums, or -1 if it did not get that far.
+	reread int64
 }
 
 const (
 	msgOnce      = "writing rar set once"
 	msgStaged    = "staging the rar volumes whose headers cannot be read"
 	msgCompleted = "laid out the rar volumes that were staged"
+	msgChecked   = "checked the rar set against its checksums"
 	msgFellBack  = "extracting the rar set the ordinary way"
 	// What assembly logs while it lays out staged volumes: after it has
 	// made room for them, and after the checkpoint describes the whole set.
@@ -275,7 +293,7 @@ func run(t *testing.T, rel release, drop map[string]bool, corrupt map[string]int
 		o.conns = 4
 	}
 
-	seen := &logs{}
+	seen := &logs{reread: -1}
 	log := slog.New(seen)
 
 	if o.onLog != nil {
@@ -324,6 +342,10 @@ func run(t *testing.T, rel release, drop map[string]bool, corrupt map[string]int
 	}
 
 	out.fellBack, out.completed = seen.has(msgFellBack), seen.has(msgCompleted)
+
+	seen.mu.Lock()
+	out.reread = seen.reread
+	seen.mu.Unlock()
 	out.Tree = workTree(t, job.Dir)
 
 	for _, n := range job.Notes.Drain() {
@@ -434,6 +456,12 @@ func TestWriteOnceMatchesOrdinaryPathOnEveryFixture(t *testing.T) {
 
 			f.holds(t, once)
 
+			// Every byte was tallied as it was written: the RAR checksums
+			// are checked without reading the files.
+			if once.reread != 0 {
+				t.Fatalf("got %d bytes read to check the RAR checksums, want none", once.reread)
+			}
+
 			direct++
 		})
 	}
@@ -482,6 +510,17 @@ func TestWriteOnceRepairsMissingArticles(t *testing.T) {
 			if !slices.ContainsFunc(once.Notes, func(n string) bool { return strings.Contains(n, "par2.repaired") }) {
 				t.Fatalf("got notes %v, want a repair", once.Notes)
 			}
+
+			// The RAR checksums are checked by reading what the repair
+			// wrote and what never arrived, not the files from end to end.
+			var size int64
+			for _, file := range once.Files {
+				size += file.Size
+			}
+
+			if once.reread <= 0 || once.reread >= size {
+				t.Fatalf("got %d of %d bytes read to check the RAR checksums, want only what was repaired", once.reread, size)
+			}
 		})
 	}
 }
@@ -526,6 +565,12 @@ func TestWriteOnceStagesVolumesWhoseHeadersAreMissing(t *testing.T) {
 
 					same(t, once, plain)
 					f.stagedAndCompleted(t, once)
+
+					// The repair wrote to the staged volume alone, which was
+					// tallied as it was copied in: nothing is read again.
+					if once.reread != 0 {
+						t.Fatalf("got %d bytes read to check the RAR checksums, want none", once.reread)
+					}
 				})
 			}
 		}
@@ -906,7 +951,7 @@ func restarted(t *testing.T, srv *usenet.TestServer, job engine.Job, dir string)
 	job.Dir, job.PayloadPath = dir, filepath.Join(dir, filepath.Base(job.PayloadPath))
 	job.Notes = &engine.Notes{}
 
-	seen := &logs{}
+	seen := &logs{reread: -1}
 	log := slog.New(seen)
 
 	e := srv.LoggedEngine(t, 2, log)
@@ -927,6 +972,10 @@ func restarted(t *testing.T, srv *usenet.TestServer, job engine.Job, dir string)
 	}
 
 	out.fellBack, out.completed = seen.has(msgFellBack), seen.has(msgCompleted)
+
+	seen.mu.Lock()
+	out.reread = seen.reread
+	seen.mu.Unlock()
 	out.Tree = workTree(t, dir)
 
 	return out
@@ -1508,7 +1557,7 @@ func TestWriteOnceKeepsTheEntryLimit(t *testing.T) {
 		job := srv.PostRelease(t, rel.files, partSize, nil, nil)
 		job.Notes = &engine.Notes{}
 
-		seen := &logs{}
+		seen := &logs{reread: -1}
 		e := srv.LoggedEngine(t, 4, slog.New(seen))
 		e.SetSinglePass(single)
 

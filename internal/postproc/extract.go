@@ -363,13 +363,19 @@ func (a *Assembler) unpack(
 		// whole first, now that PAR2 has had its say on every volume.
 		partial := dv.set.Mapping.Partial
 
+		dv.forget(repaired)
+
 		err := dv.complete(ctx, log)
 		if err == nil && partial {
 			log.Info("laid out the rar volumes that were staged", "volumes", len(dv.set.Volumes), "files", len(dv.set.Files))
 		}
 
 		if err == nil {
-			err = dv.prove(ctx, repaired)
+			err = dv.prove(ctx)
+		}
+
+		if err == nil {
+			log.Debug("checked the rar set against its checksums", "read_bytes", dv.reread)
 		}
 
 		if err != nil {

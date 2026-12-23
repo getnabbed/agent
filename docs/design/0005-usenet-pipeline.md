@@ -290,10 +290,24 @@ Assembly sees every volume, byte for byte, through
   them, and repairs them in place (`par2.RepairOptions.Open`): a rebuilt
   slice lands in the final file at its mapped place, and repair checks the
   MD5 of every volume it rebuilt.
-- The RAR checksums of the files are checked too: from the tally when it
-  covers every byte, and by reading the files after a repair or a resume.
-  This is what extraction proves, and for a release without PAR2 files it
-  is the only proof.
+- The RAR checksums of the files are checked too, from the tally. Where
+  the tally has no checksum, those bytes are read from the file first
+  (`rarmap.Tally.Fill`): the articles that never arrived, and everything
+  a repair wrote. For the second, the tally keeps its pieces apart, a
+  megabyte at most each (`Tally.Fine`), and assembly takes out the pieces
+  that share a byte with a repaired slice before it checks
+  (`Tally.Drop`, through `Mapping.Locate`), whether or not the download
+  had tallied them: an article can arrive whole, pass its yEnc checksum
+  and still be wrong, and then the tally holds the checksum of the wrong
+  bytes. So after a repair each file's RAR checksum covers the bytes the
+  repair did not touch as they were written, and the bytes it did touch
+  as they are on disk now, read back; the cost is reading what was
+  repaired, not the release. A staged volume is tallied as it is copied
+  in, and the tally of the partial set moves to the whole one
+  (`Tally.MoveTo`). After a resume there is no tally and the files are
+  read whole. This is what extraction proves, and for a release without
+  PAR2 files it is the only proof. PAR2's own check of every volume it
+  rebuilt is separate from it and unchanged.
 - The archive reader walks the headers, as extraction does, and each entry
   goes through the same entry count, output budget and name sanitising:
   names come from RAR headers and are not trusted. A file entry is not

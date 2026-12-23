@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -71,6 +72,8 @@ type directView struct {
 	names []string
 	// staged holds the current paths of the set's Staged files, by index.
 	staged []string
+	// reread counts the bytes of the set's files that prove read.
+	reread int64
 	// tallies are the download's checksums of what it wrote to each file,
 	// or nil.
 	tallies []*rarmap.Tally
@@ -473,6 +476,21 @@ func (dv *directView) complete(ctx context.Context, log *slog.Logger) error {
 		return err
 	}
 
+	// What the download tallied of the volumes it placed holds for the
+	// same bytes of the whole set; the staged volumes are tallied as they
+	// are copied in.
+	if dv.tallies != nil {
+		nv.tallies = make([]*rarmap.Tally, len(full.Files))
+
+		for k, f := range full.Files {
+			if old := dv.set.Mapping.FileIndex(f.Name); old >= 0 {
+				nv.tallies[k] = dv.tallies[old].MoveTo(full, k)
+			} else {
+				nv.tallies[k] = full.NewTally(k).Fine()
+			}
+		}
+	}
+
 	log.Debug("laying out the staged rar volumes", "volumes", len(now))
 
 	if err := nv.fill(ctx, was, now); err != nil {
@@ -495,7 +513,7 @@ func (dv *directView) complete(ctx context.Context, log *slog.Logger) error {
 
 	dv.close()
 
-	dv.set, dv.names, dv.staged, dv.tallies = nv.set, nv.names, nil, nil
+	dv.set, dv.names, dv.staged, dv.tallies = nv.set, nv.names, nil, nv.tallies
 	dv.sidecar, dv.files, dv.vols = nv.sidecar, nv.files, nv.vols
 
 	return nil
@@ -548,18 +566,53 @@ func (dv *directView) copyIn(ctx context.Context, n int, name string) error {
 			dst = dv.files[file]
 		}
 
-		_, err := dst.WriteAt(p, at)
+		if _, err := dst.WriteAt(p, at); err != nil {
+			return err
+		}
 
-		return err
+		if file != rarmap.Sidecar && dv.tallies != nil {
+			dv.tallies[file].Add(at, int64(len(p)), crc32.ChecksumIEEE(p))
+		}
+
+		return nil
 	})
 }
 
-// prove checks the files against the checksums in the RAR headers: from
-// what the download tallied while writing, if that covers every byte and
-// nothing has been repaired since, and by reading the files otherwise. It
-// is the proof extraction gives the ordinary way, and the only one for a
-// release without PAR2 files.
-func (dv *directView) prove(ctx context.Context, repaired []damage) error {
+// forget takes out of the download's tally what a repair wrote over, so
+// that prove reads those parts of the files again. Bytes the repair did
+// not touch are still vouched for by the tally. A range it cannot place
+// costs the whole tally.
+func (dv *directView) forget(repaired []damage) {
+	if dv.tallies == nil {
+		return
+	}
+
+	m := dv.set.Mapping
+
+	for _, r := range repaired {
+		// Only volumes the set holds were tallied.
+		n, ok := dv.volume(r.name)
+		if !ok || r.off >= m.Volumes[n].Size {
+			continue
+		}
+
+		err := m.Locate(n, r.off, min(r.n, m.Volumes[n].Size-r.off), func(file int, at, n int64) {
+			dv.tallies[file].Drop(at, n)
+		})
+		if err != nil {
+			dv.tallies = nil
+			return
+		}
+	}
+}
+
+// prove checks the files against the checksums in the RAR headers. Where
+// the download tallied what it wrote, only the parts the tally does not
+// cover are read: what never arrived and what a repair has written since
+// (see forget). Without a tally, as after a resume, the files are read
+// whole. It is the proof extraction gives the ordinary way, and the only
+// one for a release without PAR2 files.
+func (dv *directView) prove(ctx context.Context) error {
 	m := dv.set.Mapping
 
 	for k := range m.Files {
@@ -567,7 +620,14 @@ func (dv *directView) prove(ctx context.Context, repaired []damage) error {
 			return err
 		}
 
-		if repaired == nil && dv.tallies != nil {
+		if dv.tallies != nil {
+			n, err := dv.tallies[k].Fill(dv.files[k])
+			if err != nil {
+				return fmt.Errorf("check %q: %w", m.Files[k].Name, err)
+			}
+
+			dv.reread += n
+
 			if damaged, complete := dv.tallies[k].Check(); complete {
 				if len(damaged) > 0 {
 					return notDirect("%q does not match its checksum in volumes %v", m.Files[k].Name, damaged)
@@ -581,6 +641,8 @@ func (dv *directView) prove(ctx context.Context, repaired []damage) error {
 		if err != nil {
 			return fmt.Errorf("check %q: %w", m.Files[k].Name, err)
 		}
+
+		dv.reread += m.Files[k].Size
 
 		if len(damaged) > 0 {
 			return notDirect("%q does not match its checksum in volumes %v", m.Files[k].Name, damaged)

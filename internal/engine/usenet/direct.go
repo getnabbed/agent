@@ -625,7 +625,7 @@ func (d *download) setupDirect(m *rarmap.Mapping, files map[int]int, staged []in
 
 	r.tallies = make([]*rarmap.Tally, len(m.Files))
 	for k := range r.tallies {
-		r.tallies[k] = m.NewTally(k)
+		r.tallies[k] = m.NewTally(k).Fine()
 	}
 
 	for i, n := range r.vol {
