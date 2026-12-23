@@ -15,11 +15,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nwaples/rardecode/v2"
-
 	"github.com/getnabbed/agent/internal/engine/usenet"
 	"github.com/getnabbed/agent/internal/par2"
 	"github.com/getnabbed/agent/internal/postproc/rarmap"
+	"github.com/getnabbed/agent/internal/rardecode"
 )
 
 // A stored RAR set that the download wrote once.
