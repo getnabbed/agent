@@ -1,9 +1,11 @@
 package usenet
 
 import (
+	"log/slog"
 	"os"
 	"testing"
 
+	"github.com/getnabbed/agent/internal/fast"
 	"github.com/getnabbed/agent/internal/hotloop"
 )
 
@@ -23,8 +25,11 @@ func TestKernelsOnARaspberryPi4(t *testing.T) {
 	}
 
 	if os.Getenv(yencEnv) == "" {
-		if got, want := activeKernel().name, "neon"; got != want {
-			t.Fatalf("got kernel %s, want %s", got, want)
+		e := New(slog.New(slog.DiscardHandler), WithFast(fast.YEnc))
+		defer func() { _ = e.Close() }()
+
+		if got, failed := e.YEncKernel(); got != "neon" || len(failed) != 0 {
+			t.Fatalf("got kernel %s (failed %v), want neon", got, failed)
 		}
 	}
 }

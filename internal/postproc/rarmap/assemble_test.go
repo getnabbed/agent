@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/getnabbed/agent/internal/engine"
+	"github.com/getnabbed/agent/internal/fast/fasttest"
 	"github.com/getnabbed/agent/internal/postproc"
 	"github.com/getnabbed/agent/internal/postproc/rarmap"
 )
@@ -141,7 +142,7 @@ func TestMatchesTheAgentsExtractor(t *testing.T) {
 
 			quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-			out, err := (&postproc.Assembler{Log: quiet}).Assemble(context.Background(), job, res)
+			out, err := (&postproc.Assembler{Fast: fasttest.Set(), Log: quiet}).Assemble(context.Background(), job, res)
 			if err != nil {
 				t.Fatalf("the agent's assembly stage: %v", err)
 			}

@@ -636,7 +636,7 @@ func acrossSetup(t *testing.T, size int, toShm bool) (*Policy, string, string, [
 
 	src, data := randomFile(t, work, size)
 
-	p, _, err := NewPolicy([]string{media}, 0o644, 0o755)
+	p, _, err := newLadderPolicy([]string{media})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -803,7 +803,7 @@ func limitFileSize(t *testing.T, n uint64) {
 func TestCancelStopsAKernelCopyWithinAChunk(t *testing.T) {
 	for _, name := range []string{rungCopyFileRange, rungSendfile} {
 		t.Run(name, func(t *testing.T) {
-			p, media, _ := placeSetup(t)
+			p, media, _ := ladderSetup(t)
 			src, data := randomFile(t, filepath.Dir(media), 6*kernelChunk)
 
 			if name == rungCopyFileRange && !canCopyFileRange(t, media, media) {
@@ -866,7 +866,7 @@ func TestKilledMidCopyLeavesOnlyAPartialFile(t *testing.T) {
 		return
 	}
 
-	p, media, _ := placeSetup(t)
+	p, media, _ := ladderSetup(t)
 	src, data := randomFile(t, filepath.Dir(media), 6*kernelChunk)
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestKilledMidCopyLeavesOnlyAPartialFile$")
@@ -949,7 +949,7 @@ func crashHelper(args string) {
 		return orig(out, in, inOff, n)
 	}
 
-	p, _, err := NewPolicy([]string{media}, 0o644, 0o755)
+	p, _, err := newLadderPolicy([]string{media})
 	if err != nil {
 		os.Exit(3)
 	}
@@ -990,7 +990,7 @@ func TestPlaceBetweenGivenFolders(t *testing.T) {
 
 				t.Cleanup(func() { _, _ = os.RemoveAll(work), os.RemoveAll(media) })
 
-				p, _, err := NewPolicy([]string{media}, 0o644, 0o755)
+				p, _, err := newLadderPolicy([]string{media})
 				if err != nil {
 					t.Fatal(err)
 				}

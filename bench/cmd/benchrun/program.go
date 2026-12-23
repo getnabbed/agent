@@ -122,7 +122,7 @@ func (p *agentProgram) run(ctx context.Context, a runArgs, res *result) error {
 
 	args := []string{
 		"-nzb", a.rel.nzb, "-title", a.rel.name, "-work", filepath.Join(a.dir, "agent"), "-library", a.dest,
-		"-log-level", p.c.agentLog,
+		"-log-level", p.c.agentLog, "-fast", p.c.fast,
 	}
 
 	if p.c.tls {
@@ -163,6 +163,10 @@ func (p *agentProgram) run(ctx context.Context, a runArgs, res *result) error {
 		Stages       []stage  `json:"stages"`
 		Notes        []string `json:"notes"`
 		PeakRSSBytes int64    `json:"peak_rss_bytes"`
+		Fast         string   `json:"fast"`
+		YEncKernel   string   `json:"yenc_kernel"`
+		PAR2Kernel   string   `json:"par2_kernel"`
+		MD5Lanes     int      `json:"md5_lanes"`
 	}
 
 	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
@@ -174,6 +178,7 @@ func (p *agentProgram) run(ctx context.Context, a runArgs, res *result) error {
 	}
 
 	res.WallSeconds, res.Stages, res.Notes = rep.Seconds, rep.Stages, rep.Notes
+	res.Fast, res.YEncKernel, res.PAR2Kernel, res.MD5Lanes = rep.Fast, rep.YEncKernel, rep.PAR2Kernel, rep.MD5Lanes
 
 	// The agent's own high-water mark is exact; what wait reports also
 	// counts this process's memory at the time the child was started.

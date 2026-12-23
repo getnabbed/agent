@@ -121,14 +121,6 @@ func testKernels() []*kernel {
 	return append([]*kernel{nil}, kernels...)
 }
 
-func kernelName(k *kernel) string {
-	if k == nil {
-		return "scalar"
-	}
-
-	return k.name
-}
-
 // checkStream compares every kernel with the reference on one stream,
 // delivered whole, a byte at a time, split at every offset when it is
 // short, and in random pieces.

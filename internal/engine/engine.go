@@ -33,6 +33,10 @@ type Job struct {
 	// Notes collects what the stage did worth showing the user. It may
 	// be nil.
 	Notes *Notes
+	// Paths collects the fast paths the stage took and gave up, for the
+	// stage's fast.paths note. The stage that fills it sets it; it may be
+	// nil.
+	Paths *Paths
 }
 
 // Progress is reported by engines while downloading, about every

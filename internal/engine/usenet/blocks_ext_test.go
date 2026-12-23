@@ -14,6 +14,7 @@ import (
 
 	"github.com/getnabbed/agent/internal/engine"
 	"github.com/getnabbed/agent/internal/engine/usenet"
+	"github.com/getnabbed/agent/internal/fast"
 	"github.com/getnabbed/agent/internal/par2/par2test"
 	"github.com/getnabbed/agent/internal/postproc"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
@@ -83,7 +84,7 @@ func TestBeyondRepairByBlocks(t *testing.T) {
 				defer cancel()
 			}
 
-			e = srv.Engine(t, 4)
+			e = srv.EngineWith(t, 4, fast.StopEarly)
 			res, err = e.Download(ctx, job, nil)
 
 			return srv, job, e, res, err
@@ -99,7 +100,7 @@ func TestBeyondRepairByBlocks(t *testing.T) {
 
 				job.Notes = &engine.Notes{}
 
-				done, err := (&postproc.Assembler{Log: slog.New(slog.DiscardHandler), Fetcher: e}).Assemble(context.Background(), job, res)
+				done, err := (&postproc.Assembler{Fast: e.Fast(), Log: slog.New(slog.DiscardHandler), Fetcher: e}).Assemble(context.Background(), job, res)
 				if err != nil {
 					t.Fatalf("got %v from assembly with %d articles lost, want the file repaired", err, n)
 				}
@@ -146,6 +147,36 @@ func TestBeyondRepairByBlocks(t *testing.T) {
 			// every file, and one withheld article on each connection.
 			if n := srv.Bodies(); n > parts/2 {
 				t.Fatalf("got %d articles asked for, want the download stopped well before all %d", n, parts+1)
+			}
+		})
+
+		// With the count of blocks off the release is handled as it was
+		// before the count existed: the bytes lost are fewer than the PAR2
+		// files hold, so nothing stops the download, every article is
+		// asked for, and it is repair that finds the release short.
+		t.Run(fmt.Sprintf("slices of %d/beyond repair, stop-early off", sliceSize), func(t *testing.T) {
+			lost := order[:4]
+			if lack, have := len(lost)*article, len(files[volume]); lack >= have {
+				t.Skipf("the %d bytes lost are not fewer than the %d of recovery data", lack, have)
+			}
+
+			drop := map[string]bool{}
+			for _, part := range lost {
+				drop[fmt.Sprintf("movie.mkv-%d@test", part)] = true
+			}
+
+			for _, on := range []fast.Set{fast.None, fast.All &^ fast.StopEarly} {
+				srv := usenet.NewTestServer(t)
+				job := srv.Post(t, files, article, drop)
+
+				res, err := srv.EngineOnly(t, 4, on).Download(context.Background(), job, nil)
+				if err != nil || res.MissingArticles != len(lost) {
+					t.Fatalf("fast paths %v: got %v and %+v, want the download to finish with %d articles missing", on, err, res, len(lost))
+				}
+
+				if n := srv.Bodies(); n < int64(parts-len(lost)) {
+					t.Fatalf("fast paths %v: got %d articles served, want all %d that exist", on, n, parts+1-len(lost))
+				}
 			}
 		})
 	}
@@ -200,7 +231,7 @@ func TestBeyondRepairByBytesStillStops(t *testing.T) {
 	srv := usenet.NewTestServer(t)
 	job := srv.Post(t, files, article, drop)
 
-	_, err := srv.Engine(t, 1).Download(context.Background(), job, nil)
+	_, err := srv.EngineWith(t, 1, fast.StopEarly).Download(context.Background(), job, nil)
 
 	var f *engine.Failure
 	if !errors.As(err, &f) || f.Class != pb.FailureClass_FAILURE_CLASS_INCOMPLETE || f.Retryable {
@@ -302,7 +333,7 @@ func TestBeyondRepairByBlocksKnowsItsLimits(t *testing.T) {
 				defer cancel()
 			}
 
-			res, err := srv.Engine(t, 4).Download(ctx, job, nil)
+			res, err := srv.EngineWith(t, 4, fast.StopEarly).Download(ctx, job, nil)
 
 			if !tc.stops {
 				if err != nil || res.MissingArticles != 4 {

@@ -16,6 +16,15 @@ fi
 here=$(cd "$(dirname "$0")" && pwd)
 checkout=$(cd "$1" && pwd)
 out=$2
+
+# This bench/ hands the agent its fast paths as options (internal/fast). A
+# checkout from before those has nothing to take them.
+if [ ! -d "$checkout/internal/fast" ]; then
+	echo "$checkout has no internal/fast: it is from before the fast-path options, and this bench/ cannot drive it." >&2
+	echo "Build its own bench/cmd/benchagent instead, if it has one." >&2
+	exit 1
+fi
+
 overlay=$(mktemp)
 trap 'rm -f "$overlay"' EXIT
 

@@ -58,7 +58,7 @@ func BenchmarkPlaceCopy(b *testing.B) {
 
 	b.Cleanup(func() { _ = os.RemoveAll(media) })
 
-	pol, _, err := NewPolicy([]string{media}, 0o644, 0o755)
+	pol, _, err := newLadderPolicy([]string{media})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestPlaceCancelLatency(t *testing.T) {
 
 	t.Cleanup(func() { _ = os.RemoveAll(media) })
 
-	pol, _, err := NewPolicy([]string{media}, 0o644, 0o755)
+	pol, _, err := newLadderPolicy([]string{media})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -25,6 +25,7 @@ import (
 	"github.com/getnabbed/agent/bench/nntpd"
 	"github.com/getnabbed/agent/internal/engine"
 	"github.com/getnabbed/agent/internal/engine/usenet"
+	"github.com/getnabbed/agent/internal/fast/fasttest"
 )
 
 const articleBytes = 20_000
@@ -556,7 +557,9 @@ func TestAgentEngineDownloadsRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e := usenet.New(slog.New(slog.DiscardHandler))
+	// With the agent's fast paths on, pipelining among them, or with none,
+	// as NABBED_USENET_FAST says.
+	e := usenet.New(slog.New(slog.DiscardHandler), usenet.WithFast(fasttest.Set()))
 	defer func() { _ = e.Close() }()
 
 	e.SetProvider("local:1", p)

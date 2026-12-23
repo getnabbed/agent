@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/getnabbed/agent/internal/fast"
 )
 
 var (
@@ -34,6 +36,10 @@ type Policy struct {
 	allowed  []string
 	FileMode os.FileMode
 	DirMode  os.FileMode
+	// Fast names the fast paths that are on (internal/fast). A copy into
+	// the library goes by import: with it on, the copy ladder of copy.go;
+	// with it off, the read and write loop the agent always had.
+	Fast fast.Set
 }
 
 // NewPolicy returns a policy allowing paths under allowed. Each entry must

@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/getnabbed/agent/internal/engine"
+	"github.com/getnabbed/agent/internal/fast"
+	"github.com/getnabbed/agent/internal/fast/fasttest"
 )
 
 // TestServer exposes the fake NNTP server to the external tests in this
@@ -24,6 +26,30 @@ func (ts *TestServer) Engine(t *testing.T, conns int) *Engine {
 	return newTestEngine(t, ts.s.provider("", "", conns))
 }
 
+// EngineWith is Engine with the fast paths in on turned on as well as the
+// ones the suite runs with: for a test that is about those paths.
+func (ts *TestServer) EngineWith(t *testing.T, conns int, on fast.Set) *Engine {
+	t.Helper()
+
+	e := New(slog.New(slog.DiscardHandler), append(SuiteOptions(), WithFast(fasttest.Set()|on))...)
+	t.Cleanup(func() { _ = e.Close() })
+	e.SetProvider("p0", ts.s.provider("", "", conns))
+
+	return e
+}
+
+// EngineOnly is Engine with exactly the fast paths in on, whatever the
+// suite runs with: for a test of what a path does when it is off.
+func (ts *TestServer) EngineOnly(t *testing.T, conns int, on fast.Set) *Engine {
+	t.Helper()
+
+	e := New(slog.New(slog.DiscardHandler), WithFast(on), WithYEncKernel(os.Getenv(yencEnv)))
+	t.Cleanup(func() { _ = e.Close() })
+	e.SetProvider("p0", ts.s.provider("", "", conns))
+
+	return e
+}
+
 // Post posts files in articles of partSize bytes, leaving out the message
 // ids in drop, and returns a job for their NZB. Message ids are
 // "<name>-<part>@test", counting parts from 1.
@@ -35,9 +61,32 @@ func (ts *TestServer) Post(t *testing.T, files map[string][]byte, partSize int, 
 // Bodies counts the articles served so far.
 func (ts *TestServer) Bodies() int64 { return ts.s.bodies.Load() }
 
-// SetSinglePass turns the single pass of a release download on or off, as
-// NABBED_USENET_WRITE_ONCE does, so a test can run both ways.
-func (e *Engine) SetSinglePass(on bool) { e.singlePass, e.writeOnce = on, on }
+// yencEnv names the yEnc kernel the suite decodes with, as NABBED_YENC
+// does for the agent.
+const yencEnv = "NABBED_YENC"
+
+// SuiteOptions are the options the suite's engines are made with: the fast
+// paths NABBED_USENET_FAST names, none by default, and the kernel
+// NABBED_YENC names.
+func SuiteOptions() []Option {
+	return []Option{WithFast(fasttest.Set()), WithYEncKernel(os.Getenv(yencEnv))}
+}
+
+// singlePassPaths are the fast paths of the single pass of single.go.
+const singlePassPaths = fast.HashWhileWriting | fast.WriteOnce | fast.StopEarly
+
+// SetSinglePass turns the single pass of a release download on or off:
+// hashing while writing, writing a RAR set once and the count of damaged
+// blocks. A test can so run both ways whatever the suite runs with.
+func (e *Engine) SetSinglePass(on bool) {
+	if e.fast &^= singlePassPaths; on {
+		e.fast |= singlePassPaths
+	}
+}
+
+// SetFast replaces the fast paths the engine was made with. Providers
+// added before the call keep the pipelining they were given.
+func (e *Engine) SetFast(on fast.Set) { e.fast, _ = on.Resolve() }
 
 // Posted is one file of a release to post.
 type Posted struct {
@@ -104,7 +153,7 @@ func (ts *TestServer) Stall(ids ...string) {
 func (ts *TestServer) LoggedEngine(t *testing.T, conns int, log *slog.Logger) *Engine {
 	t.Helper()
 
-	e := New(log)
+	e := New(log, SuiteOptions()...)
 	t.Cleanup(func() { _ = e.Close() })
 	e.SetProvider("p0", ts.s.provider("", "", conns))
 

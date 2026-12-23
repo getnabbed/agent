@@ -210,11 +210,12 @@ it was built to measure.
 benchrun -release DIR/NAME -program agent|sabnzbd|nzbget|raw -conns 20 [-runs 3] [-serve [-rtt 20ms]] [-json results.jsonl]
 ```
 
-One line per run, and the agent's stages under it:
+One line per run, and the agent's stages and fast paths under it:
 
 ```
 agent clean-1g run 1: wall 13.15s  cpu 17.07s  peak rss 89 MiB  82 MB/s  output IDENTICAL
   stages: queue 0.00s fetch_nzb 0.00s download 9.23s verify 2.90s extract 0.75s cleanup 0.25s place 0.00s
+  fast paths: all  yenc avx2  par2 gfni512  md5 lanes 16
 ```
 
 - **wall**: from the NZB being handed over to the finished file being in
@@ -235,6 +236,23 @@ Useful flags: `-tls` (connect with TLS; the self-signed certificate is
 accepted), `-dest DIR` (where finished files go; put it on another file
 system to measure a cross-disk import), `-keep` (keep the scratch
 directory), `-label TEXT` (copied into the JSON), `-agent-log info`.
+
+**Fast paths.** The agent's fast paths (`usenet.fast`, see the main
+README) are off by default in the agent and **on by default here**: a
+benchmark measures the fast agent unless told otherwise. `-fast` takes
+what `usenet.fast` takes:
+
+```sh
+benchrun -release DIR/NAME -fast none                 # the agent as it runs with no setting
+benchrun -release DIR/NAME -fast yenc,pipelining      # two of them
+benchrun -release DIR/NAME                            # all, the same as -fast all
+```
+
+Every result line records what was on (`fast`) and what the run decoded,
+repaired and hashed with (`yenc_kernel`, `par2_kernel`, `md5_lanes`), so a
+result always says what it measured. `pi.sh` and `pimodel.sh` pass
+`-fast all`. `NABBED_YENC` and `NABBED_PAR2` in the environment still name
+a kernel, as they do for the agent, whatever `-fast` says.
 
 ### `-program agent`
 
@@ -281,7 +299,9 @@ bench/build-benchagent.sh /path/to/other/checkout /tmp/benchagent-other
 go run ./bench/cmd/benchrun -release DIR/NAME -agent-bin /tmp/benchagent-other -label other
 ```
 
-The other checkout is not changed.
+The other checkout is not changed. It must have the fast-path options
+(`internal/fast`): this `bench/` hands them to the engine, and the script
+refuses a checkout from before them.
 
 ### `-program sabnzbd` and `-program nzbget`
 

@@ -20,6 +20,7 @@ import (
 
 	"github.com/getnabbed/agent/internal/engine"
 	"github.com/getnabbed/agent/internal/engine/usenet"
+	"github.com/getnabbed/agent/internal/fast"
 	"github.com/getnabbed/agent/internal/par2"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
@@ -37,6 +38,14 @@ const sniffBytes = 1 << 20
 // PAR2 files. It implements download.Assembler.
 type Assembler struct {
 	Log *slog.Logger
+	// Fast names the fast paths that are on (internal/fast). Assembly
+	// goes by write-once, hash-while-writing, early-extract and rar-fast,
+	// and reports par2, which par2.Configure switches for the process.
+	// With none on it works as it did in v0.2.2: every file is read to
+	// verify it, archives are extracted after verification by the upstream
+	// RAR decoder, and a RAR set an earlier run wrote once is first
+	// written out as the volume files it would have been.
+	Fast fast.Set
 	// Fetcher downloads recovery volumes the engine deferred, when repair
 	// needs them. Without one, only volumes already on disk are used.
 	Fetcher Fetcher
@@ -100,6 +109,11 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 
 	log = log.With("download_id", job.ID)
 
+	// Which fast paths this assembly took, and which it gave up, goes on
+	// the download's timeline however it ends.
+	job.Paths = &engine.Paths{}
+	defer func() { job.Paths.Note(job.Notes, log) }()
+
 	// What unpack does not take of an extraction started while the
 	// download ran is stopped and deleted, however this ends.
 	defer a.dropEarly(job.Dir, log)
@@ -131,9 +145,16 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 	defer dv.close()
 
 	// A set whose volumes' names would mean something else as files is
-	// written out before anything is done with it.
-	if err := dv.usable(); err != nil {
-		if err := a.writeOut(ctx, dv, err, log); err != nil {
+	// written out before anything is done with it. So is any set when
+	// writing once is off: the download that wrote it ran with it on,
+	// before the setting was changed, and the rest is done the old way.
+	err = dv.usable()
+	if err == nil && !a.Fast.Has(fast.WriteOnce) {
+		err = errOnceOff
+	}
+
+	if err != nil {
+		if err := a.writeOut(ctx, job, dv, err, log); err != nil {
 			return nil, err
 		}
 
@@ -145,8 +166,13 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 
 // writeOut gives up handling dv as a set written once, for the reason
 // given: its volumes become the files they would have been.
-func (a *Assembler) writeOut(ctx context.Context, dv *directView, reason error, log *slog.Logger) error {
+func (a *Assembler) writeOut(ctx context.Context, job engine.Job, dv *directView, reason error, log *slog.Logger) error {
 	log.Info("extracting the rar set the ordinary way", "reason", reason)
+
+	// Turning the path off is no fallback of this download's.
+	if !errors.Is(reason, errOnceOff) {
+		job.Paths.GaveUp(fast.WriteOnce.String(), reason.Error())
+	}
 
 	if err := dv.materialise(ctx); err != nil {
 		if ctx.Err() != nil {
@@ -184,7 +210,7 @@ func (a *Assembler) unpackSet(
 
 	job.Notes = notes
 
-	if err := a.writeOut(ctx, dv, err, log); err != nil {
+	if err := a.writeOut(ctx, job, dv, err, log); err != nil {
 		return nil, err
 	}
 
@@ -245,9 +271,11 @@ func (a *Assembler) assemble(
 	// What the download hashed while it wrote the files counts as read: see
 	// par2.Hasher for what that proves.
 	var hasher *par2.Hasher
-	if proof != nil {
+	if proof != nil && a.Fast.Has(fast.HashWhileWriting) {
 		hasher = proof.Hasher
 	}
+
+	a.notePAR2(job, hasher != nil)
 
 	rep, err := par2.Verify(ctx, dv.fsys(root), set, data, par2.VerifyOptions{
 		Target: func(f *par2.File) string { return targets[f] },
@@ -312,6 +340,34 @@ func (a *Assembler) assemble(
 	index, volumes, _ = sortFiles(root, files)
 
 	return a.unpackSet(ctx, root, job, files, slices.Concat(index, volumes), dv, repairedSlices(rep, set.SliceSize), log)
+}
+
+// errOnceOff is why a RAR set written once is written out as volume files
+// when the write-once fast path is off.
+var errOnceOff = errors.New("writing once is turned off")
+
+// notePAR2 records the fast paths verification and repair of this job
+// run on. hashed says the download's own hashing stands in for reading
+// the files.
+func (a *Assembler) notePAR2(job engine.Job, hashed bool) {
+	sel := par2.Current()
+
+	if a.Fast.Has(fast.PAR2) {
+		job.Paths.Used(fast.PAR2.String(), fmt.Sprintf("%s, md5 x%d", sel.Kernel, sel.MD5Lanes))
+	}
+
+	for _, name := range sel.Failed {
+		job.Paths.Failed(fast.PAR2.String(), fmt.Sprintf("kernel %s failed its self-test", name))
+	}
+
+	switch {
+	case hashed:
+		job.Paths.Used(fast.HashWhileWriting.String(), "")
+	case a.Fast.Has(fast.HashWhileWriting) && sel.HasherOK:
+		// The download did not hash, or what it hashed is gone with the
+		// process that ran it.
+		job.Paths.GaveUp(fast.HashWhileWriting.String(), "the download left no hashes; the files are read to verify them")
+	}
 }
 
 // sortFiles sorts the downloaded files into PAR2 index files, PAR2

@@ -189,7 +189,7 @@ func buildJob(t *testing.T, s *fakeNNTP, files map[string][]byte, partSize int, 
 func newTestEngine(t *testing.T, providers ...Provider) *Engine {
 	t.Helper()
 
-	e := New(slog.New(slog.DiscardHandler))
+	e := New(slog.New(slog.DiscardHandler), SuiteOptions()...)
 	t.Cleanup(func() { _ = e.Close() })
 
 	for i, p := range providers {
@@ -287,7 +287,7 @@ func TestAHungProviderHoldsNoTransferSlot(t *testing.T) {
 	hung := newStallServer(t)
 	good := newFakeNNTP(t, "", "")
 
-	e := New(slog.New(slog.DiscardHandler))
+	e := New(slog.New(slog.DiscardHandler), SuiteOptions()...)
 	t.Cleanup(func() { _ = e.Close() })
 
 	e.transfers = make(chan struct{}, 1)
@@ -349,7 +349,7 @@ func TestMissingArticleIsReportedNotFatal(t *testing.T) {
 		t.Fatalf("result = %+v", res)
 	}
 
-	notes := job.Notes.Drain()
+	notes := otherNotes(job.Notes.Drain())
 	if len(notes) != 1 || notes[0].GetCode() != "usenet.articles_missing" || notes[0].GetAttrs()["count"] != "1" {
 		t.Fatalf("got notes %v, want one note for the missing article", notes)
 	}

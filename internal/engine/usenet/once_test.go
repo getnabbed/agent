@@ -323,7 +323,7 @@ func run(t *testing.T, rel release, drop map[string]bool, corrupt map[string]int
 			o.between(t, job, e)
 		}
 
-		a := &postproc.Assembler{Log: log, Fetcher: e}
+		a := &postproc.Assembler{Fast: e.Fast(), Log: log, Fetcher: e}
 
 		var done *engine.Result
 		if done, err = a.Assemble(context.Background(), job, res); err == nil {
@@ -349,6 +349,11 @@ func run(t *testing.T, rel release, drop map[string]bool, corrupt map[string]int
 	out.Tree = workTree(t, job.Dir)
 
 	for _, n := range job.Notes.Drain() {
+		// Which fast paths a run took is what the two ways differ in.
+		if n.Code == engine.CodeFastPaths {
+			continue
+		}
+
 		keys := make([]string, 0, len(n.Attrs))
 		for k, v := range n.Attrs {
 			keys = append(keys, k+"="+v)
@@ -962,7 +967,7 @@ func restarted(t *testing.T, srv *usenet.TestServer, job engine.Job, dir string)
 	res, err := e.Download(context.Background(), job, nil)
 	if err == nil {
 		var done *engine.Result
-		if done, err = (&postproc.Assembler{Log: log, Fetcher: e}).Assemble(context.Background(), job, res); err == nil {
+		if done, err = (&postproc.Assembler{Fast: e.Fast(), Log: log, Fetcher: e}).Assemble(context.Background(), job, res); err == nil {
 			out.Files = done.Files
 		}
 	}
@@ -1382,6 +1387,8 @@ func TestWriteOnceCrashStates(t *testing.T) {
 				full.Dir = job.Dir
 
 				e := srv.Engine(t, 2)
+				e.SetSinglePass(true)
+
 				if _, err := e.Download(context.Background(), full, nil); err != nil {
 					t.Fatal(err)
 				}
@@ -1566,7 +1573,7 @@ func TestWriteOnceKeepsTheEntryLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		a := &postproc.Assembler{Log: slog.New(seen), Fetcher: e, MaxEntries: 2}
+		a := &postproc.Assembler{Fast: e.Fast(), Log: slog.New(seen), Fetcher: e, MaxEntries: 2}
 
 		if _, err = a.Assemble(context.Background(), job, res); err == nil {
 			t.Fatalf("single pass %v: got four files out of an archive limited to two entries", single)

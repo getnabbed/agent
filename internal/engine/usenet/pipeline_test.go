@@ -15,15 +15,18 @@ import (
 	"time"
 
 	"github.com/getnabbed/agent/internal/engine"
+	"github.com/getnabbed/agent/internal/fast"
+	"github.com/getnabbed/agent/internal/fast/fasttest"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
 // pipeEngine returns an engine with the given read timeout (zero keeps the
-// default) and providers p0, p1, ...
+// default) and providers p0, p1, ... Pipelining is on, whatever the suite
+// runs with: it is what these tests are about.
 func pipeEngine(t *testing.T, timeout time.Duration, providers ...Provider) *Engine {
 	t.Helper()
 
-	e := New(slog.New(slog.DiscardHandler))
+	e := New(slog.New(slog.DiscardHandler), append(SuiteOptions(), WithFast(fasttest.Set()|fast.Pipelining))...)
 	t.Cleanup(func() { _ = e.Close() })
 
 	if timeout > 0 {

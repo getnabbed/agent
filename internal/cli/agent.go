@@ -213,6 +213,11 @@ func runRun(ctx context.Context, e *env, args []string) int {
 
 	rf.allowRanges = allowRanges
 
+	if err := rf.parseFast(e); err != nil {
+		fmt.Fprintf(e.stderr, "agent: %v\n", err)
+		return ExitUsage
+	}
+
 	store, l, err := openLocked(e)
 	if err != nil {
 		e.log.Error("cannot open data dir", "err", err)
@@ -293,6 +298,10 @@ func runRun(ctx context.Context, e *env, args []string) int {
 	}
 
 	lib.SetNotifier(notices)
+
+	// A copy into the library takes the copy ladder only with the import
+	// fast path on.
+	lib.Policy().Fast = rf.fastPaths
 
 	downloads, nntp, closeEngines, err := newDownloads(e, rf, state, api, hc, tokens, &library.Importer{Library: lib, Log: e.log})
 	if err != nil {

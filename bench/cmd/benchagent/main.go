@@ -1,5 +1,6 @@
 // Command benchagent runs the agent's download pipeline once, headless,
-// on one NZB, and prints a JSON report. benchrun starts it as a child so
+// on one NZB, and prints a JSON report. Every fast path is on unless
+// -fast says otherwise (the agent's own default is none). benchrun starts it as a child so
 // that its CPU time and memory are the agent's alone. See bench/README.md.
 package main
 
@@ -18,6 +19,7 @@ import (
 	"syscall"
 
 	"github.com/getnabbed/agent/bench/agentrun"
+	"github.com/getnabbed/agent/internal/fast"
 )
 
 func main() { os.Exit(run()) }
@@ -28,6 +30,7 @@ func run() int {
 		cpuProfile string
 		memProfile string
 		logLevel   string
+		fastPaths  string
 		procs      int
 	)
 
@@ -41,7 +44,17 @@ func run() int {
 	flag.StringVar(&memProfile, "memprofile", "", "write a heap profile here when the run ends")
 	flag.StringVar(&logLevel, "log-level", "warn", "debug, info, warn or error; logs go to stderr")
 	flag.IntVar(&procs, "procs", 0, "GOMAXPROCS; 0 keeps the default")
+	flag.StringVar(&fastPaths, "fast", "all", "fast paths that are on, as the agent's usenet.fast takes them: all, none or names separated by commas ("+strings.Join(fast.All.Names(), ", ")+")")
 	flag.Parse()
+
+	on, err := fast.Parse(fast.Split(fastPaths))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bad -fast:", err)
+		return 2
+	}
+
+	// The kernels are named as they are for the agent.
+	o.Fast, o.YEncKernel, o.PAR2Kernel = on, os.Getenv("NABBED_YENC"), os.Getenv("NABBED_PAR2")
 
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(logLevel)); err != nil {

@@ -18,6 +18,8 @@ func TestKernelsOnARaspberryPi4(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	configure(t, Options{Fast: true, Hasher: true})
+
 	if got, want := kernels[0].name, "neon-clmul"; got != want {
 		t.Fatalf("got kernel %s, want %s", got, want)
 	}

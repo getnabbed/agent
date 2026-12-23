@@ -98,6 +98,10 @@ func run(w io.Writer, only string, window time.Duration, runs int, jsonOnly, lis
 
 	rep.print(text)
 
+	// What is marked selected is what the agent runs with the yenc and
+	// par2 fast paths on.
+	par2.Configure(par2.Options{Fast: true, Hasher: true, Kernel: os.Getenv("NABBED_PAR2")})
+
 	var probes []hotloop.Probe
 
 	probes = append(probes, usenet.Probes()...)

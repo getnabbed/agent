@@ -19,6 +19,8 @@ import (
 	"github.com/getnabbed/agent/bench/nntpd"
 	"github.com/getnabbed/agent/internal/engine"
 	"github.com/getnabbed/agent/internal/engine/usenet"
+	"github.com/getnabbed/agent/internal/fast"
+	"github.com/getnabbed/agent/internal/fast/fasttest"
 )
 
 // earlySet is a compressed RAR 5 set of five volumes with a PAR2 index
@@ -74,7 +76,16 @@ type earlyRelease struct {
 
 // postEarly posts the files of earlySet that keep says to, under the
 // names rename gives them, without the articles drop lists per file.
+// Extraction while downloading is on whatever the suite runs with: it is
+// what these tests are about.
 func postEarly(t *testing.T, keep func(name string) bool, rename func(name string) string, drop map[string][]int) *earlyRelease {
+	t.Helper()
+
+	return postEarlyWith(t, fasttest.Set()|fast.EarlyExtract, keep, rename, drop)
+}
+
+// postEarlyWith is postEarly with exactly the fast paths in on.
+func postEarlyWith(t *testing.T, on fast.Set, keep func(name string) bool, rename func(name string) string, drop map[string][]int) *earlyRelease {
 	t.Helper()
 
 	root := t.TempDir()
@@ -136,11 +147,11 @@ func postEarly(t *testing.T, keep func(name string) bool, rename func(name strin
 	r := &earlyRelease{log: &messages{}}
 	log := slog.New(r.log)
 
-	r.eng = usenet.New(log)
+	r.eng = usenet.New(log, usenet.WithFast(on))
 	t.Cleanup(func() { _ = r.eng.Close() })
 	r.eng.SetProvider("local:1", p)
 
-	r.asm = &Assembler{Log: log, Fetcher: r.eng}
+	r.asm = &Assembler{Fast: on, Log: log, Fetcher: r.eng}
 	r.eng.SetFollower(r.asm)
 
 	work := t.TempDir()
@@ -381,7 +392,7 @@ func TestEarlyArchive(t *testing.T) {
 // One extraction ahead of a download at a time, and none when every slot
 // is taken: a finished download never waits behind two guesses.
 func TestExtractingAheadLeavesASlotFree(t *testing.T) {
-	a := &Assembler{Log: quiet}
+	a := &Assembler{Fast: fasttest.Set(), Log: quiet}
 
 	release, err := a.earlySlot()
 	if err != nil {
@@ -398,7 +409,7 @@ func TestExtractingAheadLeavesASlotFree(t *testing.T) {
 
 	release()
 
-	full := &Assembler{Log: quiet, Extractions: 1}
+	full := &Assembler{Fast: fasttest.Set(), Log: quiet, Extractions: 1}
 
 	held, err := full.extractSlot(context.Background(), quiet)
 	if err != nil {

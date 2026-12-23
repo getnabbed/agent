@@ -1,10 +1,18 @@
 package usenet
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/binary"
+	"fmt"
+	"io"
+	"log/slog"
 	"math/bits"
-	"os"
+	"runtime"
+	"slices"
 	"sync"
+
+	"golang.org/x/sys/cpu"
 )
 
 // A kernel decodes the common sequences of yEnc data lines as they arrive
@@ -30,51 +38,217 @@ type kernel struct {
 	skip int
 }
 
-// yencEnv selects the decoder kernel: "auto" or unset for the fastest the
-// CPU supports, "portable" for the pure Go one, "scalar" for none, or the
-// name of a vector kernel.
-const yencEnv = "NABBED_YENC"
-
 var portableKernel = &kernel{name: "portable", decode: decodeSWAR, minLen: 16, skip: 2}
 
 // kernels lists the kernels this CPU can run, fastest first. Vector kernels
 // are added by the architecture files.
 var kernels = []*kernel{portableKernel}
 
-// kernelByName returns the named kernel. "scalar" is the byte-wise reader
-// alone, so its kernel is nil.
-func kernelByName(name string) (k *kernel, ok bool) {
-	switch name {
-	case "", "auto":
-		return kernels[0], true
-	case "scalar":
-		return nil, true
+// baseKernel is the kernel of a reader made outside an engine, which is
+// how tests and benchmarks make them: none, so a byte at a time, unless a
+// test sets one. An engine gives its connections the kernel its options
+// chose.
+var baseKernel *kernel
+
+// scalarName names the byte-wise reader alone, with no kernel.
+const scalarName = "scalar"
+
+// kernelName is k's name, or scalarName for none.
+func kernelName(k *kernel) string {
+	if k == nil {
+		return scalarName
 	}
 
+	return k.name
+}
+
+// KernelNames returns the yEnc kernels this processor can run, fastest
+// first, ending with "scalar": the byte-wise reader alone.
+func KernelNames() []string {
+	out := make([]string, 0, len(kernels)+1)
 	for _, k := range kernels {
-		if k.name == name {
-			return k, true
+		out = append(out, k.name)
+	}
+
+	return append(out, scalarName)
+}
+
+// kernelChecks remembers which kernels passed selfTestKernel, so that the
+// engines of one process check each once.
+var kernelChecks sync.Map // *kernel -> error
+
+// chooseKernel returns the kernel articles are decoded with, and the
+// names of those that failed their check and were passed over.
+//
+// With the fast path on it is the fastest kernel the processor has: a
+// vector one, or the portable one, a word at a time in Go, where there is
+// none. With it off there is no kernel: the reader decodes a byte at a
+// time, as the agent did before it had kernels. name, when it is not
+// empty or "auto", overrides both: a kernel of KernelNames. It is for
+// diagnosis; every kernel decodes to the same bytes. A name unknown here
+// is logged and ignored.
+//
+// Every kernel is checked before use: it decodes a few kilobytes of fixed
+// input, which the byte-wise reader decodes too. One that differs is
+// logged as an error with the processor's features, and the next slower
+// one is tried; the byte-wise reader alone is the last resort.
+func chooseKernel(on bool, name string, log *slog.Logger) (k *kernel, failed []string) {
+	var try []*kernel
+	if on {
+		try = kernels
+	}
+
+	switch i := slices.IndexFunc(kernels, func(k *kernel) bool { return k.name == name }); {
+	case name == "", name == "auto":
+	case name == scalarName:
+		return nil, nil
+	case i >= 0:
+		try = kernels[i:]
+	default:
+		log.Warn("unknown yenc kernel named; ignoring it", "kernel", name, "known", KernelNames())
+	}
+
+	for _, k := range try {
+		err, checked := kernelChecks.Load(k)
+		if !checked {
+			err, _ = kernelChecks.LoadOrStore(k, selfTestKernel(k))
+		}
+
+		if err == nil {
+			return k, failed
+		}
+
+		log.Error("yenc kernel failed its self-test; not using it", "kernel", k.name, "err", err, "cpu", cpuFeatures())
+		failed = append(failed, k.name)
+	}
+
+	return nil, failed
+}
+
+// cpuFeatures names the processor features the kernels are chosen by, for
+// the log line of a failed check.
+func cpuFeatures() string {
+	var has []string
+
+	for _, f := range []struct {
+		name string
+		on   bool
+	}{
+		{"ssse3", cpu.X86.HasSSSE3}, {"sse4.1", cpu.X86.HasSSE41}, {"popcnt", cpu.X86.HasPOPCNT},
+		{"avx2", cpu.X86.HasAVX2}, {"asimd", cpu.ARM64.HasASIMD},
+	} {
+		if f.on {
+			has = append(has, f.name)
 		}
 	}
 
-	return nil, false
+	return fmt.Sprintf("%s %v, kernels %v", runtime.GOARCH, has, KernelNames())
 }
 
-// selectKernel returns the kernel a value of yencEnv names.
-func selectKernel(name string) *kernel {
-	k, ok := kernelByName(name)
-	if !ok {
-		// An unknown or unsupported name must not change results, only speed.
-		return portableKernel
+// selfTestPayload is what selfTestKernel decodes: every byte value, so every
+// escape, runs of the bytes that encode to dots, CR, LF and '=', and
+// pseudo-random bytes between them.
+func selfTestPayload() []byte {
+	out := make([]byte, 0, 6<<10)
+
+	for i := range 256 {
+		out = append(out, byte(i))
 	}
 
-	return k
+	// 0x04 encodes to '.', 0x13 to '=', 0xd6 to NUL, 0xe0 to LF, 0xe3 to CR.
+	for _, c := range []byte{0x04, 0x13, 0xd6, 0xe0, 0xe3} {
+		for range 70 {
+			out = append(out, c)
+		}
+
+		out = append(out, 0x04, c, 0x04, 0x13, c)
+	}
+
+	seed := uint32(42)
+	for len(out) < cap(out) {
+		seed = seed*1664525 + 1013904223
+		out = append(out, byte(seed>>24))
+	}
+
+	return out
 }
 
-// activeKernel is the kernel the environment selects. It is chosen at the
-// first call and not when the package's variables are set: the
-// architecture files add their kernels in init functions, which run later.
-var activeKernel = sync.OnceValue(func() *kernel { return selectKernel(os.Getenv(yencEnv)) })
+// selfTestKernel decodes a fixed article with k and with the byte-wise
+// reader alone and reports the first difference. The article is decoded
+// from three offsets of the payload, which moves every line break and
+// escape against the kernel's blocks, and fed whole and in pieces of two
+// sizes, which starts the kernel in the middle of lines and escapes.
+func selfTestKernel(k *kernel) error {
+	payload := selfTestPayload()
+	br := bufio.NewReaderSize(nil, readBufBytes)
+
+	for _, off := range []int{0, 1, 7} {
+		data := payload[off:]
+
+		// The article as it is on the wire, dots stuffed.
+		var wire []byte
+
+		for line := range bytes.SplitAfterSeq(EncodeYEnc("selftest.bin", int64(len(data)), 1, data, 1, 1), []byte("\n")) {
+			if len(line) > 0 && line[0] == '.' {
+				wire = append(wire, '.')
+			}
+
+			wire = append(wire, line...)
+		}
+
+		wire = append(wire, ".\r\n"...)
+
+		want, err := decodeWith(nil, br, wire, len(wire))
+		if err != nil || !bytes.Equal(want, data) {
+			return fmt.Errorf("the byte-wise reader failed on the article at offset %d: %w", off, err)
+		}
+
+		for _, piece := range []int{len(wire), 1000, 37} {
+			got, err := decodeWith(k, br, wire, piece)
+			if err != nil {
+				return fmt.Errorf("article at offset %d in pieces of %d: %w", off, piece, err)
+			}
+
+			if !bytes.Equal(got, want) {
+				return fmt.Errorf("article at offset %d in pieces of %d decodes differently from the byte-wise reader", off, piece)
+			}
+		}
+	}
+
+	return nil
+}
+
+// decodeWith reads the article wire through br, piece bytes at a time,
+// with k and returns what it decodes to.
+func decodeWith(k *kernel, br *bufio.Reader, wire []byte, piece int) ([]byte, error) {
+	br.Reset(&pieceReader{data: wire, piece: piece})
+
+	part, err := readArticle(br, &articleReader{kern: k})
+	if err != nil {
+		return nil, err
+	}
+
+	defer part.Release()
+
+	return bytes.Clone(part.Data), nil
+}
+
+// pieceReader reads data at most piece bytes at a time.
+type pieceReader struct {
+	data  []byte
+	piece int
+}
+
+func (r *pieceReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+
+	n := copy(p[:min(len(p), r.piece)], r.data)
+	r.data = r.data[n:]
+
+	return n, nil
+}
 
 const (
 	swarOnes  = 0x0101010101010101

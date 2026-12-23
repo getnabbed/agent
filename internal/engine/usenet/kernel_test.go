@@ -2,12 +2,22 @@ package usenet
 
 import (
 	"bytes"
+	"context"
+	"log/slog"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/cpu"
+
+	"github.com/getnabbed/agent/internal/engine"
+	"github.com/getnabbed/agent/internal/fast"
+	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
 // checkKernel calls kernel k on src from pos and checks its contract: what
@@ -164,31 +174,40 @@ func TestKernelProgress(t *testing.T) {
 	}
 }
 
-// TestKernelSelection checks which kernel a connection's reader gets: the
-// fastest one the CPU has unless the environment names another, and the
-// portable one for a name that is unknown here.
+// TestKernelSelection checks which kernel an engine's connections get:
+// the portable one with the fast path off, the fastest the CPU has with
+// it on, and the one named whichever it is.
 func TestKernelSelection(t *testing.T) {
-	if got := selectKernel(""); got != kernels[0] {
-		t.Fatalf("got kernel %s by default, want the fastest, %s", kernelName(got), kernels[0].name)
+	log := slog.New(slog.DiscardHandler)
+
+	choose := func(on bool, name string) *kernel {
+		k, failed := chooseKernel(on, name, log)
+		if len(failed) != 0 {
+			t.Fatalf("kernels %v failed their self-test", failed)
+		}
+
+		return k
 	}
 
-	if got := selectKernel("auto"); got != kernels[0] {
-		t.Fatalf("got kernel %s for auto, want the fastest, %s", kernelName(got), kernels[0].name)
-	}
+	for _, name := range []string{"", "auto", "no such kernel"} {
+		if got := choose(true, name); got != kernels[0] {
+			t.Fatalf("got kernel %s for %q with the fast path on, want the fastest, %s", kernelName(got), name, kernels[0].name)
+		}
 
-	if got := selectKernel("scalar"); got != nil {
-		t.Fatalf("got kernel %s for scalar, want none", got.name)
-	}
-
-	for _, name := range []string{"portable", "no such kernel"} {
-		if got := selectKernel(name); got != portableKernel {
-			t.Fatalf("got kernel %s for %q, want portable", kernelName(got), name)
+		if got := choose(false, name); got != nil {
+			t.Fatalf("got kernel %s for %q with the fast path off, want none: the byte-wise reader", kernelName(got), name)
 		}
 	}
 
-	for _, k := range kernels {
-		if got := selectKernel(k.name); got != k {
-			t.Fatalf("got kernel %s for %q", kernelName(got), k.name)
+	for _, on := range []bool{false, true} {
+		if got := choose(on, "scalar"); got != nil {
+			t.Fatalf("got kernel %s for scalar, want none", got.name)
+		}
+
+		for _, k := range kernels {
+			if got := choose(on, k.name); got != k {
+				t.Fatalf("got kernel %s for %q (fast path %v)", kernelName(got), k.name, on)
+			}
 		}
 	}
 
@@ -208,9 +227,187 @@ func TestKernelSelection(t *testing.T) {
 		t.Fatalf("got %s as the fastest kernel on this CPU, want %s", kernels[0].name, fastest)
 	}
 
-	// What a new connection decodes with is what the environment selects.
-	want := selectKernel(os.Getenv(yencEnv))
-	if got := newArticleReader().kern; got != want {
-		t.Fatalf("got kernel %s in a new reader, want %s", kernelName(got), kernelName(want))
+	if names := KernelNames(); names[0] != fastest || names[len(names)-1] != "scalar" || len(names) != len(kernels)+1 {
+		t.Fatalf("got kernel names %v", names)
 	}
+}
+
+// An engine's connections decode with the kernel its options chose: over
+// a real connection to the fake server, not only in the reader's field.
+func TestEngineConnectionsUseTheChosenKernel(t *testing.T) {
+	s := newFakeNNTP(t, "", "")
+
+	for _, tc := range []struct {
+		opts []Option
+		want string
+	}{
+		{nil, "scalar"},
+		{[]Option{WithFast(fast.None)}, "scalar"},
+		{[]Option{WithFast(fast.All &^ fast.YEnc)}, "scalar"},
+		{[]Option{WithYEncKernel("portable")}, "portable"},
+		{[]Option{WithFast(fast.YEnc)}, kernels[0].name},
+		{[]Option{WithYEncKernel("scalar")}, "scalar"},
+		{[]Option{WithFast(fast.YEnc), WithYEncKernel("portable")}, "portable"},
+		{[]Option{WithYEncKernel(kernels[0].name)}, kernels[0].name},
+	} {
+		e := New(slog.New(slog.DiscardHandler), tc.opts...)
+		e.SetProvider("p", s.provider("", "", 2))
+
+		if got, failed := e.YEncKernel(); got != tc.want || len(failed) != 0 {
+			t.Fatalf("got kernel %s (failed %v), want %s", got, failed, tc.want)
+		}
+
+		c, err := e.pool("p").dial(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got := kernelName(c.articles.kern); got != tc.want {
+			t.Fatalf("got kernel %s on a connection, want %s", got, tc.want)
+		}
+
+		_ = c.close()
+		_ = e.Close()
+	}
+}
+
+// brokenYEnc is k with one decoded byte in a thousand wrong.
+func brokenYEnc(k *kernel) *kernel {
+	bad := *k
+	bad.name = "broken-" + k.name
+	calls := 0
+
+	bad.decode = func(dst, src []byte, pos int) (nSrc, nDst, nCR int) {
+		nSrc, nDst, nCR = k.decode(dst, src, pos)
+
+		if calls++; nDst > 0 && calls%3 == 0 {
+			dst[nDst-1] ^= 0x20
+		}
+
+		return nSrc, nDst, nCR
+	}
+
+	return &bad
+}
+
+// A kernel that decodes wrongly is caught when the engine is made, logged
+// as an error with the processor's features, and the next one that passes
+// is used; with none left the byte-wise reader works alone. The download
+// says so on its timeline.
+func TestSelfTestStepsDownFromABrokenKernel(t *testing.T) {
+	old := kernels
+
+	t.Cleanup(func() { kernels = old })
+
+	for _, k := range old {
+		if err := selfTestKernel(k); err != nil {
+			t.Fatalf("kernel %s fails its self-test: %v", k.name, err)
+		}
+
+		bad := brokenYEnc(k)
+		kernels = append([]*kernel{bad}, old...)
+
+		var buf bytes.Buffer
+
+		got, failed := chooseKernel(true, "", slog.New(slog.NewTextHandler(&buf, nil)))
+		if got != old[0] || !slices.Equal(failed, []string{bad.name}) {
+			t.Fatalf("got kernel %s after %v failed, want %s after %s", kernelName(got), failed, old[0].name, bad.name)
+		}
+
+		logged := buf.String()
+		if !strings.Contains(logged, "level=ERROR") || !strings.Contains(logged, "kernel="+bad.name) || !strings.Contains(logged, runtime.GOARCH) {
+			t.Fatalf("failure not logged as an error with the kernel and processor:\n%s", logged)
+		}
+
+		// Named, it steps down the same way.
+		if got, failed := chooseKernel(false, bad.name, slog.New(slog.DiscardHandler)); got != old[0] || len(failed) != 1 {
+			t.Fatalf("got kernel %s (failed %v) for a named broken kernel", kernelName(got), failed)
+		}
+	}
+
+	var all []*kernel
+	for _, k := range old {
+		all = append(all, brokenYEnc(k))
+	}
+
+	kernels = all
+
+	if got, failed := chooseKernel(true, "", slog.New(slog.DiscardHandler)); got != nil || len(failed) != len(all) {
+		t.Fatalf("got kernel %s after %d of %d failed, want the byte-wise reader alone", kernelName(got), len(failed), len(all))
+	}
+
+	// A download with the broken kernel first still gets every byte right,
+	// and its note names the kernel that failed.
+	kernels = append([]*kernel{brokenYEnc(old[0])}, old...)
+
+	s := newFakeNNTP(t, "", "")
+	job, files := buildJob(t, s, map[string][]byte{"movie.mkv": randBytes(300_000)}, 50_000, nil)
+	job.Notes = &engine.Notes{}
+
+	e := New(slog.New(slog.DiscardHandler), WithFast(fast.YEnc))
+	t.Cleanup(func() { _ = e.Close() })
+	e.SetProvider("p", s.provider("", "", 2))
+
+	if _, err := e.Download(context.Background(), job, func(engine.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(job.Dir, "data", "movie.mkv"))
+	if err != nil || !bytes.Equal(got, files["movie.mkv"]) {
+		t.Fatalf("downloaded file differs (%v)", err)
+	}
+
+	note := pathsNote(t, job.Notes.Drain())
+	if note == nil || note.GetSeverity() != pb.Severity_SEVERITY_WARNING || note.GetAttrs()["gave_up"] != "yenc" ||
+		!strings.Contains(note.GetAttrs()["reasons"], kernels[0].name+" failed its self-test") || note.GetAttrs()["detail.yenc"] != old[0].name {
+		t.Fatalf("got note %v, want a warning that names the failed kernel and the one used", note)
+	}
+}
+
+// The check itself is quick: it runs whenever an engine is made.
+func TestSelfTestIsQuick(t *testing.T) {
+	best := time.Hour
+
+	for range 5 {
+		start := time.Now()
+
+		for _, k := range kernels[:1] {
+			if err := selfTestKernel(k); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		best = min(best, time.Since(start))
+	}
+
+	t.Logf("self-test of %s: %v (best of 5)", kernels[0].name, best)
+
+	if !raceEnabled && best > 10*time.Millisecond {
+		t.Fatalf("self-test took %v, want a few milliseconds at most", best)
+	}
+}
+
+// pathsNote returns the fast.paths note among notes, or nil.
+func pathsNote(t *testing.T, notes []*pb.Note) *pb.Note {
+	t.Helper()
+
+	var found *pb.Note
+
+	for _, n := range notes {
+		if n.GetCode() == engine.CodeFastPaths {
+			if found != nil {
+				t.Fatalf("got two fast.paths notes: %v and %v", found, n)
+			}
+
+			found = n
+		}
+	}
+
+	return found
+}
+
+// otherNotes returns notes without the fast.paths note, for the tests
+// that are about the others.
+func otherNotes(notes []*pb.Note) []*pb.Note {
+	return slices.DeleteFunc(notes, func(n *pb.Note) bool { return n.GetCode() == engine.CodeFastPaths })
 }

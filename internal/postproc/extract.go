@@ -18,6 +18,7 @@ import (
 
 	"github.com/getnabbed/agent/internal/engine"
 	"github.com/getnabbed/agent/internal/engine/usenet"
+	"github.com/getnabbed/agent/internal/fast"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
@@ -178,6 +179,11 @@ type extractor struct {
 	// out, if set, is the directory entries are written to in place of
 	// extractDir, under the paths they would have there (see early.go).
 	out string
+	// fastRAR makes RAR archives be read by the in-tree decoder in place
+	// of the upstream one (the rar-fast fast path), and paths, which may
+	// be nil, is told when one was.
+	fastRAR bool
+	paths   *engine.Paths
 }
 
 // onDisk returns where the entry with the path p under extractDir is
@@ -448,6 +454,8 @@ func (a *Assembler) unpack(
 		budget:  2*input + a.slack(),
 		entries: a.maxEntries(),
 		used:    map[string]bool{},
+		fastRAR: a.Fast.Has(fast.RARFast),
+		paths:   job.Paths,
 	}
 
 	done := false
@@ -480,6 +488,10 @@ func (a *Assembler) unpack(
 		ahead = early.adopt(ctx, x, archives, data, job.Dir)
 	}
 
+	if ahead != nil {
+		job.Paths.Used(fast.EarlyExtract.String(), "")
+	}
+
 	for i, arc := range archives {
 		var (
 			volumes []string
@@ -490,7 +502,9 @@ func (a *Assembler) unpack(
 		case i == 0 && ahead != nil:
 			volumes = ahead
 		case direct && arc.kind == kindRAR:
-			volumes, err = x.rarDirect(dv, arc.name)
+			if volumes, err = x.rarDirect(dv, arc.name); err == nil {
+				job.Paths.Used(fast.WriteOnce.String(), "")
+			}
 		default:
 			volumes, err = a.extractOne(ctx, x, arc, log)
 		}

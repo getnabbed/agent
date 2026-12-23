@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/getnabbed/agent/internal/fast"
 	"github.com/getnabbed/agent/internal/par2"
 	"github.com/getnabbed/agent/internal/postproc/rarmap"
 )
@@ -38,11 +39,13 @@ import (
 // be anything else has lost nothing. A resumed run does not probe: it has
 // no hashing to continue, so its files are read back as before, and it
 // keeps writing a set once only if the checkpoint says that it was.
-
-// writeOnceEnv names the environment variable that turns the single pass
-// off when set to 0: files are then downloaded, verified and extracted as
-// separate passes.
-const writeOnceEnv = "NABBED_USENET_WRITE_ONCE"
+//
+// Each of these is a fast path of its own (internal/fast): hashing while
+// writing, writing a set once, and the count of damaged blocks that stops
+// a release early (blocks.go). The probe runs when any of them is on.
+// With all three off there is no probe: the articles are fetched in the
+// NZB's order and recovery volumes are told by their names, as before
+// any of this existed.
 
 const (
 	// probeRounds bounds how often the probe goes back for more articles
@@ -222,12 +225,15 @@ func (d *download) single(ctx context.Context, fatal context.CancelCauseFunc, in
 
 	put := p.deferVolumes(sliceSize)
 
-	if only {
+	if only && d.e.on(fast.StopEarly) {
 		p.startTally(set)
 	}
 
 	p.startDirect()
-	p.startHasher(sliceSize)
+
+	if d.e.on(fast.HashWhileWriting) {
+		p.startHasher(sliceSize)
+	}
 
 	return p.rest(), p.included, put
 }
@@ -619,7 +625,7 @@ func (d *download) discard(i int) {
 func (p *probe) startDirect() {
 	d := p.d
 
-	if !d.e.writeOnce || p.layout.Len() == 0 {
+	if !d.e.on(fast.WriteOnce) || p.layout.Len() == 0 {
 		return
 	}
 
@@ -627,11 +633,15 @@ func (p *probe) startDirect() {
 
 	if p.refused != "" {
 		d.e.log.Info("rar set takes the ordinary path", "reason", p.refused)
+		d.paths.GaveUp(fast.WriteOnce.String(), p.refused)
+
 		return
 	}
 
 	if err := d.setupDirect(m, files, staged); err != nil {
 		d.e.log.Warn("cannot lay the rar set out for writing once; it takes the ordinary path", "err", err)
+		d.paths.Failed(fast.WriteOnce.String(), fmt.Sprintf("cannot lay the set out: %v", err))
+
 		return
 	}
 

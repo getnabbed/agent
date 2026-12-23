@@ -26,7 +26,9 @@ import (
 	"github.com/getnabbed/agent/internal/download"
 	"github.com/getnabbed/agent/internal/engine"
 	"github.com/getnabbed/agent/internal/engine/usenet"
+	"github.com/getnabbed/agent/internal/fast"
 	"github.com/getnabbed/agent/internal/library"
+	"github.com/getnabbed/agent/internal/par2"
 	"github.com/getnabbed/agent/internal/postproc"
 	"github.com/getnabbed/agent/internal/store"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
@@ -56,6 +58,12 @@ type Options struct {
 	Mode pb.ImportMode
 	// Handler receives the pipeline's log records. nil discards them.
 	Handler slog.Handler
+	// Fast names the fast paths that are on, as usenet.fast does for the
+	// agent. The zero value is none of them: the agent's default.
+	Fast fast.Set
+	// YEncKernel and PAR2Kernel name a kernel, as NABBED_YENC and
+	// NABBED_PAR2 do for the agent. Empty lets the fast paths choose.
+	YEncKernel, PAR2Kernel string
 }
 
 // Stage is one timed part of the pipeline.
@@ -72,6 +80,13 @@ type File struct {
 
 // Report is the outcome of one run.
 type Report struct {
+	// Fast is the fast paths the run had on, as usenet.fast would list
+	// them, after what a failed self-test took away. YEncKernel, PAR2Kernel
+	// and MD5Lanes are what the run decoded, repaired and hashed with.
+	Fast       string `json:"fast"`
+	YEncKernel string `json:"yenc_kernel"`
+	PAR2Kernel string `json:"par2_kernel"`
+	MD5Lanes   int    `json:"md5_lanes"`
 	// State is the final download state: DONE or FAILED.
 	State string `json:"state"`
 	// Failure is the failure class and detail when State is FAILED.
@@ -125,10 +140,23 @@ func Run(ctx context.Context, o Options) (*Report, error) {
 
 	defer func() { _ = st.Close() }()
 
+	// The fast paths reach the pipeline as internal/cli hands them down.
+	on, _ := o.Fast.Resolve()
+
+	sel := par2.Configure(par2.Options{Fast: on.Has(fast.PAR2), Hasher: on.Has(fast.HashWhileWriting), Kernel: o.PAR2Kernel, Log: log})
+	engineOpts := []usenet.Option{usenet.WithFast(on), usenet.WithYEncKernel(o.YEncKernel)}
+
+	if !sel.HasherOK {
+		engineOpts = append(engineOpts, usenet.WithoutHashing())
+		on &^= fast.HashWhileWriting | fast.WriteOnce
+	}
+
 	policy, _, err := library.NewPolicy([]string{o.LibraryDir}, 0o644, 0o755)
 	if err != nil {
 		return nil, err
 	}
+
+	policy.Fast = on
 
 	lib := library.New(st, policy, log)
 
@@ -137,8 +165,10 @@ func Run(ctx context.Context, o Options) (*Report, error) {
 		return nil, fmt.Errorf("usenet provider: %w", err)
 	}
 
-	nntp := usenet.New(log)
+	nntp := usenet.New(log, engineOpts...)
 	defer func() { _ = nntp.Close() }()
+
+	yenc, _ := nntp.YEncKernel()
 
 	for i, p := range providers {
 		if p.TLS && o.TLSInsecure {
@@ -149,8 +179,10 @@ func Run(ctx context.Context, o Options) (*Report, error) {
 		nntp.SetProvider(fmt.Sprintf("local:%d", i+1), p)
 	}
 
-	asm := &postproc.Assembler{Log: log, Fetcher: nntp}
-	nntp.SetFollower(asm)
+	asm := &postproc.Assembler{Fast: on, Log: log, Fetcher: nntp}
+	if on.Has(fast.EarlyExtract) {
+		nntp.SetFollower(asm)
+	}
 
 	m, err := download.New(download.Config{
 		Store:     st,
@@ -220,7 +252,12 @@ func Run(ctx context.Context, o Options) (*Report, error) {
 
 	m.Kick()
 
-	return watch(ctx, st, rec, start)
+	rep, err := watch(ctx, st, rec, start)
+	if rep != nil {
+		rep.Fast, rep.YEncKernel, rep.PAR2Kernel, rep.MD5Lanes = on.String(), yenc, sel.Kernel, sel.MD5Lanes
+	}
+
+	return rep, err
 }
 
 // fileFetcher serves the NZB the way the payload API would.

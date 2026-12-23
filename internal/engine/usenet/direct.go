@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/getnabbed/agent/internal/fast"
 	"github.com/getnabbed/agent/internal/postproc/rarmap"
 )
 
@@ -745,6 +746,7 @@ func (d *download) resumeDirect() {
 	r, err := d.reopenDirect(st)
 	if err != nil {
 		d.e.log.Warn("cannot go on writing the rar set once; downloading its volumes again", "err", err)
+		d.paths.GaveUp(fast.WriteOnce.String(), fmt.Sprintf("the set written once so far could not be continued (%v); its volumes are downloaded again", err))
 
 		_ = d.root.RemoveAll(directDir)
 
@@ -777,7 +779,7 @@ func (d *download) resumeDirect() {
 }
 
 func (d *download) reopenDirect(st *directState) (*directRun, error) {
-	if !d.e.singlePass {
+	if !d.e.on(fast.WriteOnce) {
 		return nil, errors.New("writing once is turned off")
 	}
 
