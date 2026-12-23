@@ -15,6 +15,8 @@ import (
 	"testing"
 
 	upstream "github.com/nwaples/rardecode/v2"
+
+	"github.com/getnabbed/agent/internal/testsize"
 )
 
 // singles returns the committed sets of this package that are one file,
@@ -284,6 +286,31 @@ func TestVersion7(t *testing.T) {
 	}
 }
 
+// One damaged archive is known to make the fast loop of the RAR 5 decoder
+// give up on a symbol no code stands for and leave it to the plain loop:
+// the fourteenth damaged copy TestVersion7 makes of r5-tiny-delta. That
+// test decodes it with the fast loops only when the copy falls to them,
+// which it does not where decoders are sampled (see sampled). Here every
+// decoder reads it both ways, in every kind of run. Nothing but a coverage
+// profile shows that the copy still does what it was picked for.
+func TestFastLoopLeavesAnUnknownSymbolToThePlainLoop(t *testing.T) {
+	data := singles(t)["r5-tiny-delta"]
+
+	patched, ok := patchCompression(data, func(info uint64) uint64 { return info&^0x3f | 1 })
+	if !ok {
+		t.Fatal("cannot patch r5-tiny-delta")
+	}
+
+	rng := rand.New(rand.NewPCG(uint64(len(data)), 70))
+
+	var damaged []byte
+	for range 14 {
+		damaged = mutate(rng, patched)
+	}
+
+	compare(t, allImpls, func(im impl) (*archive, error) { return im.read(damaged, "", 4<<20) }, 8<<20, byRead, byWriteTo)
+}
+
 // TestDictionaryLimit checks that an archive asking for a larger
 // dictionary than MaxDictionarySize allows is refused before any of it
 // is allocated (GO-2025-4020), here as upstream.
@@ -367,7 +394,15 @@ func TestBrokenVolumes(t *testing.T) {
 				}
 			})
 
-			for _, keep := range []int{0, 1, 7, 64, 3000, 12345} {
+			// Where coverage is counted under the race detector (see
+			// sampled), each volume is cut at three of the six lengths,
+			// the next volume at the other three.
+			cuts := []int{0, 1, 7, 64, 3000, 12345}
+			if testsize.Reduced() {
+				cuts = [][]int{{0, 7, 3000}, {1, 64, 12345}}[i%2]
+			}
+
+			for _, keep := range cuts {
 				t.Run(name+"/cut-"+base, func(t *testing.T) {
 					dir := copySet(t, name)
 					first := firstVolume(t, dir)
@@ -388,13 +423,25 @@ func TestBrokenVolumes(t *testing.T) {
 // caller skipped; in any archive the read-ahead of one entry must not
 // reach the next.
 func TestSkippedEntries(t *testing.T) {
-	for _, name := range []string{"r5-solid", "r4-solid", "r4-auto"} {
+	for n, name := range []string{"r5-solid", "r4-solid", "r4-auto"} {
 		first := firstVolume(t, filepath.Join("testdata", "sets", name))
 
 		for pattern := range 27 {
+			// Where coverage is counted under the race detector (see
+			// sampled), a third of the patterns for each archive, those
+			// whose three digits add up to its number modulo 3: each of
+			// the first three entries is still read in full, in part and
+			// not at all in each archive, and the three archives have
+			// all 27 patterns between them.
+			if testsize.Reduced() && (pattern%3+pattern/3%3+pattern/9)%3 != n {
+				continue
+			}
+
 			var first3 trace
 
-			for i, im := range allImpls {
+			impls, _ := sampled(allImpls, []readMode{byRead})
+
+			for i, im := range impls {
 				got := run(im, func() (*archive, error) {
 					a, err := im.open(first, "")
 					if err != nil {
