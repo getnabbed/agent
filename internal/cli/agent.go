@@ -213,6 +213,11 @@ func runRun(ctx context.Context, e *env, args []string) int {
 
 	rf.allowRanges = allowRanges
 
+	if err := rf.parseFast(e); err != nil {
+		fmt.Fprintf(e.stderr, "agent: %v\n", err)
+		return ExitUsage
+	}
+
 	store, l, err := openLocked(e)
 	if err != nil {
 		e.log.Error("cannot open data dir", "err", err)

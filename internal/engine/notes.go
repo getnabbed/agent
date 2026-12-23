@@ -138,3 +138,15 @@ func truncate(s string, n int) string {
 
 	return s[:n]
 }
+
+// Append adds notes collected elsewhere, such as by a stage that kept
+// its notes aside until it knew its work would stand.
+func (n *Notes) Append(notes []*pb.Note) {
+	if n == nil || len(notes) == 0 {
+		return
+	}
+
+	n.mu.Lock()
+	n.list = append(n.list, notes...)
+	n.mu.Unlock()
+}

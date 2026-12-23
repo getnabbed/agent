@@ -26,6 +26,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/getnabbed/agent/internal/fast"
 	"github.com/getnabbed/agent/internal/logging"
 	"github.com/getnabbed/agent/internal/netguard"
 	"github.com/getnabbed/agent/internal/paths"
@@ -73,6 +74,11 @@ type Config struct {
 	Usenet struct {
 		// Provider is temporary until sources are sealed to the agent.
 		Provider Secret `yaml:"provider"`
+		// Fast names the experimental fast paths that are on: names from
+		// fast.Names, or all, or none. The default is none: the agent then
+		// works as v0.2.2 did. Load leaves the names of the paths that
+		// are on, those a named path needs included.
+		Fast FastPaths `yaml:"fast"`
 	} `yaml:"usenet"`
 
 	Library struct {
@@ -87,6 +93,42 @@ type Config struct {
 		DirMode  string `yaml:"dir_mode"`
 	} `yaml:"library"`
 }
+
+// FastPaths is a list of fast path names. In YAML it is a list, or one
+// string with commas or spaces between the names.
+type FastPaths []string
+
+// UnmarshalYAML implements yaml.Unmarshaler.
+func (f *FastPaths) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		*f = fast.Split(n.Value)
+		return nil
+	}
+
+	var list []string
+	if err := n.Decode(&list); err != nil {
+		return err
+	}
+
+	*f = list
+
+	return nil
+}
+
+// Set returns the paths the list names.
+func (f FastPaths) Set() (fast.Set, error) {
+	s, err := fast.Parse(f)
+	if err != nil {
+		return fast.None, fmt.Errorf("usenet.fast (%s): %w", EnvFast, err)
+	}
+
+	s, _ = s.Resolve()
+
+	return s, nil
+}
+
+// EnvFast names the fast paths that are on.
+const EnvFast = "NABBED_USENET_FAST"
 
 // Secret is a string that never prints.
 type Secret string
@@ -112,6 +154,7 @@ func Default() *Config {
 	c.Log.Level = "info"
 	c.Log.Format = "auto"
 	c.Downloads.MaxConcurrent = 3
+	c.Usenet.Fast = FastPaths{}
 	c.Library.FileMode = "0644"
 	c.Library.DirMode = "0755"
 
@@ -158,6 +201,13 @@ func Load(path string, getenv func(string) string) (*Config, Source, error) {
 	if err := c.applyEnv(getenv); err != nil {
 		return nil, src, err
 	}
+
+	on, err := c.Usenet.Fast.Set()
+	if err != nil {
+		return nil, src, err
+	}
+
+	c.Usenet.Fast = on.Names()
 
 	for _, m := range [][2]string{{"library.file_mode", c.Library.FileMode}, {"library.dir_mode", c.Library.DirMode}} {
 		if _, err := Mode(m[0], m[1]); err != nil {
@@ -246,6 +296,7 @@ var Env = []envVar{
 		return nil
 	}},
 	{"NABBED_NNTP", func(c *Config, v string) error { c.Usenet.Provider = Secret(v); return nil }},
+	{EnvFast, func(c *Config, v string) error { c.Usenet.Fast = fast.Split(v); return nil }},
 	{"NABBED_LIBRARY_ROOTS", func(c *Config, v string) error { c.Library.AllowedRoots = filepath.SplitList(v); return nil }},
 	{"NABBED_LIBRARY_FILE_MODE", str(func(c *Config) *string { return &c.Library.FileMode })},
 	{"NABBED_LIBRARY_DIR_MODE", str(func(c *Config) *string { return &c.Library.DirMode })},

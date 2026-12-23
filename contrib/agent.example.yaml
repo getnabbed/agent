@@ -64,3 +64,8 @@ torrent:
 #   provider: >-
 #     nntps://user:password@news.example.com:563?connections=20
 #     nntps://user:password@block.example.net:563?connections=8&backup=true
+#
+#   # Experimental fast paths, off by default: all, none, or a list of
+#   # yenc, par2, pipelining, hash-while-writing, write-once, early-extract,
+#   # rar-fast, import, stop-early. See "Fast paths" in the README.
+#   fast: [pipelining, yenc]
