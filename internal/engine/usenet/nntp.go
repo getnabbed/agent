@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/textproto"
@@ -160,7 +161,9 @@ type conn struct {
 	// start arriving, from when it was asked for.
 	replyWait time.Duration
 
-	nc      net.Conn
+	nc net.Conn
+	// in is what tp reads from. It remembers whether a read has failed.
+	in      *lineLimitConn
 	tp      *textproto.Conn
 	timeout time.Duration
 	// articles decodes the bodies read from tp's buffer.
@@ -200,7 +203,17 @@ func dial(ctx context.Context, p Provider, timeout time.Duration) (*conn, error)
 
 	c := newConn(nc, timeout)
 
-	if err := c.handshake(p); err != nil {
+	// The greeting and the login have no context of their own: closing the
+	// socket is what ends them when ctx does. Their time is bounded by the
+	// connection's deadlines, not by dctx.
+	stop := context.AfterFunc(ctx, func() { _ = nc.Close() })
+	err = c.handshake(p)
+
+	if !stop() {
+		err = ctx.Err()
+	}
+
+	if err != nil {
 		_ = c.close()
 		return nil, err
 	}
@@ -216,7 +229,7 @@ func newConn(nc net.Conn, timeout time.Duration) *conn {
 	tp := textproto.NewConn(limited)
 	tp.R = bufio.NewReaderSize(limited, readBufBytes)
 
-	return &conn{nc: nc, tp: tp, timeout: timeout, articles: newArticleReader()}
+	return &conn{nc: nc, in: limited, tp: tp, timeout: timeout, articles: newArticleReader()}
 }
 
 func (c *conn) handshake(p Provider) error {
@@ -312,13 +325,33 @@ func (c *conn) body(messageID string) (*Part, error) {
 
 func (c *conn) deadline() { _ = c.nc.SetDeadline(time.Now().Add(c.timeout)) }
 
-func (c *conn) close() error {
-	_ = c.nc.SetDeadline(time.Now().Add(2 * time.Second))
+// quitReplyBytes bounds what close reads while it waits for the provider
+// to end the connection: the reply to QUIT is one short line.
+const quitReplyBytes = 4 << 10
 
-	// With replies still due, the provider would send them all before it
-	// reached a QUIT.
-	if len(c.ahead) == 0 {
-		_, _ = c.tp.Cmd("QUIT")
+// close ends the connection. Where the provider can still be expected to
+// answer, it says QUIT and waits, for closeTimeout at most, until the
+// provider has closed its end (RFC 3977 section 5.4: the server
+// acknowledges QUIT and then closes). Only then is the provider sure to
+// have stopped counting the connection against the account, so the pool
+// keeps the connection's place under the limit until close returns.
+//
+// It does not wait on a connection with replies still due, where the
+// provider would send every one of them before it reached a QUIT, nor on
+// one whose reads have failed: the provider closed it already, or does not
+// answer. Those are closed at once.
+func (c *conn) close() error {
+	wait := closeTimeout
+	if c.timeout > 0 {
+		wait = min(wait, c.timeout)
+	}
+
+	_ = c.nc.SetDeadline(time.Now().Add(wait))
+
+	if len(c.ahead) == 0 && !c.in.failed {
+		if _, err := c.tp.Cmd("QUIT"); err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(c.tp.R, quitReplyBytes))
+		}
 	}
 
 	return c.tp.Close()
@@ -336,10 +369,16 @@ type lineLimitConn struct {
 	net.Conn
 
 	run int
+	// failed is set once a read has returned an error. It is read and
+	// written by whoever reads the connection, one goroutine at a time.
+	failed bool
 }
 
 func (c *lineLimitConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
+	if err != nil {
+		c.failed = true
+	}
 
 	for b := p[:n]; len(b) > 0; {
 		i := bytes.IndexByte(b, '\n')
