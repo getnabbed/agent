@@ -275,10 +275,20 @@ func TestDeferredKernelIsFirst(t *testing.T) {
 		t.Fatalf("got %q first among the kernels, want neon-clmul with its deferred form", kernels[0].name)
 	}
 
-	configure(t, Options{Fast: true})
+	// With the fast path on, repair gets the first kernel, unless
+	// NABBED_PAR2 names another for this run of the tests.
+	o := testOptions()
+	o.Fast = true
 
-	if active != kernels[0] {
-		t.Fatalf("got %q active, want the first kernel", active.name)
+	want := kernels[0]
+	if k, ok := kernelByName(o.Kernel); ok {
+		want = k
+	}
+
+	configure(t, o)
+
+	if active != want {
+		t.Fatalf("got %q active with %s=%q, want %q", active.name, kernelEnv, o.Kernel, want.name)
 	}
 }
 
