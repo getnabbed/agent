@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/getnabbed/agent/internal/fast"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
@@ -224,7 +225,7 @@ func TestCancelledMidCopyLeavesNothing(t *testing.T) {
 	noClone(t)
 
 	for _, mode := range []pb.ImportMode{pb.ImportMode_IMPORT_MODE_COPY, pb.ImportMode_IMPORT_MODE_MOVE} {
-		p, media, _ := placeSetup(t)
+		p, media, _ := ladderSetup(t)
 		src, data := randomFile(t, filepath.Dir(media), 3*kernelChunk)
 
 		// Straight to the copy: a rename would finish before any check.
@@ -246,7 +247,7 @@ func TestCancelledMidCopyLeavesNothing(t *testing.T) {
 
 // Place itself reports the cancellation of a move that had to copy.
 func TestPlaceCancelledBeforeACopyKeepsTheDownload(t *testing.T) {
-	p, media, src := placeSetup(t)
+	p, media, src := ladderSetup(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -275,7 +276,7 @@ func setHooks(t *testing.T, set func()) {
 // and have their permissions under the partial name before they are synced,
 // the final name appears only after the sync, and the download goes last.
 func TestCopyIsSyncedBeforeItIsNamed(t *testing.T) {
-	p, media, _ := placeSetup(t)
+	p, media, _ := ladderSetup(t)
 	src, data := randomFile(t, filepath.Dir(media), 200_000)
 	dst := filepath.Join(media, "ep.mkv")
 
@@ -334,7 +335,7 @@ func TestFailedSyncLeavesNothing(t *testing.T) {
 
 	setHooks(t, func() { hooks.syncFile = func(*os.File) error { return errDisk } })
 
-	p, media, _ := placeSetup(t)
+	p, media, _ := ladderSetup(t)
 	src, data := randomFile(t, filepath.Dir(media), 100_000)
 
 	_, err := p.Place(context.Background(), Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: pb.ImportMode_IMPORT_MODE_COPY})
@@ -352,7 +353,7 @@ func TestFailedSyncLeavesNothing(t *testing.T) {
 // A file that takes the name while the copy runs, as from another import,
 // is kept. The copy is refused and a move keeps the download.
 func TestNameTakenDuringTheCopyIsNotReplaced(t *testing.T) {
-	p, media, _ := placeSetup(t)
+	p, media, _ := ladderSetup(t)
 	src, data := randomFile(t, filepath.Dir(media), 100_000)
 	dst := filepath.Join(media, "ep.mkv")
 
@@ -402,7 +403,7 @@ func fakeClone(in *os.File, d *folder, name string) error {
 // nothing more is written, and it gets the library's permissions and goes
 // through the same sync and rename.
 func TestCloneUnderANewNameIsTheCopy(t *testing.T) {
-	p, media, _ := placeSetup(t)
+	p, media, _ := ladderSetup(t)
 	src, data := randomFile(t, filepath.Dir(media), 100_000)
 
 	synced := 0
@@ -449,7 +450,7 @@ func TestCloneUnderANewNameIsTheCopy(t *testing.T) {
 // A clone that fails, for any reason, is followed by an ordinary copy.
 func TestFailedCloneFallsBackToACopy(t *testing.T) {
 	for _, cloneErr := range []error{errors.ErrUnsupported, fs.ErrPermission, errors.New("cross-device link")} {
-		p, media, _ := placeSetup(t)
+		p, media, _ := ladderSetup(t)
 		src, data := randomFile(t, filepath.Dir(media), 100_000)
 
 		setHooks(t, func() {
@@ -474,7 +475,7 @@ func TestCloneSwappedForALinkIsNotFollowed(t *testing.T) {
 		t.Skip("symlinks need privileges on Windows")
 	}
 
-	p, media, _ := placeSetup(t)
+	p, media, _ := ladderSetup(t)
 	src, data := randomFile(t, filepath.Dir(media), 100_000)
 
 	victim := filepath.Join(media, "other.mkv")
@@ -505,4 +506,25 @@ func TestCloneSwappedForALinkIsNotFollowed(t *testing.T) {
 	if fi, err := os.Lstat(filepath.Join(media, "ep.mkv")); err != nil || !fi.Mode().IsRegular() {
 		t.Fatalf("got %v, %v at the final name, want a regular file", fi, err)
 	}
+}
+
+// ladderSetup is placeSetup with the import fast path on, whatever the
+// suite runs with: the copy ladder is what these tests are about.
+func ladderSetup(t *testing.T) (*Policy, string, string) {
+	t.Helper()
+
+	p, media, src := placeSetup(t)
+	p.Fast |= fast.Import
+
+	return p, media, src
+}
+
+// newLadderPolicy is NewPolicy with the import fast path on.
+func newLadderPolicy(allowed []string) (*Policy, []string, error) {
+	p, warnings, err := NewPolicy(allowed, 0o644, 0o755)
+	if p != nil {
+		p.Fast = fast.Import
+	}
+
+	return p, warnings, err
 }

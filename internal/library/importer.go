@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/getnabbed/agent/internal/engine"
+	"github.com/getnabbed/agent/internal/fast"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
@@ -92,16 +93,20 @@ func (im *Importer) Import(ctx context.Context, job engine.Job, res *engine.Resu
 	done := &pb.ImportCompleted{DownloadId: d.GetId(), RootId: root.GetId(), Quality: d.GetRelease().GetQuality()}
 	torrent := d.GetRelease().GetProtocol() == pb.Protocol_PROTOCOL_TORRENT
 
-	var methods []string
+	var methods, copies []string
 
 	for _, p := range plan {
-		size, method, err := im.place(ctx, job, root, policy.GetMode(), torrent, p, log)
+		size, method, copied, err := im.place(ctx, job, root, policy.GetMode(), torrent, p, log)
 		if err != nil {
 			return nil, err
 		}
 
 		if method != "" && !slices.Contains(methods, method) {
 			methods = append(methods, method)
+		}
+
+		if copied != "" && !slices.Contains(copies, copied) {
+			copies = append(copies, copied)
 		}
 
 		done.Files = append(done.Files, &pb.ImportedFile{RelativePath: p.rel, Size: uint64(max(size, 0))})
@@ -112,6 +117,14 @@ func (im *Importer) Import(ctx context.Context, job engine.Job, res *engine.Resu
 		how := strings.Join(methods, ", ")
 		job.Notes.Info("import.placed", fmt.Sprintf("Placed %d files in the library by %s", len(done.Files), how),
 			"method", how, "files", len(done.Files))
+	}
+
+	// A copy made by the ladder of copy.go is a fast path taken; the
+	// rungs say how far up the ladder the file systems let it go.
+	if len(copies) > 0 && im.Library.Policy().Fast.Has(fast.Import) {
+		paths := &engine.Paths{}
+		paths.Used(fast.Import.String(), strings.Join(copies, ", "))
+		paths.Note(job.Notes, log)
 	}
 
 	im.Library.RootUsed(ctx, root.GetId())
@@ -130,7 +143,7 @@ type placed struct {
 	replace  bool
 }
 
-func (im *Importer) place(ctx context.Context, job engine.Job, root *pb.LibraryRoot, mode pb.ImportMode, torrent bool, p placed, log *slog.Logger) (int64, string, error) {
+func (im *Importer) place(ctx context.Context, job engine.Job, root *pb.LibraryRoot, mode pb.ImportMode, torrent bool, p placed, log *slog.Logger) (size int64, method, copied string, err error) {
 	src := filepath.Join(job.Dir, filepath.FromSlash(p.src))
 	dst := filepath.Join(root.GetPath(), filepath.FromSlash(p.rel))
 
@@ -138,15 +151,15 @@ func (im *Importer) place(ctx context.Context, job engine.Job, root *pb.LibraryR
 	if errors.Is(err, fs.ErrNotExist) {
 		// A rerun after a crash: the move already happened.
 		if dfi, derr := os.Stat(dst); derr == nil && dfi.Mode().IsRegular() {
-			return dfi.Size(), "", nil
+			return dfi.Size(), "", "", nil
 		}
 	}
 
 	if err != nil {
-		return 0, "", engine.Fail(pb.FailureClass_FAILURE_CLASS_IMPORT, false, "downloaded file %s is missing", p.src)
+		return 0, "", "", engine.Fail(pb.FailureClass_FAILURE_CLASS_IMPORT, false, "downloaded file %s is missing", p.src)
 	}
 
-	method, err := im.Library.Policy().Place(ctx, Placement{Src: src, Root: root.GetPath(), Rel: p.rel, Mode: mode, Torrent: torrent, Replace: p.replace})
+	method, copied, err = im.Library.Policy().PlaceBy(ctx, Placement{Src: src, Root: root.GetPath(), Rel: p.rel, Mode: mode, Torrent: torrent, Replace: p.replace})
 	if err != nil {
 		im.Library.RootFailed(ctx, root.GetId(), err)
 	}
@@ -154,17 +167,17 @@ func (im *Importer) place(ctx context.Context, job engine.Job, root *pb.LibraryR
 	switch {
 	case err == nil:
 		log.Debug("placed file", "from", p.src, "to", p.rel, "method", method)
-		return fi.Size(), method, nil
+		return fi.Size(), method, copied, nil
 	case ctx.Err() != nil:
-		return 0, "", ctx.Err()
+		return 0, "", "", ctx.Err()
 	case errors.Is(err, ErrExists):
-		return 0, "", engine.Fail(pb.FailureClass_FAILURE_CLASS_IMPORT, false, "%s already exists in the library; remove it or pick another release", p.rel)
+		return 0, "", "", engine.Fail(pb.FailureClass_FAILURE_CLASS_IMPORT, false, "%s already exists in the library; remove it or pick another release", p.rel)
 	case errors.Is(err, ErrNotAllowed), errors.Is(err, ErrInvalid), errors.Is(err, ErrTemplateUnsafe):
 		// The local policy or the root changed; fixable without a new release.
-		return 0, "", engine.Fail(pb.FailureClass_FAILURE_CLASS_IMPORT, true, "%v", err)
+		return 0, "", "", engine.Fail(pb.FailureClass_FAILURE_CLASS_IMPORT, true, "%v", err)
 	}
 
-	return 0, "", engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "place %s: %v", p.rel, err)
+	return 0, "", "", engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "place %s: %v", p.rel, err)
 }
 
 // pickFiles returns the main video, the largest video file, and the

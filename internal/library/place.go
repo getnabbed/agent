@@ -6,12 +6,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/getnabbed/agent/internal/fast"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
@@ -66,6 +68,24 @@ type Placement struct {
 // It is safe to call again after a crash: a finished placement is detected
 // and kept.
 func (pol *Policy) Place(ctx context.Context, p Placement) (string, error) {
+	method, _, err := pol.PlaceBy(ctx, p)
+
+	return method, err
+}
+
+// PlaceBy is Place, and also returns how a copy moved the bytes: the
+// rungs of the copy ladder joined by "+" (see copy.go), "plain" for the
+// loop used with the import fast path off, and "" when nothing was copied.
+func (pol *Policy) PlaceBy(ctx context.Context, p Placement) (method, copied string, err error) {
+	var by string
+
+	method, err = pol.place(ctx, p, &by)
+
+	return method, by, err
+}
+
+// place is Place; it sets *by to how a copy moved the bytes.
+func (pol *Policy) place(ctx context.Context, p Placement, by *string) (string, error) {
 	root, err := pol.Check(p.Root)
 	if err != nil {
 		return "", err
@@ -131,7 +151,9 @@ func (pol *Policy) Place(ctx context.Context, p Placement) (string, error) {
 
 		// Different file systems, or links not supported: copy instead and
 		// keep the download.
-		return "copy", pol.copyInto(ctx, d, name, p)
+		*by, err = pol.copyIntoBy(ctx, d, name, p)
+
+		return "copy", err
 	case pb.ImportMode_IMPORT_MODE_MOVE:
 		// The mode moves with the file. A copy sets its own.
 		_ = os.Chmod(p.Src, pol.FileMode)
@@ -148,7 +170,7 @@ func (pol *Policy) Place(ctx context.Context, p Placement) (string, error) {
 			return "", fmt.Errorf("move into library: %w", err)
 		}
 
-		if err := pol.copyInto(ctx, d, name, p); err != nil {
+		if *by, err = pol.copyIntoBy(ctx, d, name, p); err != nil {
 			return "", err
 		}
 
@@ -159,7 +181,9 @@ func (pol *Policy) Place(ctx context.Context, p Placement) (string, error) {
 
 		return "copy", nil
 	case pb.ImportMode_IMPORT_MODE_COPY:
-		return "copy", pol.copyInto(ctx, d, name, p)
+		*by, err = pol.copyIntoBy(ctx, d, name, p)
+
+		return "copy", err
 	}
 
 	return "", fmt.Errorf("%w: unknown import mode %v", ErrInvalid, p.Mode)
@@ -274,12 +298,29 @@ func (pol *Policy) copyIntoBy(ctx context.Context, d *folder, name string, p Pla
 
 	tmp := partialName(name)
 
-	out, by, err := d.createPartial(in, tmp, pol.FileMode)
+	var (
+		out *os.File
+		by  string
+	)
+
+	if pol.Fast.Has(fast.Import) {
+		out, by, err = d.createPartial(in, tmp, pol.FileMode)
+	} else {
+		out, err = d.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, pol.FileMode)
+	}
+
 	if err != nil {
 		return "", fmt.Errorf("create in library: %w", err)
 	}
 
-	if by == "" {
+	switch {
+	case !pol.Fast.Has(fast.Import):
+		// The copy as it was before the ladder: read and write through
+		// io.Copy's own buffer. The reader is not a file, so io.Copy takes
+		// none of the kernel's shortcuts.
+		by = rungPlain
+		_, err = io.Copy(out, &ctxReader{ctx: ctx, r: in})
+	case by == "":
 		by, err = copyFile(ctx, out, in)
 	}
 
@@ -412,6 +453,24 @@ func (d *folder) removePartials(name string) {
 			_ = d.root.Remove(e.Name())
 		}
 	}
+}
+
+// rungPlain is what a copy with the import fast path off reports in place
+// of a rung of the ladder.
+const rungPlain = "plain"
+
+// ctxReader stops a long copy when the import is cancelled.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c *ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	return c.r.Read(p)
 }
 
 // autoMode is IMPORT_MODE_AUTO as the web app describes it: torrents are

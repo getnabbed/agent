@@ -28,7 +28,7 @@ func canCloneNew(t *testing.T, dir string) bool {
 // has the library's permissions rather than the download's, is dated now
 // rather than as the download, and never replaces a name already taken.
 func TestCopyOnAPFSIsAClone(t *testing.T) {
-	p, media, _ := placeSetup(t)
+	p, media, _ := ladderSetup(t)
 	src, data := randomFile(t, filepath.Dir(media), 3<<20+17)
 
 	if !canCloneNew(t, media) {
@@ -80,7 +80,7 @@ func TestCopyOnAPFSIsAClone(t *testing.T) {
 // The clone call itself refuses a name that exists, link or file, and
 // follows nothing there.
 func TestCloneNewNeverReplaces(t *testing.T) {
-	_, media, _ := placeSetup(t)
+	_, media, _ := ladderSetup(t)
 	src, _ := randomFile(t, filepath.Dir(media), 4096)
 
 	if !canCloneNew(t, media) {
