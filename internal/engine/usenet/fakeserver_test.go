@@ -105,6 +105,9 @@ type fakeNNTP struct {
 	held map[string]int
 	// stalled is closed to release connections held by faultStall.
 	stalled chan struct{}
+	// stalling gets a value for each request that faultStall holds, when
+	// the request arrives.
+	stalling chan struct{}
 }
 
 // wireBody caches an article in the form sent on the wire.
@@ -126,7 +129,7 @@ func newFakeNNTP(t testing.TB, user, pass string) *fakeNNTP {
 		articles: map[string][]byte{}, wire: map[string]wireBody{},
 		faults: map[string][]fault{}, requests: map[string]int{}, served: map[string]int{},
 		conns:   map[net.Conn]struct{}{},
-		stalled: make(chan struct{}),
+		stalled: make(chan struct{}), stalling: make(chan struct{}, 64),
 	}
 
 	t.Cleanup(func() {
@@ -445,7 +448,13 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 				_ = nc.Close()
 				return
 			case faultStall:
+				select {
+				case s.stalling <- struct{}{}:
+				default:
+				}
+
 				<-s.stalled
+
 				return
 			case faultError:
 				_ = tp.PrintfLine("400 try again later")
