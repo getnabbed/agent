@@ -15,6 +15,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/getnabbed/agent/internal/fast/fasttest"
 	"github.com/getnabbed/agent/internal/store"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
@@ -51,6 +52,8 @@ func newManager(t *testing.T, allowed ...string) *Manager {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	p.Fast = fasttest.Set()
 
 	return New(st, p, quiet)
 }
