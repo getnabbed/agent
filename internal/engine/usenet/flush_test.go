@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
-	"time"
 )
 
 // flushDownload returns a download of two files of four 1 kB parts each,
@@ -323,12 +322,6 @@ func TestWriteBehindLeavesFlushItsWork(t *testing.T) {
 	d, items, articles := flushDownload(t)
 	d.behind = make(chan struct{}, 1)
 
-	stop := make(chan struct{})
-
-	var wg sync.WaitGroup
-
-	wg.Go(func() { d.writeBehind(stop) })
-
 	for p := range 4 {
 		if err := d.write(decoded(t, articles[0][p]), items[0][p]); err != nil {
 			t.Fatal(err)
@@ -342,7 +335,8 @@ func TestWriteBehindLeavesFlushItsWork(t *testing.T) {
 		t.Fatalf("got %d bytes unsent and %d wake-ups after 4000 bytes, want 4000 and none", got, len(d.behind))
 	}
 
-	// Past it, the next write wakes the goroutine, which starts over.
+	// Past it, the next write leaves a wake-up. The goroutine is started
+	// only now, so that the wake-up is seen to be the write's.
 	o.unsent.Store(writeBehindBytes)
 	o.users.Add(1)
 
@@ -350,12 +344,22 @@ func TestWriteBehindLeavesFlushItsWork(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for range 2000 {
-		if o.unsent.Load() == 0 {
-			break
-		}
+	if len(d.behind) != 1 {
+		t.Fatalf("got %d wake-ups after the write past the threshold, want 1", len(d.behind))
+	}
 
-		time.Sleep(time.Millisecond)
+	stop := make(chan struct{})
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() { d.writeBehind(stop) })
+
+	// The goroutine takes a wake-up only between two rounds, and the
+	// channel holds one. So the first send here returns once the write's
+	// wake-up is taken, and the second once the round it started is over:
+	// no clock says when the goroutine has done its work.
+	for range 2 {
+		d.behind <- struct{}{}
 	}
 
 	close(stop)
