@@ -50,16 +50,7 @@ const (
 // md5WriteEach appends ps[i] to ms[i] for every i, side by side where
 // that is faster. It is the one call to change for a kernel that hashes
 // more than two streams at once.
-func md5WriteEach(ms []*md5Stream, ps [][]byte) {
-	for i := 0; i < len(ms); i += 2 {
-		if i+1 == len(ms) {
-			ms[i].write(ps[i])
-			break
-		}
-
-		md5Write2(ms[i], ps[i], ms[i+1], ps[i+1])
-	}
-}
+func md5WriteEach(ms []*md5Stream, ps [][]byte) { md5WriteMany(ms, ps) }
 
 // NewSliceHasher returns a Hasher that hashes each file slice by slice, on
 // goroutines of its own, and not in file order. It keeps up to buffer
@@ -78,6 +69,10 @@ func NewSliceHasher(sliceSize, buffer int64) *Hasher {
 	h.lanes = 1
 	if hasMD5Block2 {
 		h.lanes = sliceLanes
+	}
+
+	if md5Wide {
+		h.lanes = md5Lanes
 	}
 
 	return h
