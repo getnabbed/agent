@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -114,7 +115,7 @@ func (f *File) SliceCount(sliceSize int64) int {
 		return 0
 	}
 
-	return int((f.Size + sliceSize - 1) / sliceSize)
+	return int(min((f.Size+sliceSize-1)/sliceSize, math.MaxInt32))
 }
 
 // Slice is the checksum of one slice; the last slice of a file is hashed
