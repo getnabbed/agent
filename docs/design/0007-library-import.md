@@ -101,7 +101,8 @@ its outputs in `internal/library/testdata/naming.json` and
      random name (`.<name>.<8 hex>.nabbed-partial`), sync it, then rename
      it into place. Nothing planted under that name is followed. A rerun
      first removes partial copies of the same file left by a crash. How
-     the bytes get there is [the copy ladder](#the-copy-ladder).
+     the bytes get there is [the copy ladder](#the-copy-ladder); its
+     macOS clone is the one partial copy made outside the library folder.
    - **HARDLINK:** a link, falling back to a copy when links fail. A name
      already taken is a collision, not a reason to copy.
    - **AUTO:** torrents are hard-linked when on the same file system and
@@ -136,21 +137,59 @@ and a real fault such as a full disk is reported by the last one.
 
 | Method | Where | What it does |
 |---|---|---|
-| clone | Linux `FICLONE`: btrfs, XFS, bcachefs, ZFS 2.2 and later. macOS `clonefile`: APFS. | The copy shares the download's blocks; nothing is written. One file system only, but that includes two btrfs subvolumes, where a rename or a hard link fails. |
+| clone | Linux `FICLONE`: btrfs, XFS, bcachefs, ZFS 2.2 and later. macOS `fclonefileat`: APFS. | The copy shares the download's blocks; nothing is written. One file system only, but that includes two btrfs subvolumes, where a rename or a hard link fails. |
 | `copy_file_range` | Linux 5.3 and later | The file system copies: on the server for NFS and SMB, by sharing blocks between ZFS datasets, inside the kernel otherwise. Since Linux 5.19 it refuses two file systems of different kinds. |
 | `sendfile` | Linux | The kernel copies between its own buffers, across any two file systems. |
 | read and write | everywhere | This process copies through a 1 MiB buffer. The only method on Windows, where `CopyFileEx` would copy by path instead of through the open folder. |
 
 - **Cancelling:** kernel copies run 4 MiB per call and the import's
   cancellation is checked between calls, as it is between buffers. A
-  clone is one call; cancellation is checked before it.
-- **What stays the same:** every method writes into the same exclusively
-  created partial file (on macOS the clone call creates it, and fails if
-  the name exists), through the open folder. The permissions, the sync,
-  the no-replace rename and the folder sync follow as for any copy. The
-  copy ends where the download ends when read, not at the size it had at
-  the start. A clone is dated now, like a copy. On macOS it keeps the
-  download's extended attributes and ACL, as a rename or a hard link does.
+  clone is one call; cancellation is checked before it. Whatever made the
+  copy, cancellation is checked again once the bytes are there and once
+  more after the sync, just before the rename. Up to the rename a
+  cancelled import leaves nothing in the library and keeps the download;
+  from the rename on it finishes. A link or a rename of the download
+  itself is not started for a cancelled import.
+- **What stays the same:** every method but the macOS clone writes into
+  the same exclusively created partial file, through the open folder. The
+  permissions, the sync, the no-replace rename and the folder sync follow
+  as for any copy. The copy ends where the download ends when read, not at
+  the size it had at the start. A clone is dated now, like a copy.
+- **The macOS clone** is the one copy that cannot be created and held
+  open in one step: `fclonefileat` makes the file by name and returns no
+  descriptor, so it has to be opened by name afterwards. In a folder
+  someone else can write to, that name could be given to another file in
+  between, such as a hard link to a file of the agent's user, which would
+  then be made readable and published. So the clone is never made in the
+  library (`internal/library/clone.go`):
+  - It is made beside the download, under a partial name, and only if
+    that folder is the agent's alone: owned by its user, with no write
+    permission for group or others, checked on the open folder. The agent
+    creates its work folders that way. Otherwise there is no clone, and the
+    copy is created exclusively in the library like any other.
+  - It is made only if the library folder is on the download's file
+    system. A clone is always on its download's volume, and one that
+    could not be renamed into the library would be no use.
+  - What is opened there must be a regular file of the agent's user with
+    one name, the download's size, and not the download itself; anything
+    else is removed and the copy made the ordinary way.
+  - The finished clone gets its permissions and is synced where it is,
+    and is then renamed straight to its name in the library, with the same
+    refusal to replace; the library folder is synced after that. So the
+    order is that of any copy, and only the place of the partial copy
+    differs. If the rename fails for another reason than a taken name,
+    the clone is removed and the file is copied the ordinary way.
+  - A clone left beside the download by a crash is removed by the next
+    import of that download with the fast path on, whether or not that
+    one can clone, as partial copies in the library are.
+  - The clone keeps the download's extended attributes. Its group and
+    any inherited ACL are those of the download's folder, as for a
+    renamed or hard-linked download, not those a file created in the
+    library folder would get.
+  - Access granted by an ACL does not show in a folder's mode and is not
+    read. This needs no more trust than before: whoever can change the
+    download's folder can already swap the download itself, which is
+    opened, and in a move given its mode, by path.
 - **Not done:** holes in a sparse download are filled in the copy, except
   by a clone. Block cloning on Windows (ReFS) is not used.
 

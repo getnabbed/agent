@@ -197,16 +197,7 @@ func checkAll(ctx context.Context, fsys fs.FS, set *Set, found []string, out []F
 		workers = defaultWorkers()
 	}
 
-	// A file is hashed by one goroutine where its two MD5s can be paired
-	// and by two elsewhere, and its blocks count against the memory bound.
-	perFile := 2
-	if md5Paired {
-		perFile = 1
-	}
-
-	atOnce := max(1, min(int64(workers/perFile), hashMemory/planHash(set.SliceSize, true).memory(set.SliceSize)))
-
-	return forEach(ctx, len(found), int(atOnce), func(ctx context.Context, i int) error {
+	return forEach(ctx, len(found), checksAtOnce(set, found, workers), func(ctx context.Context, i int) error {
 		if found[i] == "" {
 			return nil
 		}
@@ -218,11 +209,40 @@ func checkAll(ctx context.Context, fsys fs.FS, set *Set, found []string, out []F
 	})
 }
 
+// checksAtOnce is how many of the files found are checked at the same
+// time: as many as the workers allow, and no more than keep the blocks
+// they hold within hashMemory.
+func checksAtOnce(set *Set, found []string, workers int) int {
+	// A file is hashed by one goroutine where its two MD5s can be paired
+	// and by two elsewhere.
+	perFile := 2
+	if md5Paired {
+		perFile = 1
+	}
+
+	// A file the set has no slice checksums for is hashed whole, which
+	// holds more blocks than a paired file does. One such file sets the
+	// bound for all, since any of the files may run beside it.
+	memory := planHash(set.SliceSize, true).memory(set.SliceSize)
+
+	for i, p := range found {
+		if p != "" && set.Files[i].Slices == nil {
+			memory = max(memory, planHash(set.SliceSize, false).memory(set.SliceSize))
+
+			break
+		}
+	}
+
+	return int(max(1, min(int64(workers/perFile), hashMemory/memory)))
+}
+
 // forEach calls f for every index below n on up to workers goroutines and
 // returns the error of the lowest index that failed. The first failure
-// cancels the context the others run with.
-func forEach(ctx context.Context, n, workers int, f func(ctx context.Context, i int) error) error {
-	ctx, cancel := context.WithCancel(ctx)
+// cancels the context the others run with. When ctx ends before every
+// index was handed out it returns ctx's error, so that a caller never
+// takes the indexes that were not reached for done.
+func forEach(parent context.Context, n, workers int, f func(ctx context.Context, i int) error) error {
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
 	var (
@@ -262,7 +282,16 @@ func forEach(ctx context.Context, n, workers int, f func(ctx context.Context, i 
 		}
 	}
 
-	return cancelled
+	if cancelled != nil {
+		return cancelled
+	}
+
+	// Nothing failed, so only parent can have stopped the workers early.
+	if next.Load() < int64(n) {
+		return parent.Err()
+	}
+
+	return nil
 }
 
 func missing(f *File, sliceSize int64) FileResult {

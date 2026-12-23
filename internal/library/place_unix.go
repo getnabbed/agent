@@ -4,6 +4,7 @@ package library
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"syscall"
 
@@ -18,12 +19,17 @@ func sameDevice(src string, d *folder) bool {
 		return false
 	}
 
+	return onDeviceOf(fa, d)
+}
+
+// onDeviceOf reports whether the file fi describes is on d's file system.
+func onDeviceOf(fi fs.FileInfo, d *folder) bool {
 	fb, err := d.root.Stat(".")
 	if err != nil {
 		return false
 	}
 
-	sa, ok1 := fa.Sys().(*syscall.Stat_t)
+	sa, ok1 := fi.Sys().(*syscall.Stat_t)
 	sb, ok2 := fb.Sys().(*syscall.Stat_t)
 
 	return ok1 && ok2 && sa.Dev == sb.Dev
@@ -65,6 +71,55 @@ func (d *folder) at(fn func(fd int) error) error {
 	}
 
 	return opErr
+}
+
+// alone reports whether this process's user is the only one who can
+// create, rename or remove names in d, going by the owner and the mode of
+// the open folder.
+func (d *folder) alone() bool {
+	f, err := d.dirFile()
+	if err != nil {
+		return false
+	}
+
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+
+	owner, _, ok := ownerAndLinks(fi)
+
+	return ok && onlyOwnerWrites(fi.Mode(), owner, os.Geteuid())
+}
+
+// ownerAndLinks returns the user fi's file belongs to and how many names
+// the file has.
+func ownerAndLinks(fi fs.FileInfo) (owner int, links uint64, ok bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, false
+	}
+
+	return int(st.Uid), uint64(st.Nlink), true //nolint:unconvert // Nlink is 16 or 32 bits wide on other platforms.
+}
+
+// take renames old in the folder from to name in d, which must be on the
+// same file system. Without replace it never replaces name.
+func (d *folder) take(from *folder, old, name string, replace bool) error {
+	err := from.at(func(fromfd int) error {
+		return d.at(func(fd int) error {
+			if replace {
+				return unix.Renameat(fromfd, old, fd, name)
+			}
+
+			return renameatNoReplace(fromfd, old, fd, name)
+		})
+	})
+	if err != nil {
+		return &os.LinkError{Op: "rename", Old: old, New: name, Err: err}
+	}
+
+	return nil
 }
 
 // sync makes a rename into d durable. Failures are ignored: the file itself

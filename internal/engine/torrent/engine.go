@@ -56,10 +56,13 @@ type Config struct {
 	// Test hooks. loopbackOnly listens on loopback alone, so tests open no
 	// port to the network and Windows shows no firewall prompt. keepAlive
 	// sets anacrolix's KeepAliveTimeout, see seed in torrent_test.go.
+	// wrapStorage wraps each job's storage, so a test can watch or delay
+	// its writes.
 	noDHT        bool
 	peerAddrs    []string
 	loopbackOnly bool
 	keepAlive    time.Duration
+	wrapStorage  func(storage.ClientImpl) storage.ClientImpl
 }
 
 // Engine is the native BitTorrent engine.
@@ -178,6 +181,10 @@ func (e *Engine) Download(ctx context.Context, job engine.Job, progress func(eng
 	defer func() { _ = pc.Close() }()
 
 	spec.Storage = newFileStorage(filepath.Join(job.Dir, dataDir), pc)
+	if e.cfg.wrapStorage != nil {
+		spec.Storage = e.cfg.wrapStorage(spec.Storage)
+	}
+
 	spec.PeerAddrs = append(spec.PeerAddrs, e.cfg.peerAddrs...)
 
 	t, err := e.add(spec)
@@ -282,8 +289,17 @@ func (e *Engine) awaitInfo(ctx context.Context, t *torrent.Torrent) error {
 	}
 }
 
-// await reports progress until every byte is verified, failing the job if
+// await reports progress until the torrent is complete, failing the job if
 // nothing arrives for StallTimeout.
+//
+// Complete means every piece has been written, has passed its hash check
+// and has been synced and recorded by storage (filePiece.MarkComplete), with
+// no hash check still queued or running. BytesMissing and BytesCompleted
+// must not decide this: anacrolix counts a chunk as soon as it accepts it
+// from a peer, before the chunk is written. Returning on that count handed
+// over files that were still being written, and the Drop that follows
+// refused the writes that had not started, so they stayed short for good
+// and their pieces were never checked.
 func (e *Engine) await(ctx context.Context, t *torrent.Torrent, progress func(engine.Progress)) error {
 	tick := time.NewTicker(engine.ProgressInterval)
 	defer tick.Stop()
@@ -291,9 +307,10 @@ func (e *Engine) await(ctx context.Context, t *torrent.Torrent, progress func(en
 	total := t.Length()
 	last, lastGain := t.BytesCompleted(), time.Now()
 	meter := engine.NewMeter(lastGain, last)
+	complete := t.Complete()
 
 	for {
-		if t.BytesMissing() == 0 {
+		if complete.Bool() {
 			if progress != nil {
 				progress(engine.Progress{Bytes: total, Total: total})
 			}
@@ -302,6 +319,8 @@ func (e *Engine) await(ctx context.Context, t *torrent.Torrent, progress func(en
 		}
 
 		select {
+		case <-complete.On():
+			// Checked again above: the flag goes off while a piece is hashed.
 		case <-ctx.Done():
 			return ctx.Err()
 		case now := <-tick.C:
