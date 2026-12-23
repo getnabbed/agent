@@ -4,6 +4,7 @@ import (
 	"golang.org/x/sys/cpu"
 
 	"github.com/getnabbed/agent/internal/cpucache"
+	"github.com/getnabbed/agent/internal/hotloop"
 )
 
 func cpucacheCore() string { return cpucache.Get().Core }
@@ -30,4 +31,14 @@ func features() []string {
 	}
 
 	return fs
+}
+
+// likePi4 says whether the processor has a Raspberry Pi 4's features and
+// no others, or how it differs.
+func likePi4() string {
+	if err := hotloop.CheckPi4(); err != nil {
+		return err.Error()
+	}
+
+	return "yes"
 }

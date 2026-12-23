@@ -56,6 +56,8 @@ type report struct {
 	Machine  machine        `json:"machine"`
 	Caches   cpucache.Sizes `json:"caches"`
 	Features []string       `json:"features"`
+	Pi4      string         `json:"pi4_features,omitempty"`
+	Advice   string         `json:"advice,omitempty"`
 	Results  []result       `json:"results"`
 }
 
@@ -91,6 +93,8 @@ func run(w io.Writer, only string, window time.Duration, runs int, jsonOnly, lis
 		Version: 1, GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, GOARM: goarm(), Go: runtime.Version(),
 		CPUs: runtime.NumCPU(), Machine: readMachine(), Caches: cpucache.Get(), Features: features(),
 	}
+
+	rep.Pi4, rep.Advice = likePi4(), advice(rep.Machine)
 
 	rep.print(text)
 
@@ -216,4 +220,28 @@ func (r *report) print(w io.Writer) {
 	c := r.Caches
 	fmt.Fprintf(w, "%-12s L1d %d KiB, L2 %d KiB shared by %d (from %s)\n", "caches:", c.L1D>>10, c.L2>>10, c.L2Shared, c.Source)
 	fmt.Fprintf(w, "%-12s %s\n", "features:", strings.Join(r.Features, " "))
+
+	if r.Pi4 != "" {
+		fmt.Fprintf(w, "%-12s %s\n", "as a pi 4:", r.Pi4)
+	}
+
+	if r.Advice != "" {
+		fmt.Fprintf(w, "%-12s %s\n", "advice:", r.Advice)
+	}
+}
+
+// advice says what would make the agent faster on this machine without
+// changing the agent: the 32-bit build has no vector kernels at all, and
+// a 64-bit kernel runs the arm64 build whatever the rest of the system is,
+// because the agent is one static binary.
+func advice(m machine) string {
+	if runtime.GOARCH != "arm" {
+		return ""
+	}
+
+	if m.Kernel64 {
+		return "this is the 32-bit build on a 64-bit kernel: the arm64 build runs here and has the NEON kernels"
+	}
+
+	return "the 32-bit build has no NEON kernels: on a 64-bit kernel (arm_64bit=1 in config.txt on a Raspberry Pi 3 or later) run the arm64 build"
 }

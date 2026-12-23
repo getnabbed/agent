@@ -14,7 +14,7 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
 | Stage | Decision | Why |
 |---|---|---|
 | NNTP | Own code | The protocol is small; the value is in pooling and provider failover, which we want to control. `javi11/nntppool` decodes through `rapidyenc`, which needs cgo by default, and its API moved through v3–v5 in 2026. Our client already refuses plaintext credentials and bounds line length. |
-| yEnc | Own code | `rapidyenc` without cgo needs `GOEXPERIMENT=simd` and speeds up amd64 only. `go-newsgroups/yenc` is in-memory only and new. An article is unstuffed, decoded and checksummed in one pass from the connection's read buffer into a pooled part. Go assembly, which needs no cgo, decodes the data lines: NEON on arm64, AVX2 or SSE4 on amd64, and a word-at-a-time Go loop elsewhere (`NABBED_YENC=portable` forces it). The original byte-wise `DecodeYEnc` stays as the reference the tests compare every path with. |
+| yEnc | Own code | `rapidyenc` without cgo needs `GOEXPERIMENT=simd` and speeds up amd64 only. `go-newsgroups/yenc` is in-memory only and new. An article is unstuffed, decoded and checksummed in one pass from the connection's read buffer into a pooled part. Go assembly, which needs no cgo, decodes the data lines: NEON on arm64, AVX2 or SSE4 on amd64, and a word-at-a-time Go loop elsewhere (`NABBED_YENC=portable` forces it). The NEON kernel has no branch that depends on the data, for the small cores that pay most for a wrong guess; the one that has is kept as `NABBED_YENC=neon-branch`. The original byte-wise `DecodeYEnc` stays as the reference the tests compare every path with. |
 | PAR2 | Own code | `go-newsgroups/par2` (v0.3, BSD-3) has not validated repair against par2cmdline output; `akalin/gopar` (BSD-3) has no releases. General Reed–Solomon libraries use a different field and matrix layout. We wrote it and test it against par2cmdline fixtures: our encoder reproduces its recovery slices byte for byte, and it verifies our repairs. |
 | RAR | `nwaples/rardecode/v2` ≥ 2.2.0 | Mature, pure Go, BSD-2; multi-volume, solid and encrypted archives; reads through a caller-supplied `fs.FS`. 2.2.0 fixes GO-2025-4020 (unbounded dictionary size). |
 | 7z | `bodgit/sevenzip` | Mature, pure Go, BSD-3, multi-volume. |
@@ -93,7 +93,9 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
      so the file's MD5 and its slices' MD5s are computed side by side on
      one core by a two-lane MD5 in assembly (amd64, arm64; elsewhere on
      two goroutines with the standard library's), and files are hashed in
-     parallel.
+     parallel. Slices hashed on their own go sixteen at a time where
+     there are vector lanes for it: AVX-512, or NEON on arm64, as four
+     vectors of four lanes in step.
    - **Hashing while writing.** `par2.Hasher` takes each piece the
      downloader writes, in any order, so that `Verify` need not read back
      what it saw; "The single pass" below says how the engine uses it and
@@ -133,6 +135,17 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
      it, on 512-bit registers or 256-bit ones; a portable table kernel
      elsewhere (32-bit ARM included). The scalar code remains as the
      reference every kernel is tested against.
+     - On arm64 a table lookup is the expensive operation on the small
+       cores (three operations on a Cortex-A72, which has two vector
+       pipelines), so repair there multiplies without tables: the 8-bit
+       carry-less multiply every ARMv8 processor has, three per word by
+       Karatsuba, on six slices for each load and store of an
+       accumulator. The products are summed unreduced and reduced once
+       per tile and batch. Tiles are sized from the caches the processor
+       reports (`internal/cpucache`; a Raspberry Pi 4 has 32 KiB and a
+       1 MiB second level shared by four cores). None of this has been
+       timed on ARM hardware: `bench/armcheck` does that on a board, and
+       prints each kernel next to the one it replaced.
      - The accumulators, one per lost slice, are far larger than a cache,
        and every present slice is added to all of them. They are kept a
        tile at a time (2 KiB of each for the GFNI kernels, 8 to 32 KiB
@@ -151,7 +164,8 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
        Per core that is three times the rate of separating the bytes on
        every call.
      - Repaired files are then hashed in parallel: two side by side on a
-       core, or sixteen with AVX-512. Each is still read back in full.
+       core, or sixteen with AVX-512 or NEON. Each is still read back in
+       full.
    - **Writing.** Only rebuilt slices are written, in place, through
      `os.Root`. Missing files are created under their recovery-set names
      and never over a file that appeared since verification. Each file is

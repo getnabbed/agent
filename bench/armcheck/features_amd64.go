@@ -25,3 +25,6 @@ func features() []string {
 
 	return fs
 }
+
+// likePi4 is empty: the comparison is for the arm64 build.
+func likePi4() string { return "" }

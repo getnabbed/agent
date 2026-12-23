@@ -13,6 +13,7 @@ type machine struct {
 	Model       string `json:"model,omitempty"`
 	CPU         string `json:"cpu,omitempty"`
 	Kernel      string `json:"kernel,omitempty"`
+	Kernel64    bool   `json:"kernel_64bit,omitempty"`
 	Memory      string `json:"memory,omitempty"`
 	Clock       string `json:"clock,omitempty"`
 	Temperature string `json:"temperature,omitempty"`
@@ -49,6 +50,15 @@ func readMachine() machine {
 	m := machine{
 		Model:  readFile("/proc/device-tree/model"),
 		Kernel: readFile("/proc/sys/kernel/osrelease"),
+	}
+
+	// A 64-bit kernel says so itself where it is new enough, and otherwise
+	// tells a 32-bit program its processor is ARMv8.
+	switch arch := readFile("/proc/sys/kernel/arch"); {
+	case arch != "":
+		m.Kernel64 = arch == "aarch64" || arch == "x86_64"
+	default:
+		m.Kernel64 = cpuinfoField(info, "CPU architecture") == "8"
 	}
 
 	if m.Model == "" {
