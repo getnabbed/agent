@@ -251,8 +251,10 @@ func (rfs *RarFS) ReadLink(name string) (string, error) {
 	if node == nil {
 		return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrNotExist}
 	}
+	// A directory OpenFS made up for the parent of a file has no header,
+	// and is no more a link than a file whose header says it is not one.
 	h := node.firstBlock()
-	if h.LinkType == LinkTypeNone {
+	if h == nil || h.LinkType == LinkTypeNone {
 		return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrInvalid}
 	}
 	return h.LinkTarget, nil

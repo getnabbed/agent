@@ -1,11 +1,11 @@
 // Package rardecode reads RAR archives. It is a copy of
 // github.com/nwaples/rardecode/v2 at v2.4.6 (BSD 2-clause, see LICENSE)
 // with faster decoding of compressed files. What it reads, what it
-// returns and its exported names are upstream's; an archive either
-// decoder accepts gives the same bytes from both, and one upstream
-// refuses is refused here.
+// returns and its exported names are upstream's, but for the faults of
+// its file system listed below; an archive either decoder accepts gives
+// the same bytes from both, and one upstream refuses is refused here.
 //
-// The differences from upstream, all in how packed data is decoded:
+// The differences from upstream in how packed data is decoded:
 //
 //   - Decoders read packed data through a buffer of their own (input, in
 //     fast_input.go) and not a byte at a time through the readers under
@@ -21,8 +21,16 @@
 //     everything that is not a literal or a match, is decoded by
 //     upstream's code, unchanged.
 //
-// Files named fast_*.go and this file are new; the rest is upstream's
-// with the changes above. The package variable fastDecode turns the new
-// loops off, which the tests use to compare the two decoders on the same
-// input, next to the upstream module itself.
+// The differences in the file system OpenFS returns (fs.go), where
+// upstream does not keep to what io/fs asks:
+//
+//   - ReadLink of a directory the archive has no entry for, as the root
+//     always is and the parent of a file archived without its directory,
+//     returns a *fs.PathError of fs.ErrInvalid, as it does for a file
+//     that is not a link. Upstream panics.
+//
+// Files named fast_*.go, fs_test.go and this file are new; the rest is
+// upstream's with the changes above. The package variable fastDecode
+// turns the new loops off, which the tests use to compare the two
+// decoders on the same input, next to the upstream module itself.
 package rardecode
