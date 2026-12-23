@@ -1,8 +1,9 @@
 // Package gen builds the bench rig's releases: a seeded payload packed
 // into a multi-volume RAR set with a PAR2 set, as posters make them, then
 // yEnc-encoded into articles and described by an NZB. The RAR and PAR2
-// sets are made by the real rar and par2 programs; everything after that
-// is done here.
+// sets are made by writers in this package (rar5.go, par2enc.go), or by
+// the rar and par2 programs when asked; everything after that is done
+// here.
 package gen
 
 import (

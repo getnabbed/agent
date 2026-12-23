@@ -1,6 +1,6 @@
 // Command benchgen generates one bench release: a seeded payload packed
-// with rar and par2 as posters do, encoded into articles for benchnntp,
-// with its NZB and the expected output. See bench/README.md.
+// into a RAR set with a PAR2 set as posters do, encoded into articles for
+// benchnntp, with its NZB and the expected output. See bench/README.md.
 package main
 
 import (
@@ -42,10 +42,11 @@ func run() int {
 	flag.IntVar(&o.Method, "method", 0, "RAR compression method, 0 to 5; above 0 the payload is mixed data that packs to about half")
 	flag.BoolVar(&o.RAR4, "rar4", false, "write the RAR 4 format (rar -ma4); needs -rar to name a rar older than 7")
 	flag.StringVar(&o.Dictionary, "dict", "", "RAR dictionary size for rar -md, such as 32m; empty for rar's default")
+	flag.BoolVar(&o.SparseExpected, "sparse-expected", false, "leave a hole of the right size in place of each file in expected/, which halves a release on disk; expected.sha256 still has the checksums")
 	flag.BoolVar(&o.KeepWork, "keep-work", false, "keep the RAR and PAR2 files in OUT/NAME/work")
 	flag.BoolVar(&o.Force, "force", false, "replace an existing release")
-	flag.StringVar(&o.RAR, "rar", "rar", "rar program")
-	flag.StringVar(&o.PAR2, "par2", "par2", "par2 program (par2cmdline)")
+	flag.StringVar(&o.RAR, "rar", gen.Builtin, "what makes the RAR set: builtin (the rig's own store-mode RAR 5 writer), external (the rar program on the PATH) or the path of a rar program")
+	flag.StringVar(&o.PAR2, "par2", "", "what makes the PAR2 set: builtin (the rig's own encoder), external (par2cmdline on the PATH) or the path of a par2 program; by default builtin, or external when -rar names a program")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))

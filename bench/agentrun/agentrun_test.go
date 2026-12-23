@@ -19,15 +19,34 @@ import (
 )
 
 // TestPipelineOnGeneratedReleases generates a small release of each kind
-// with the real rar and par2 programs, serves it, and runs the agent's
-// whole pipeline on it: download, verify, repair, extract and import. The
-// imported file must be the payload, byte for byte.
+// with the generator's own RAR and PAR2 writers, serves it, and runs the
+// agent's whole pipeline on it: download, verify, repair, extract and
+// import. The imported file must be the payload, byte for byte.
 func TestPipelineOnGeneratedReleases(t *testing.T) {
+	pipelineOnGeneratedReleases(t, gen.Builtin)
+}
+
+// TestPipelineOnReleasesOfRealTools does the same on releases made with the
+// real rar and par2 programs.
+func TestPipelineOnReleasesOfRealTools(t *testing.T) {
+	needRealTools(t)
+	pipelineOnGeneratedReleases(t, gen.External)
+}
+
+// needRealTools skips a test that needs rar and par2 when either is not
+// installed.
+func needRealTools(t *testing.T) {
+	t.Helper()
+
 	for _, tool := range []string{"rar", "par2"} {
 		if _, err := exec.LookPath(tool); err != nil {
-			t.Skipf("%s is not installed; it is needed to generate releases", tool)
+			t.Skipf("%s is not installed; it is needed to generate releases with the real tools", tool)
 		}
 	}
+}
+
+func pipelineOnGeneratedReleases(t *testing.T, tools string) {
+	t.Helper()
 
 	root := t.TempDir()
 	quiet := slog.New(slog.DiscardHandler)
@@ -71,9 +90,14 @@ func TestPipelineOnGeneratedReleases(t *testing.T) {
 			Out: root, Name: c.name, Kind: c.kind, Size: 3<<20 + 12345, Seed: uint64(i) + 1,
 			VolumeBytes: 1 << 20, ArticleBytes: 64 << 10, Log: quiet,
 			Plain: c.plain, SliceBytes: c.slice, RecoveryPercent: c.recovery,
+			RAR: tools, PAR2: tools,
 		})
 		if err != nil {
 			t.Fatalf("generate %s: %v", c.name, err)
+		}
+
+		if m.PAR2Tool != tools || (!c.plain && m.RARTool != tools) {
+			t.Fatalf("got %s made with RAR tool %q and PAR2 tool %q, want %s", c.name, m.RARTool, m.PAR2Tool, tools)
 		}
 
 		if c.slice != 0 && m.SliceBytes != c.slice {
@@ -176,13 +200,19 @@ func TestPipelineOnGeneratedReleases(t *testing.T) {
 }
 
 // TestGenerateIsReproducible checks that a seed gives the same NZB and
-// expected output every time.
+// expected output every time, with the generator's own writers and, where
+// they are installed, with the real tools.
 func TestGenerateIsReproducible(t *testing.T) {
-	for _, tool := range []string{"rar", "par2"} {
-		if _, err := exec.LookPath(tool); err != nil {
-			t.Skipf("%s is not installed; it is needed to generate releases", tool)
-		}
-	}
+	t.Run("builtin", func(t *testing.T) { generateIsReproducible(t, gen.Builtin) })
+
+	t.Run("external", func(t *testing.T) {
+		needRealTools(t)
+		generateIsReproducible(t, gen.External)
+	})
+}
+
+func generateIsReproducible(t *testing.T, tools string) {
+	t.Helper()
 
 	var sums [2][3]string
 
@@ -192,6 +222,7 @@ func TestGenerateIsReproducible(t *testing.T) {
 		m, err := gen.Generate(context.Background(), gen.Options{
 			Out: root, Name: "same", Kind: gen.KindRepair, Size: 2 << 20, Seed: 42,
 			VolumeBytes: 1 << 20, ArticleBytes: 64 << 10, Log: slog.New(slog.DiscardHandler),
+			RAR: tools, PAR2: tools,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -210,5 +241,43 @@ func TestGenerateIsReproducible(t *testing.T) {
 
 	if sums[0] != sums[1] {
 		t.Fatalf("two runs with one seed differ:\n%v\n%v", sums[0], sums[1])
+	}
+}
+
+// TestSparseExpected checks that a release generated without its expected
+// payload still records the payload's size and checksum, and that the
+// placeholder takes no room.
+func TestSparseExpected(t *testing.T) {
+	root := t.TempDir()
+
+	m, err := gen.Generate(context.Background(), gen.Options{
+		Out: root, Name: "hole", Kind: gen.KindClean, Size: 2 << 20, Seed: 7,
+		VolumeBytes: 1 << 20, ArticleBytes: 64 << 10, Log: slog.New(slog.DiscardHandler),
+		SparseExpected: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := os.Stat(filepath.Join(root, "hole", "expected", "hole.mkv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if info.Size() != 2<<20 {
+		t.Fatalf("got a placeholder of %d bytes, want the payload's %d", info.Size(), 2<<20)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(root, "hole", "expected", "hole.mkv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) == m.Expected["hole.mkv"] {
+		t.Fatal("the placeholder still holds the payload")
+	}
+
+	if len(m.Expected["hole.mkv"]) != 64 {
+		t.Fatalf("got checksum %q for the payload, want a SHA-256", m.Expected["hole.mkv"])
 	}
 }

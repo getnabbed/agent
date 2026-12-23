@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -92,9 +93,13 @@ func TestCheckFindsOutputByContent(t *testing.T) {
 func TestParseScriptOutput(t *testing.T) {
 	var res result
 
-	out := "starting\n" + `{"program":"nzbget","version":"26.3","wall_seconds":14.48,"cpu_seconds":5.15,"peak_rss_mb":526.5,"status":"ok","connections":20}` + "\n"
+	out := "starting\n" + `{"program":"nzbget","version":"26.3","wall_seconds":14.48,"cpu_seconds":5.15,"peak_rss_mb":526.5,"status":"ok","connections":20,"notes":["UNRAR 7.23","profile tuned"]}` + "\n"
 	if !parseScriptOutput(out, &res) {
 		t.Fatalf("JSON report not understood")
+	}
+
+	if !slices.Contains(res.Notes, "UNRAR 7.23") || !slices.Contains(res.Notes, "profile tuned") {
+		t.Fatalf("got notes %v, want the script's among them", res.Notes)
 	}
 
 	if res.WallSeconds != 14.48 || res.CPUSeconds != 5.15 || res.PeakRSSBytes != int64(526.5*(1<<20)) {

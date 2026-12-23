@@ -49,7 +49,13 @@ func newProgram(ctx context.Context, c config, log *slog.Logger) (program, error
 			return nil, errors.New("set -rivals-dir (or BENCH_RIVALS_DIR) to the directory holding run_sabnzbd.sh and run_nzbget.sh")
 		}
 
-		script := filepath.Join(c.rivalsDir, "run_"+c.program+".sh")
+		// The script runs in the scratch directory, so its path must not
+		// depend on this process's.
+		script, err := filepath.Abs(filepath.Join(c.rivalsDir, "run_"+c.program+".sh"))
+		if err != nil {
+			return nil, err
+		}
+
 		if _, err := os.Stat(script); err != nil {
 			return nil, fmt.Errorf("driver script: %w", err)
 		}
@@ -103,9 +109,15 @@ func (p *agentProgram) run(ctx context.Context, a runArgs, res *result) error {
 	}
 
 	provider := url.URL{
-		Scheme: scheme, User: url.UserPassword(p.c.user, p.c.pass),
+		Scheme:   scheme,
 		Host:     net.JoinHostPort(p.c.host, strconv.Itoa(p.c.port)),
 		RawQuery: "connections=" + strconv.Itoa(p.c.conns),
+	}
+
+	// A server that asks for no credentials is given none: the agent
+	// sends them in the clear only to a loopback host.
+	if p.c.user != "" {
+		provider.User = url.UserPassword(p.c.user, p.c.pass)
 	}
 
 	args := []string{
@@ -183,8 +195,8 @@ func (p *agentProgram) run(ctx context.Context, a runArgs, res *result) error {
 // The script hands the NZB to the program, waits until the finished files
 // are in OUTDIR and reports on its standard output, either as a last line
 // of JSON with "wall_seconds" (and optionally "cpu_seconds", "peak_rss_mb",
-// "version" and "status"), or with the wall seconds as the last number
-// printed.
+// "version", "status" and "notes"), or with the wall seconds as the last
+// number printed.
 type scriptProgram struct {
 	c      config
 	script string
@@ -197,6 +209,9 @@ type scriptReport struct {
 	PeakRSSMB   *float64 `json:"peak_rss_mb"`
 	Version     string   `json:"version"`
 	Status      string   `json:"status"`
+	// Notes are copied into the result: the decoder a program chose,
+	// tool versions, the settings profile.
+	Notes []string `json:"notes"`
 }
 
 func (p *scriptProgram) run(ctx context.Context, a runArgs, res *result) error {
@@ -261,6 +276,8 @@ func parseScriptOutput(out string, res *result) bool {
 		if rep.Status != "" && rep.Status != "ok" {
 			res.Notes = append(res.Notes, "status "+rep.Status)
 		}
+
+		res.Notes = append(res.Notes, rep.Notes...)
 
 		return true
 	}

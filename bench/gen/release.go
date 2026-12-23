@@ -86,14 +86,31 @@ type Options struct {
 	// Dictionary is the dictionary size given to rar -md, such as 32m.
 	// Empty leaves rar's default.
 	Dictionary string
+	// SparseExpected replaces each finished file in expected/ with a hole
+	// of the same size once the release is made. The checksums are in
+	// expected.sha256, which is all that checking a run's output reads
+	// besides the sizes.
+	SparseExpected bool
 	// KeepWork keeps the RAR and PAR2 files in Out/Name/work.
 	KeepWork bool
 	// Force replaces an existing release directory.
 	Force bool
-	// RAR and PAR2 name the programs. Defaults "rar" and "par2".
+	// RAR and PAR2 say what makes the two sets: "builtin" for the writers
+	// in this package, which need nothing installed; "external" for the
+	// rar and par2 (par2cmdline) programs on the PATH; or the path of the
+	// program to run. RAR defaults to "builtin" and PAR2 to "builtin"
+	// unless RAR names a program, when it defaults to "external".
 	RAR, PAR2 string
 	Log       *slog.Logger
 }
+
+// Builtin is the value of Options.RAR and Options.PAR2 that selects this
+// package's own writers, and External the one that selects the programs
+// on the PATH.
+const (
+	Builtin  = "builtin"
+	External = "external"
+)
 
 // Manifest records how a release was made. It is written to release.json.
 type Manifest struct {
@@ -114,6 +131,10 @@ type Manifest struct {
 	RecoveryPercent int   `json:"recovery_percent"`
 	// RecoveryBlocks is the number of blocks in the PAR2 volumes.
 	RecoveryBlocks int `json:"recovery_blocks"`
+	// RARTool and PAR2Tool say what made the sets: "builtin" or
+	// "external".
+	RARTool  string `json:"rar_tool,omitempty"`
+	PAR2Tool string `json:"par2_tool,omitempty"`
 	// Names maps each posted name to the file's real name.
 	Names  map[string]string `json:"names"`
 	Posted *Posted           `json:"posted"`
@@ -176,10 +197,21 @@ func (o *Options) defaults() error {
 	}
 
 	if o.RAR == "" {
-		o.RAR = "rar"
+		o.RAR = Builtin
 	}
 
 	if o.PAR2 == "" {
+		o.PAR2 = Builtin
+		if o.RAR != Builtin {
+			o.PAR2 = External
+		}
+	}
+
+	if o.RAR == External {
+		o.RAR = "rar"
+	}
+
+	if o.PAR2 == External {
 		o.PAR2 = "par2"
 	}
 
@@ -257,7 +289,7 @@ func Generate(ctx context.Context, o Options) (*Manifest, error) {
 			return nil, fmt.Errorf("stage payload: %w", err)
 		}
 	} else {
-		if rars, err = makeRAR(ctx, o, work, payload); err != nil {
+		if rars, err = makeRAR(ctx, o, m, work, payload); err != nil {
 			return nil, err
 		}
 
@@ -309,6 +341,18 @@ func Generate(ctx context.Context, o Options) (*Manifest, error) {
 	if !o.KeepWork {
 		if err := os.RemoveAll(work); err != nil {
 			return nil, fmt.Errorf("remove work files: %w", err)
+		}
+	}
+
+	if o.SparseExpected {
+		// A new file, not a truncated one: the payload may still be
+		// linked from a kept work directory.
+		if err := os.Remove(payload); err != nil {
+			return nil, fmt.Errorf("remove payload: %w", err)
+		}
+
+		if err := sparseFile(payload, o.Size); err != nil {
+			return nil, fmt.Errorf("leave a hole for the payload: %w", err)
 		}
 	}
 
@@ -389,6 +433,21 @@ func linkOrCopy(from, to string) error {
 	return out.Close()
 }
 
+// sparseFile makes path a file of size bytes that occupies no blocks.
+func sparseFile(path string, size int64) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+
+	if err := f.Truncate(size); err != nil {
+		_ = f.Close()
+		return err
+	}
+
+	return f.Close()
+}
+
 // writeSums writes sums in sha256sum's format, names relative to
 // expected/.
 func writeSums(path string, sums map[string]string) error {
@@ -413,7 +472,24 @@ func writeSums(path string, sums map[string]string) error {
 
 // makeRAR packs payload into a multi-volume set in work, stored unless
 // o.Method says otherwise, and returns the volume paths in order.
-func makeRAR(ctx context.Context, o Options, work, payload string) ([]string, error) {
+func makeRAR(ctx context.Context, o Options, m *Manifest, work, payload string) ([]string, error) {
+	if o.RAR == Builtin {
+		if o.Method != 0 || o.RAR4 || o.Dictionary != "" {
+			return nil, errors.New("the builtin rar writer only stores: a method, the RAR 4 format or a dictionary size needs a rar program")
+		}
+
+		m.RARTool = Builtin
+
+		rars, err := writeRAR5(work, o.Name, payload, o.VolumeBytes, uint32(postDate.Unix()))
+		if err != nil {
+			return nil, fmt.Errorf("write rar set: %w", err)
+		}
+
+		return rars, nil
+	}
+
+	m.RARTool = External
+
 	// -m0 stores without compression, as video posts do; -ep drops the
 	// path; -v sets the volume size in bytes.
 	args := []string{"a", "-m" + strconv.Itoa(o.Method), "-ep", "-idq", "-y", "-v" + strconv.FormatInt(o.VolumeBytes, 10) + "b"}
@@ -450,6 +526,7 @@ func makePAR2(ctx context.Context, o Options, m *Manifest, work string, rars []s
 	var total int64
 
 	names := make([]string, 0, len(rars))
+	sizes := make([]int64, 0, len(rars))
 
 	for _, r := range rars {
 		fi, err := os.Stat(r)
@@ -459,6 +536,7 @@ func makePAR2(ctx context.Context, o Options, m *Manifest, work string, rars []s
 
 		total += fi.Size()
 		names = append(names, filepath.Base(r))
+		sizes = append(sizes, fi.Size())
 	}
 
 	// One block per article, as posters choose it, so a missing article
@@ -477,6 +555,28 @@ func makePAR2(ctx context.Context, o Options, m *Manifest, work string, rars []s
 	}
 
 	m.SliceBytes = slice
+
+	if o.PAR2 == Builtin {
+		m.PAR2Tool = Builtin
+
+		// par2cmdline rounds the percentage of the input slices to the
+		// nearest whole slice.
+		inputs := 0
+		for _, size := range sizes {
+			inputs += int((size + slice - 1) / slice)
+		}
+
+		m.RecoveryBlocks = max((inputs*o.RecoveryPercent+50)/100, 1)
+
+		pars, err := writePAR2(ctx, work, o.Name, rars, slice, m.RecoveryBlocks)
+		if err != nil {
+			return nil, fmt.Errorf("write par2 set: %w", err)
+		}
+
+		return pars, nil
+	}
+
+	m.PAR2Tool = External
 
 	args := []string{"create", "-q", "-q", "-s" + strconv.FormatInt(slice, 10), "-r" + strconv.Itoa(o.RecoveryPercent), "--", o.Name + ".par2"}
 	cmd := exec.CommandContext(ctx, o.PAR2, append(args, names...)...)

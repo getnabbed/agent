@@ -15,6 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -636,5 +638,57 @@ func TestStoreRejectsBrokenIndex(t *testing.T) {
 
 	if _, err := articles.Open(dir); err == nil {
 		t.Fatalf("opened an index that points outside the pack")
+	}
+}
+
+// TestRateCapsAllConnectionsTogether fetches the same articles over two
+// connections at once and checks that together they took as long as the
+// capped link needs for the bytes, and not much longer.
+func TestRateCapsAllConnectionsTogether(t *testing.T) {
+	const (
+		rate   = 2 << 20
+		rounds = 6
+	)
+
+	f := newFixture(t, nntpd.Config{Rate: rate}, false)
+	segs := f.nzb.Files[0].Segments
+
+	var (
+		wg    sync.WaitGroup
+		total atomic.Int64
+	)
+
+	clients := []*client{dial(t, f.addr), dial(t, f.addr)}
+	for _, c := range clients {
+		c.line("200")
+	}
+
+	start := time.Now()
+
+	for _, c := range clients {
+		wg.Go(func() {
+			for range rounds {
+				for _, s := range segs {
+					c.send("BODY <%s>", s.MessageID)
+					c.line("222")
+					total.Add(int64(len(c.block())))
+				}
+			}
+		})
+	}
+
+	wg.Wait()
+
+	// The bucket starts full, so one burst of 64 KiB is free.
+	took := time.Since(start)
+	sent := total.Load()
+	floor := time.Duration(float64(sent-64<<10) / rate * float64(time.Second))
+
+	if took < floor {
+		t.Fatalf("%d bytes took %v, want at least %v at %d bytes a second", sent, took, floor, rate)
+	}
+
+	if took > 3*floor+2*time.Second {
+		t.Fatalf("%d bytes took %v, want about %v at %d bytes a second", sent, took, floor, rate)
 	}
 }

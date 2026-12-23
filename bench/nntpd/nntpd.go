@@ -43,6 +43,10 @@ type Config struct {
 	// imitating a distant server. Pipelined commands each wait one RTT
 	// from their own arrival, not one after another.
 	RTT time.Duration
+	// Rate caps what the server sends, in bytes per second over all
+	// connections together, imitating a link of that speed. 0 means no
+	// cap.
+	Rate int64
 	// Rescan is how often Dir is checked for new releases. Default 2s.
 	Rescan time.Duration
 	Log    *slog.Logger
@@ -79,6 +83,9 @@ type Server struct {
 	missing  atomic.Int64
 	bytes    atomic.Int64
 
+	// link is nil when nothing caps the send rate.
+	link *link
+
 	stop chan struct{}
 	wg   sync.WaitGroup
 }
@@ -104,6 +111,10 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{
 		cfg: cfg, log: cfg.Log, releases: map[string]*loaded{},
 		conns: map[net.Conn]struct{}{}, stop: make(chan struct{}),
+	}
+
+	if cfg.Rate > 0 {
+		s.link = newLink(cfg.Rate)
 	}
 
 	empty := map[string]articles.Article{}
@@ -341,7 +352,7 @@ func (s *Server) handle(c net.Conn) {
 	n := s.active.Add(1)
 	defer s.active.Add(-1)
 
-	out := newReplier(c, s.cfg.RTT)
+	out := newReplier(c, s.cfg.RTT, s.link)
 	defer out.close()
 
 	if s.cfg.MaxConns > 0 && n > int64(s.cfg.MaxConns) {
@@ -521,8 +532,9 @@ func (se *session) article(arg []byte, code int, part func(articles.Article) []b
 // so a pipelined batch is answered one RTT after it arrived, as on a real
 // link.
 type replier struct {
-	c   net.Conn
-	rtt time.Duration
+	c    net.Conn
+	rtt  time.Duration
+	link *link
 
 	queue chan reply
 	done  chan struct{}
@@ -534,8 +546,8 @@ type reply struct {
 	status, data []byte
 }
 
-func newReplier(c net.Conn, rtt time.Duration) *replier {
-	r := &replier{c: c, rtt: rtt}
+func newReplier(c net.Conn, rtt time.Duration, l *link) *replier {
+	r := &replier{c: c, rtt: rtt, link: l}
 	if rtt <= 0 {
 		return r
 	}
@@ -594,6 +606,10 @@ func (r *replier) run() {
 }
 
 func (r *replier) write(status, data []byte) bool {
+	if r.link != nil {
+		return r.link.write(r.c, status) && r.link.write(r.c, data)
+	}
+
 	if len(data) == 0 {
 		_, err := r.c.Write(status)
 		return err == nil
