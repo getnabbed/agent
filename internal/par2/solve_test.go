@@ -53,7 +53,7 @@ func solveReference(ctx context.Context, g *field, cols []int, rows []RecoverySl
 
 		inv := g.inv(a[p][p])
 		a[p][p] = 1
-		g.table(inv, &t)
+		refTable(g, inv, &t)
 
 		for i, w := range a[p] {
 			a[p][i] = t.lo[w&0xff] ^ t.hi[w>>8]
@@ -66,8 +66,8 @@ func solveReference(ctx context.Context, g *field, cols []int, rows []RecoverySl
 			}
 
 			a[r][p] = 0
-			g.table(f, &t)
-			mulAdd(a[r], a[p], &t)
+			refTable(g, f, &t)
+			refMulAdd(a[r], a[p], &t)
 		}
 	}
 

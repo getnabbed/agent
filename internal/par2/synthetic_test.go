@@ -16,6 +16,8 @@ import (
 	"slices"
 	"testing"
 	"testing/iotest"
+
+	"github.com/getnabbed/agent/internal/testsize"
 )
 
 // synthetic is a recovery set built in the test: random files and the PAR2
@@ -242,6 +244,24 @@ func (s synthetic) intact(t *testing.T, dir string) {
 // smaller shapes, and without the detector the large ones run too.
 const heavyWork = 100 << 20
 
+// tooHeavy says whether a shape with so many bytes of multiplication is
+// left out: over heavyWork under the race detector, and over a fifth of
+// it when coverage is counted there as well (testsize), where the scalar
+// and portable kernels, which are Go, pay for every word a second time.
+// What the larger shapes do, several passes under a memory limit, slices
+// of whole blocks and not, more files than handles, the smaller ones do
+// too.
+func tooHeavy(work int) bool {
+	switch {
+	case testsize.Reduced():
+		return work > heavyWork/5
+	case raceBuild:
+		return work > heavyWork
+	}
+
+	return false
+}
+
 func exponentRange(first, n int) []uint32 {
 	out := make([]uint32, n)
 	for i := range out {
@@ -287,8 +307,17 @@ func TestRepairSyntheticSets(t *testing.T) {
 		{sliceSize: 2180, files: 30, size: 80000, recovery: 510, lose: 500, memory: 2 << 20, workers: 2, pairedHashes: true}, // batches of one
 	}
 
+	// Most of a set lost costs by the square of what is lost, not by its
+	// bytes: under the race detector with coverage (testsize) the set is
+	// a quarter of the size, most of it still lost.
+	for i := range shapes {
+		if sh := &shapes[i]; testsize.Reduced() && sh.lose == 290 {
+			sh.files, sh.size, sh.recovery, sh.lose = 6, 2000, 80, 75
+		}
+	}
+
 	for n, sh := range shapes {
-		if raceBuild && sh.lose*sh.files*sh.size > heavyWork {
+		if tooHeavy(sh.lose * sh.files * sh.size) {
 			continue
 		}
 
@@ -504,7 +533,7 @@ func TestRepairAgainstPar2cmdline(t *testing.T) {
 	}
 
 	for n, sh := range shapes {
-		if raceBuild && sh.lose*sh.files*sh.size > heavyWork {
+		if tooHeavy(sh.lose * sh.files * sh.size) {
 			continue
 		}
 
