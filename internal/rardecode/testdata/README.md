@@ -16,6 +16,11 @@ with `want.json`, and with `unrar x` where unrar is installed. It needs no
 rar program. `TestDamaged`, `TestVersion7`, `TestBrokenVolumes`,
 `TestSkippedEntries` and `FuzzDecode` start from the same sets.
 
+`r5-nested` holds files in directories and no entry for any directory,
+so that the file system `OpenFS` returns has to make the directories up.
+`fs_test.go` holds that file system to what `io/fs` asks, with this set
+and with others here and in the mapping package.
+
 The sets are written by `TestGenerated`, which also builds larger sets
 that are not committed. Input files are made from seeds (`payload` in
 `fast_helpers_test.go`), so none are committed. To rebuild the fixtures

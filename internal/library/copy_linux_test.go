@@ -346,6 +346,49 @@ func TestInterruptedKernelCallIsRetried(t *testing.T) {
 	})
 }
 
+// An interrupted call is not made again for an import cancelled meanwhile,
+// whichever rung it is. The clone has no other call to notice it in.
+func TestInterruptedKernelCallIsNotRetriedOnceCancelled(t *testing.T) {
+	for _, name := range []string{rungClone, rungCopyFileRange, rungSendfile} {
+		t.Run(name, func(t *testing.T) {
+			p, media, _ := ladderSetup(t)
+			src, data := randomFile(t, filepath.Dir(media), kernelChunk+99)
+
+			if name == rungCopyFileRange && !canCopyFileRange(t, media, media) {
+				t.Skipf("copy_file_range does not work in %s", media)
+			}
+
+			forceRung(t, name)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			calls := 0
+
+			intercept(t, name, func() (bool, error) {
+				calls++
+
+				cancel()
+
+				return true, unix.EINTR
+			})
+
+			d := openTestFolder(t, media)
+
+			by, err := p.copyIntoBy(ctx, d, "ep.mkv", Placement{Src: src, Root: media, Rel: "ep.mkv"})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("got %v by %q, want context.Canceled", err, by)
+			}
+
+			if calls != 1 {
+				t.Fatalf("got %d calls, want the interrupted one alone", calls)
+			}
+
+			wantNothingPlaced(t, media, src, data)
+		})
+	}
+}
+
 // A kernel copy that reports success and moves nothing, as some file
 // systems do instead of failing, is handed on rather than repeated.
 func TestKernelCopyMakingNoProgressIsHandedOn(t *testing.T) {
@@ -1084,4 +1127,193 @@ func freeBytes(t *testing.T, dir string) int64 {
 	}
 
 	return int64(st.Bfree) * int64(st.Bsize) //nolint:unconvert // Bsize is 32 bits on some platforms
+}
+
+// fakeFICLONE stands in for FICLONE on a file system without it: it fills
+// the new file with the download's bytes in one call.
+func fakeFICLONE(out, in int) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(in, &st); err != nil {
+		return err
+	}
+
+	for off := int64(0); off < st.Size; {
+		if _, err := unix.Sendfile(out, in, &off, int(st.Size-off)); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// A kernel rung asks about cancellation before each call, not after the
+// last. An import cancelled while that call runs gets no file, though the
+// call finished the copy; a move across file systems keeps the download.
+func TestCancelledDuringTheLastKernelCallLeavesNothing(t *testing.T) {
+	const size = 2*kernelChunk + 12345
+
+	for _, name := range []string{rungClone, rungCopyFileRange, rungSendfile} {
+		for _, across := range []bool{false, true} {
+			// copy_file_range refuses two file systems of different kinds.
+			if across && name == rungCopyFileRange {
+				continue
+			}
+
+			t.Run(fmt.Sprintf("%s across=%v", name, across), func(t *testing.T) {
+				var (
+					p          *Policy
+					media, src string
+					data       []byte
+				)
+
+				if across {
+					p, media, src, data = acrossSetup(t, size, true)
+				} else {
+					p, media, _ = ladderSetup(t)
+					src, data = randomFile(t, filepath.Dir(media), size)
+				}
+
+				if name == rungCopyFileRange && !canCopyFileRange(t, media, media) {
+					t.Skipf("copy_file_range does not work in %s", media)
+				}
+
+				forceRung(t, name)
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				last := 0
+				realCFR, realSendfile := sys.copyFileRange, sys.sendfile
+
+				setSys(t, func() {
+					switch name {
+					case rungClone:
+						sys.clone = func(out, in int) error {
+							last++
+
+							err := fakeFICLONE(out, in)
+
+							cancel()
+
+							return err
+						}
+					case rungCopyFileRange:
+						sys.copyFileRange = func(in int, inOff *int64, out int, outOff *int64, n int) (int, error) {
+							m, err := realCFR(in, inOff, out, outOff, n)
+							if err == nil && *inOff == size {
+								last++
+
+								cancel()
+							}
+
+							return m, err
+						}
+					case rungSendfile:
+						sys.sendfile = func(out, in int, inOff *int64, n int) (int, error) {
+							m, err := realSendfile(out, in, inOff, n)
+							if err == nil && *inOff == size {
+								last++
+
+								cancel()
+							}
+
+							return m, err
+						}
+					}
+				})
+
+				var (
+					by  string
+					err error
+				)
+
+				if across {
+					_, by, err = p.PlaceBy(ctx, Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: pb.ImportMode_IMPORT_MODE_MOVE})
+				} else {
+					// On one file system a move is a rename, so go straight
+					// to the copy.
+					d := openTestFolder(t, media)
+
+					by, err = p.copyIntoBy(ctx, d, "ep.mkv", Placement{Src: src, Root: media, Rel: "ep.mkv"})
+				}
+
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("got %v by %q, want context.Canceled", err, by)
+				}
+
+				if last != 1 || by != name {
+					t.Fatalf("got the copy finished %d times by %q, want once by %q", last, by, name)
+				}
+
+				wantNothingPlaced(t, media, src, data)
+			})
+		}
+	}
+}
+
+// A move across file systems that is cancelled once the copy has its name
+// still takes the download away: the import has happened.
+func TestMoveCancelledOnceNamedStillRemovesTheDownload(t *testing.T) {
+	p, media, src, data := acrossSetup(t, kernelChunk+99, true)
+	dst := filepath.Join(media, "ep.mkv")
+	ctx := &cancelWhen{Context: context.Background(), done: func() bool { return exists(dst) }}
+
+	method, err := p.Place(ctx, Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: pb.ImportMode_IMPORT_MODE_MOVE})
+	if err != nil || method != "copy" {
+		t.Fatalf("got %q, %v; want a copy", method, err)
+	}
+
+	if ctx.Err() == nil {
+		t.Fatal("the context never reported its cancellation")
+	}
+
+	wantFile(t, dst, data)
+
+	if exists(src) {
+		t.Fatal("got the download kept after a finished move")
+	}
+}
+
+// A clone is made beside the download, so it could be made whenever the
+// download's own file system can clone. It is only any use if the library
+// is on that file system too: otherwise it could not be renamed into
+// place. Between two file systems no clone is asked for, and the bytes are
+// copied.
+func TestNoCloneBesideTheDownloadAcrossFileSystems(t *testing.T) {
+	for _, toShm := range []bool{true, false} {
+		for _, mode := range []pb.ImportMode{pb.ImportMode_IMPORT_MODE_COPY, pb.ImportMode_IMPORT_MODE_MOVE} {
+			p, media, src, data := acrossSetup(t, kernelChunk+99, toShm)
+
+			if err := os.Chmod(filepath.Dir(src), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			asked := 0
+
+			setHooks(t, func() {
+				hooks.cloneNew = func(in *os.File, d *folder, name string) error {
+					asked++
+
+					return fakeClone(in, d, name)
+				}
+			})
+
+			method, by, err := p.PlaceBy(context.Background(), Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: mode})
+			if err != nil || method != "copy" {
+				t.Fatalf("%v to shm=%v: got %q, %v; want a copy", mode, toShm, method, err)
+			}
+
+			if asked != 0 || by == rungClone || by == "" {
+				t.Fatalf("%v to shm=%v: got %d clones asked for and the copy made by %q, want none and the bytes copied", mode, toShm, asked, by)
+			}
+
+			wantFile(t, filepath.Join(media, "ep.mkv"), data)
+
+			if exists(src) != (mode == pb.ImportMode_IMPORT_MODE_COPY) {
+				t.Fatalf("%v to shm=%v: download kept = %v", mode, toShm, exists(src))
+			}
+
+			wantNoPartials(t, media, src)
+		}
+	}
 }
