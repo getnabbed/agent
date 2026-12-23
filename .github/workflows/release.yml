@@ -28,6 +28,15 @@ jobs:
           git fetch --no-tags origin main
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
             || { echo "::error::tag $GITHUB_REF_NAME points at a commit that is not on main"; exit 1; }
+      # The release notes are the section of CHANGELOG.md for this tag, as
+      # the tagged commit has it. Before anything is built: a tag with no
+      # section, or a final tag whose section still says Unreleased, stops
+      # here. The file is kept outside the checkout, which GoReleaser
+      # requires to be clean.
+      - name: Read the release notes from CHANGELOG.md
+        run: |
+          .github/scripts/changelog.sh notes "$GITHUB_REF_NAME" >"$RUNNER_TEMP/release-notes.md"
+          cat "$RUNNER_TEMP/release-notes.md" >>"$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -46,7 +55,7 @@ jobs:
         with:
           distribution: goreleaser
           version: v2.19.0
-          args: release --clean
+          args: release --clean --release-notes ${{ runner.temp }}/release-notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

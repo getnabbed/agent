@@ -50,6 +50,19 @@ jobs:
           test "$GITHUB_REF_NAME" = "chart/v$version" \
             || { echo "::error::tag $GITHUB_REF_NAME does not match chart version $version"; exit 1; }
           echo "VERSION=$version" >>"$GITHUB_ENV"
+      # A chart pins an agent release (appVersion), and the release pull
+      # request moves the pin before that agent is tagged. Publishing the
+      # chart first would point every install at an image that is not there.
+      - name: Require the agent release the chart pins
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          app=$(yq '.appVersion' "helm/$CHART/Chart.yaml")
+          draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$app" --jq '.draft') \
+            || { echo "::error::the chart pins agent $app, and there is no release v$app; release the agent first"; exit 1; }
+          test "$draft" = false \
+            || { echo "::error::agent release v$app is still a draft; wait for the Release workflow to finish"; exit 1; }
+          echo "APP_VERSION=$app" >>"$GITHUB_ENV"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -96,7 +109,7 @@ jobs:
           gh release create "$GITHUB_REF_NAME" "dist/chart/$CHART-$VERSION.tgz" \
             --verify-tag --latest=false \
             --title "Helm chart $VERSION" \
-            --notes "Helm chart $CHART $VERSION. Install from \`oci://$OCI_REPO/$CHART --version $VERSION\`, or from the Helm repository in the chart's README."
+            --notes "Helm chart $CHART $VERSION, which runs agent $APP_VERSION unless told otherwise. Install from \`oci://$OCI_REPO/$CHART --version $VERSION\`, or from the Helm repository in the chart's README."
 
   pages:
     needs: publish
