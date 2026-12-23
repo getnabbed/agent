@@ -81,6 +81,11 @@ func TestPlaceModes(t *testing.T) {
 		if left := partials(t, filepath.Dir(dst)); len(left) != 0 {
 			t.Fatalf("%v: got partial files left behind: %v", tc.mode, left)
 		}
+
+		// A clone is made beside the download, not in the library.
+		if left := partials(t, filepath.Dir(src)); len(left) != 0 {
+			t.Fatalf("%v: got partial files left beside the download: %v", tc.mode, left)
+		}
 	}
 }
 
@@ -173,6 +178,8 @@ func TestCancelledCopyLeavesNothing(t *testing.T) {
 	if ents, _ := os.ReadDir(media); len(ents) != 0 {
 		t.Fatalf("got %d files after a cancelled copy", len(ents))
 	}
+
+	wantNoPartials(t, media, src)
 }
 
 // partials lists the partial copies in dir.

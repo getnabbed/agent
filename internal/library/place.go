@@ -284,18 +284,12 @@ func (d *folder) commit(part *partial, name string, replace bool) error {
 	return d.renameNoReplace(part.name, name)
 }
 
-// copyInto copies p.Src to name in d through a partial file: created
+// copyIntoBy copies p.Src to name in d through a partial file: created
 // exclusively in d and filled by the cheapest copy that works (see
 // copy.go), or cloned beside the download (see clone.go), then given its
 // permissions and synced, then renamed to name. Only then is the folder
-// synced, and only after that may a caller remove the download.
-func (pol *Policy) copyInto(ctx context.Context, d *folder, name string, p Placement) error {
-	_, err := pol.copyIntoBy(ctx, d, name, p)
-
-	return err
-}
-
-// copyIntoBy is copyInto, and also returns the rungs that moved the bytes.
+// synced, and only after that may a caller remove the download. It
+// returns the rungs that moved the bytes.
 func (pol *Policy) copyIntoBy(ctx context.Context, d *folder, name string, p Placement) (string, error) {
 	// A clone is one call that nothing interrupts, so ask first.
 	if err := ctx.Err(); err != nil {
