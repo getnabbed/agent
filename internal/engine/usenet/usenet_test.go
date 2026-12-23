@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -165,7 +166,7 @@ func buildJob(t *testing.T, s *fakeNNTP, files map[string][]byte, partSize int, 
 		for p := range total {
 			lo, hi := p*partSize, min((p+1)*partSize, len(data))
 			id := fmt.Sprintf("%s-%d@test", name, p+1)
-			art := EncodeYEnc(name, int64(len(data)), int64(lo+1), data[lo:hi], p+1, total)
+			art := postedArticle(name, int64(len(data)), int64(lo+1), data[lo:hi], p+1, total)
 
 			if !drop[id] {
 				s.add(id, art)
@@ -189,7 +190,7 @@ func buildJob(t *testing.T, s *fakeNNTP, files map[string][]byte, partSize int, 
 func newTestEngine(t *testing.T, providers ...Provider) *Engine {
 	t.Helper()
 
-	e := New(slog.New(slog.DiscardHandler))
+	e := New(slog.New(slog.DiscardHandler), SuiteOptions()...)
 	t.Cleanup(func() { _ = e.Close() })
 
 	for i, p := range providers {
@@ -287,7 +288,7 @@ func TestAHungProviderHoldsNoTransferSlot(t *testing.T) {
 	hung := newStallServer(t)
 	good := newFakeNNTP(t, "", "")
 
-	e := New(slog.New(slog.DiscardHandler))
+	e := New(slog.New(slog.DiscardHandler), SuiteOptions()...)
 	t.Cleanup(func() { _ = e.Close() })
 
 	e.transfers = make(chan struct{}, 1)
@@ -349,7 +350,7 @@ func TestMissingArticleIsReportedNotFatal(t *testing.T) {
 		t.Fatalf("result = %+v", res)
 	}
 
-	notes := job.Notes.Drain()
+	notes := otherNotes(job.Notes.Drain())
 	if len(notes) != 1 || notes[0].GetCode() != "usenet.articles_missing" || notes[0].GetAttrs()["count"] != "1" {
 		t.Fatalf("got notes %v, want one note for the missing article", notes)
 	}
@@ -444,11 +445,21 @@ func TestLongNamesLeaveRoomForSuffix(t *testing.T) {
 }
 
 func TestNZBLimitsAreStreamed(t *testing.T) {
+	// Ten seconds of the XML decoder under the race detector, and nothing
+	// shared with any other test: it runs beside the tests of whole
+	// releases.
+	t.Parallel()
+
 	var b strings.Builder
 	b.WriteString(`<nzb><file subject="&quot;a&quot;"><segments>`)
 
+	// As little as a segment can be and still count: the race detector
+	// follows the XML decoder through every byte of half a million of
+	// them.
 	for i := range maxNZBSegments + 1 {
-		fmt.Fprintf(&b, `<segment bytes="1" number="%d">m%d@x</segment>`, i+1, i)
+		b.WriteString(`<segment number="`)
+		b.WriteString(strconv.Itoa(i + 1))
+		b.WriteString(`">m</segment>`)
 	}
 
 	b.WriteString(`</segments></file></nzb>`)

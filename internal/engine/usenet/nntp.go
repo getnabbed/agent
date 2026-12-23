@@ -1,6 +1,8 @@
 package usenet
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -15,8 +17,12 @@ import (
 	"time"
 )
 
-// maxArticleBytes bounds a raw article body before decoding.
+// maxArticleBytes bounds a dot-unstuffed article body before decoding.
 const maxArticleBytes = 24 << 20
+
+// readBufBytes is the size of a connection's read buffer. Articles are
+// decoded straight out of it, so it bounds how much one read can deliver.
+const readBufBytes = 64 << 10
 
 var (
 	// ErrArticleNotFound is NNTP 430: the provider does not have it.
@@ -36,6 +42,11 @@ type Provider struct {
 	// Backup providers are used only for articles the primaries lack or
 	// serve damaged, as with block accounts billed per byte.
 	Backup bool
+	// Pipeline is how many article requests one connection may have in
+	// flight, from 1 (each waits for the reply before it) to maxPipeline.
+	// Zero lets the pool choose: defaultPipeline, and more on a link where
+	// that leaves connections waiting.
+	Pipeline int
 	// TLSConfig overrides the default verification, for tests.
 	TLSConfig *tls.Config
 	// Dial, when set, opens the TCP connection, for example through the
@@ -72,7 +83,9 @@ func (p Provider) LogValue() slog.Value {
 	)
 }
 
-// ParseProviderURL parses nntps://user:pass@host:563?connections=8.
+// ParseProviderURL parses nntps://user:pass@host:563?connections=8. The
+// query may also set backup=true and pipeline=N, the article requests one
+// connection has in flight (1 turns pipelining off).
 func ParseProviderURL(raw string) (Provider, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -116,6 +129,12 @@ func ParseProviderURL(raw string) (Provider, error) {
 		}
 	}
 
+	if n := u.Query().Get("pipeline"); n != "" {
+		if p.Pipeline, err = strconv.Atoi(n); err != nil || p.Pipeline < 1 || p.Pipeline > maxPipeline {
+			return Provider{}, fmt.Errorf("pipeline must be 1-%d", maxPipeline)
+		}
+	}
+
 	if b := u.Query().Get("backup"); b != "" {
 		if p.Backup, err = strconv.ParseBool(b); err != nil {
 			return Provider{}, errors.New("backup must be true or false")
@@ -127,9 +146,29 @@ func ParseProviderURL(raw string) (Provider, error) {
 
 // conn is one authenticated NNTP connection.
 type conn struct {
-	nc      net.Conn
+	// ahead holds the commands sent by sendBody whose replies have not
+	// been read, oldest first. cmd reads the reply to the oldest instead
+	// of sending its command again.
+	ahead []string
+	// probeWait, when positive, shortens the wait for a reply to a command
+	// sent ahead, while the pool is finding out whether the provider
+	// answers such commands at all.
+	probeWait time.Duration
+	// reused is set by the pool when it hands out the connection after it
+	// sat idle: the provider may have closed it since. It is cleared by the
+	// first reply read to its end, which shows it has not.
+	reused bool
+	// replyWait is how long the last reply to a command sent ahead took to
+	// start arriving, from when it was asked for.
+	replyWait time.Duration
+
+	nc net.Conn
+	// in is what tp reads from. It remembers whether a read has failed.
+	in      *lineLimitConn
 	tp      *textproto.Conn
 	timeout time.Duration
+	// articles decodes the bodies read from tp's buffer.
+	articles *articleReader
 }
 
 // dial connects, reads the greeting and authenticates.
@@ -163,14 +202,35 @@ func dial(ctx context.Context, p Provider, timeout time.Duration) (*conn, error)
 		nc = tc
 	}
 
-	c := &conn{nc: nc, tp: textproto.NewConn(&lineLimitConn{Conn: nc}), timeout: timeout}
+	c := newConn(nc, timeout)
 
-	if err := c.handshake(p); err != nil {
+	// The greeting and the login have no context of their own: closing the
+	// socket is what ends them when ctx does. Their time is bounded by the
+	// connection's deadlines, not by dctx.
+	stop := context.AfterFunc(ctx, func() { _ = nc.Close() })
+	err = c.handshake(p)
+
+	if !stop() {
+		err = ctx.Err()
+	}
+
+	if err != nil {
 		_ = c.close()
 		return nil, err
 	}
 
 	return c, nil
+}
+
+// newConn wraps a connected socket. Status lines and article bodies are
+// read through one large buffer over the line limit.
+func newConn(nc net.Conn, timeout time.Duration) *conn {
+	limited := &lineLimitConn{Conn: nc}
+
+	tp := textproto.NewConn(limited)
+	tp.R = bufio.NewReaderSize(limited, readBufBytes)
+
+	return &conn{nc: nc, in: limited, tp: tp, timeout: timeout, articles: newArticleReader()}
 }
 
 func (c *conn) handshake(p Provider) error {
@@ -212,7 +272,15 @@ func (c *conn) handshake(p Provider) error {
 	return nil
 }
 
+// cmd sends a command and reads the first line of its reply. If commands
+// were sent ahead with sendBody, it reads the reply to the oldest of them
+// instead, and the command must be that one: a provider answers in the
+// order it was asked (RFC 3977 section 3.5).
 func (c *conn) cmd(format string, args ...any) (int, string, error) {
+	if len(c.ahead) > 0 {
+		return c.reply(fmt.Sprintf(format, args...))
+	}
+
 	c.deadline()
 
 	id, err := c.tp.Cmd(format, args...)
@@ -232,8 +300,10 @@ func (c *conn) cmd(format string, args ...any) (int, string, error) {
 	return code, msg, err
 }
 
-// body fetches an article body, dot-unstuffed and size-capped.
-func (c *conn) body(messageID string) ([]byte, error) {
+// body fetches an article and decodes it: dot-unstuffed, size-capped and
+// checked. An article that arrived whole but does not decode is returned
+// as errDamaged, and the connection stays usable.
+func (c *conn) body(messageID string) (*Part, error) {
 	code, msg, err := c.cmd("BODY <%s>", messageID)
 	if err != nil {
 		return nil, err
@@ -251,23 +321,39 @@ func (c *conn) body(messageID string) ([]byte, error) {
 
 	c.deadline()
 
-	data, err := io.ReadAll(io.LimitReader(c.tp.DotReader(), maxArticleBytes+1))
-	if err != nil {
-		return nil, err
-	}
-
-	if len(data) > maxArticleBytes {
-		return nil, errors.New("nntp: article too large")
-	}
-
-	return data, nil
+	return readArticle(c.tp.R, c.articles)
 }
 
 func (c *conn) deadline() { _ = c.nc.SetDeadline(time.Now().Add(c.timeout)) }
 
+// quitReplyBytes bounds what close reads while it waits for the provider
+// to end the connection: the reply to QUIT is one short line.
+const quitReplyBytes = 4 << 10
+
+// close ends the connection. Where the provider can still be expected to
+// answer, it says QUIT and waits, for closeTimeout at most, until the
+// provider has closed its end (RFC 3977 section 5.4: the server
+// acknowledges QUIT and then closes). Only then is the provider sure to
+// have stopped counting the connection against the account, so the pool
+// keeps the connection's place under the limit until close returns.
+//
+// It does not wait on a connection with replies still due, where the
+// provider would send every one of them before it reached a QUIT, nor on
+// one whose reads have failed: the provider closed it already, or does not
+// answer. Those are closed at once.
 func (c *conn) close() error {
-	_ = c.nc.SetDeadline(time.Now().Add(2 * time.Second))
-	_, _ = c.tp.Cmd("QUIT")
+	wait := closeTimeout
+	if c.timeout > 0 {
+		wait = min(wait, c.timeout)
+	}
+
+	_ = c.nc.SetDeadline(time.Now().Add(wait))
+
+	if len(c.ahead) == 0 && !c.in.failed {
+		if _, err := c.tp.Cmd("QUIT"); err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(c.tp.R, quitReplyBytes))
+		}
+	}
 
 	return c.tp.Close()
 }
@@ -284,20 +370,43 @@ type lineLimitConn struct {
 	net.Conn
 
 	run int
+	// failed is set once a read has returned an error. It is read and
+	// written by whoever reads the connection, one goroutine at a time.
+	failed bool
 }
 
 func (c *lineLimitConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
+	if err != nil {
+		c.failed = true
+	}
 
-	for _, b := range p[:n] {
-		if b == '\n' {
-			c.run = 0
-			continue
+	for b := p[:n]; len(b) > 0; {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			i = len(b)
 		}
 
-		c.run++
-		if c.run > maxLineBytes {
+		// b starts with i bytes that are not LF.
+		if i > 0 && c.run+i > maxLineBytes {
+			c.run = maxLineBytes + 1
 			return 0, errLineTooLong
+		}
+
+		if i == len(b) {
+			c.run += i
+			break
+		}
+
+		c.run = 0
+		b = b[i+1:]
+
+		// No line inside what is left can be too long: skip to the last one.
+		if len(b) <= maxLineBytes {
+			last := bytes.LastIndexByte(b, '\n')
+			c.run = len(b) - 1 - last
+
+			break
 		}
 	}
 
@@ -343,4 +452,99 @@ func isCapacity(code int, msg string) bool {
 	m := strings.ToLower(msg)
 
 	return strings.Contains(m, "too many") || strings.Contains(m, "connection limit") || strings.Contains(m, "max connections")
+}
+
+var (
+	// errOutOfOrder means a command was issued while replies to other
+	// commands were still due. It is a bug in the caller, not in the
+	// provider.
+	errOutOfOrder = errors.New("nntp: command out of order with those sent ahead")
+	// errOutOfStep means the provider answered a request sent ahead with
+	// another article: it dropped a request, and its replies no longer
+	// match what was asked.
+	errOutOfStep = errors.New("nntp: reply is for another article than the one asked for")
+)
+
+// sendBody queues the command that body(messageID) sends, without waiting
+// for the replies to earlier ones; flush sends what is queued. Each call
+// must be followed, in the same order, by a body call that reads its reply.
+//
+// Only article requests are sent ahead. AUTHINFO (RFC 4643 section 2.3.1),
+// MODE READER and STARTTLS must not be pipelined, and the handshake sends
+// its commands one at a time before any request. Message ids come from the
+// NZB parser, which drops any that could end the line.
+func (c *conn) sendBody(messageID string) {
+	line := fmt.Sprintf("BODY <%s>", messageID)
+	c.ahead = append(c.ahead, line)
+
+	// The writer keeps the first error for flush to return.
+	_, _ = c.tp.W.WriteString(line)
+	_, _ = c.tp.W.WriteString("\r\n")
+}
+
+// flush sends the commands queued by sendBody in one write.
+func (c *conn) flush() error {
+	c.deadline()
+
+	return c.tp.W.Flush()
+}
+
+// reply reads the first line of the reply to the oldest command sent
+// ahead, which must be line.
+func (c *conn) reply(line string) (int, string, error) {
+	if c.ahead[0] != line {
+		// The line may hold a password; never quote it.
+		return 0, "", errOutOfOrder
+	}
+
+	// A provider that drops a request answers this one with the reply to a
+	// later one, which can only be in flight if something is behind this.
+	behind := len(c.ahead) > 1
+	c.ahead = c.ahead[1:]
+
+	wait := c.timeout
+	if c.probeWait > 0 {
+		wait = min(wait, c.probeWait)
+	}
+
+	start := time.Now()
+	_ = c.nc.SetDeadline(start.Add(wait))
+
+	code, msg, err := c.tp.ReadCodeLine(0)
+	c.replyWait = time.Since(start)
+
+	var protoErr *textproto.Error
+	if errors.As(err, &protoErr) {
+		return protoErr.Code, protoErr.Msg, nil
+	}
+
+	if err == nil && behind && code/100 == 2 && !sameArticle(line, msg) {
+		return 0, "", errOutOfStep
+	}
+
+	return code, msg, err
+}
+
+// sameArticle reports whether a 2xx reply names the article the command
+// asked for. Replies read "222 0 <message-id>" (RFC 3977 section 6.2.3);
+// one that names no article cannot be checked and passes.
+func sameArticle(command, reply string) bool {
+	asked, got := bracketed(command), bracketed(reply)
+
+	return got == "" || strings.EqualFold(asked, got)
+}
+
+// bracketed returns the first <...> of s, or "".
+func bracketed(s string) string {
+	i := strings.IndexByte(s, '<')
+	if i < 0 {
+		return ""
+	}
+
+	j := strings.IndexByte(s[i:], '>')
+	if j < 0 {
+		return ""
+	}
+
+	return s[i : i+j+1]
 }
