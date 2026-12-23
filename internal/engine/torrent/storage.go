@@ -84,10 +84,10 @@ type fileTorrent struct {
 
 	// mu is held for reading by every file operation and for writing by
 	// close. anacrolix's Drop waits for close, but not for reads and writes
-	// still running on other goroutines, such as a chunk that arrived as
-	// the last piece completed. Without this, Drop could return while such
-	// a call still had a file open, and on Windows the caller could not
-	// then move or delete it.
+	// still running on other goroutines, such as a chunk being written
+	// when a download is cancelled. Without this, Drop could return while
+	// such a call still had a file open, and on Windows the caller could
+	// not then move or delete it.
 	mu     sync.RWMutex
 	closed bool
 }
