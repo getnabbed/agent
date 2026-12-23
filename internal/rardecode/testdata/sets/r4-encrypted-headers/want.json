@@ -1,0 +1,7 @@
+{
+  "program": "rar624",
+  "args": "-ma4 -m3 -hpsecret -v20k",
+  "files": {
+    "movie.mkv": "c444fe9a39069683d835a740ffb785a309cb81418b39609e8224261accc6d55a"
+  }
+}

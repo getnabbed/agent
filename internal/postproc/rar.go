@@ -4,8 +4,13 @@ import (
 	"errors"
 	"io"
 
-	"github.com/nwaples/rardecode/v2"
+	"github.com/getnabbed/agent/internal/rardecode"
 )
+
+// rarReadBuffer is how much of a volume is read at a time. A stored file
+// is written out in pieces of this size, and a compressed one is fed to
+// its decoder from it.
+const rarReadBuffer = 256 << 10
 
 // rar extracts a RAR archive, single or multi-volume, and returns the
 // volumes it read. Volumes are opened through the work directory's root,
@@ -18,7 +23,8 @@ func (x *extractor) rar(name string) ([]string, error) {
 
 	rc, err := rardecode.OpenReader(name,
 		rardecode.FileSystem(vols),
-		rardecode.MaxDictionarySize(maxDictBytes))
+		rardecode.MaxDictionarySize(maxDictBytes),
+		rardecode.BufferSize(rarReadBuffer))
 	if err != nil {
 		return nil, rarError(err)
 	}

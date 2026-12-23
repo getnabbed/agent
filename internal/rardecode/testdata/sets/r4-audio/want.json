@@ -1,0 +1,7 @@
+{
+  "program": "rar624",
+  "args": "-ma4 -m3 -mcA+",
+  "files": {
+    "movie.mkv": "02caa6cb20f88ed758768dca9b4e7dbb90bcfe793a8ccb00d2e4d00bbfa82ad6"
+  }
+}

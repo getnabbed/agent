@@ -63,6 +63,10 @@ type Engine struct {
 	proofMu sync.Mutex
 	proofs  []*Proof
 
+	// follower, guarded by mu, is told of each download as it starts; see
+	// follow.go.
+	follower Follower
+
 	mu        sync.Mutex
 	providers []*registered // priority order
 	stop      chan struct{}
@@ -591,6 +595,15 @@ func (d *download) run(ctx context.Context, progress func(engine.Progress)) (*en
 		}
 	}
 
+	// Assembly may start on the files that are complete while the rest
+	// are fetched; see follow.go.
+	var watch *Watch
+	if d.main && d.direct == nil {
+		watch = d.e.follow(d, included)
+	}
+
+	defer watch.end()
+
 	d.fetchAll(ctx, cancel, work)
 
 	// Every article is written; what is left of hashing them is short.
@@ -651,6 +664,8 @@ func (d *download) run(ctx context.Context, progress func(engine.Progress)) (*en
 	if d.main {
 		d.e.putProof(d.proof())
 	}
+
+	watch.succeeded()
 
 	return &result, nil
 }

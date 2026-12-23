@@ -1,0 +1,7 @@
+{
+  "program": "rar420",
+  "args": "-m3 -mcI+",
+  "files": {
+    "movie.mkv": "ac9db408451740344bceee12ef6bd3073b184b421bca9f95d1f6e658828711dc"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "program": "rar624",
+  "args": "-ma4 -m5 -s -md64k",
+  "files": {
+    "a.bin": "9eb5b0cc45044b9202112e11e116746a25caa6402aa2ab7cfbd9c88dba55cb4b",
+    "c.bin": "8c3c3e9aab8700896a02ebcf50945e6f1349f4e4be921746b57786c858e8a4ed",
+    "sub/b.txt": "a2fdecc67bc359ad377866b389df2de6137dcb5c0a225a91f443f4bccb945ba9"
+  }
+}

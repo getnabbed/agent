@@ -76,6 +76,16 @@ type Options struct {
 	// articles, of half an article, and of sizes that are no multiple of
 	// the article size either way, where a lost article damages two.
 	SliceBytes int64
+	// Method is the RAR compression method, 0 to 5. 0, the default,
+	// stores a payload of random bytes, as video posts are. Any other
+	// packs a payload of mixed data that compresses to about half.
+	Method int
+	// RAR4 writes the RAR 4 format (rar -ma4), which needs a rar program
+	// older than 7; see RAR.
+	RAR4 bool
+	// Dictionary is the dictionary size given to rar -md, such as 32m.
+	// Empty leaves rar's default.
+	Dictionary string
 	// KeepWork keeps the RAR and PAR2 files in Out/Name/work.
 	KeepWork bool
 	// Force replaces an existing release directory.
@@ -87,10 +97,15 @@ type Options struct {
 
 // Manifest records how a release was made. It is written to release.json.
 type Manifest struct {
-	Name         string `json:"name"`
-	Kind         Kind   `json:"kind"`
-	Size         int64  `json:"size"`
-	Seed         uint64 `json:"seed"`
+	Name string `json:"name"`
+	Kind Kind   `json:"kind"`
+	Size int64  `json:"size"`
+	Seed uint64 `json:"seed"`
+	// Method, RAR4 and Dictionary are how the set was packed, when it was
+	// not stored.
+	Method       int    `json:"method,omitempty"`
+	RAR4         bool   `json:"rar4,omitempty"`
+	Dictionary   string `json:"dictionary,omitempty"`
 	VolumeBytes  int64  `json:"volume_bytes"`
 	ArticleBytes int    `json:"article_bytes"`
 	LineLength   int    `json:"line_length"`
@@ -134,6 +149,10 @@ func (o *Options) defaults() error {
 	case KindClean, KindRepair, KindObfuscated:
 	default:
 		return fmt.Errorf("unknown kind %q: want clean, repair or obfuscated", o.Kind)
+	}
+
+	if o.Method < 0 || o.Method > 5 {
+		return fmt.Errorf("method %d: want 0 to 5", o.Method)
 	}
 
 	if o.VolumeBytes == 0 {
@@ -201,6 +220,7 @@ func Generate(ctx context.Context, o Options) (*Manifest, error) {
 
 	m := &Manifest{
 		Name: o.Name, Kind: o.Kind, Size: o.Size, Seed: o.Seed, VolumeBytes: o.VolumeBytes,
+		Method: o.Method, RAR4: o.RAR4, Dictionary: o.Dictionary,
 		ArticleBytes: o.ArticleBytes, LineLength: o.LineLength, RecoveryPercent: o.RecoveryPercent,
 		Names: map[string]string{}, Expected: map[string]string{},
 	}
@@ -208,7 +228,12 @@ func Generate(ctx context.Context, o Options) (*Manifest, error) {
 	start := time.Now()
 	payload := filepath.Join(expected, o.Name+".mkv")
 
-	sum, err := writePayload(payload, o.Size, o.Seed)
+	write := writePayload
+	if o.Method > 0 {
+		write = writeMixedPayload
+	}
+
+	sum, err := write(payload, o.Size, o.Seed)
 	if err != nil {
 		return nil, fmt.Errorf("write payload: %w", err)
 	}
@@ -386,12 +411,23 @@ func writeSums(path string, sums map[string]string) error {
 	return nil
 }
 
-// makeRAR packs payload into a store-mode multi-volume set in work and
-// returns the volume paths in order.
+// makeRAR packs payload into a multi-volume set in work, stored unless
+// o.Method says otherwise, and returns the volume paths in order.
 func makeRAR(ctx context.Context, o Options, work, payload string) ([]string, error) {
 	// -m0 stores without compression, as video posts do; -ep drops the
 	// path; -v sets the volume size in bytes.
-	args := []string{"a", "-m0", "-ep", "-idq", "-y", "-v" + strconv.FormatInt(o.VolumeBytes, 10) + "b", "--", filepath.Join(work, o.Name+".rar"), payload}
+	args := []string{"a", "-m" + strconv.Itoa(o.Method), "-ep", "-idq", "-y", "-v" + strconv.FormatInt(o.VolumeBytes, 10) + "b"}
+
+	if o.RAR4 {
+		args = append(args, "-ma4")
+	}
+
+	if o.Dictionary != "" {
+		args = append(args, "-md"+o.Dictionary)
+	}
+
+	args = append(args, "--", filepath.Join(work, o.Name+".rar"), payload)
+
 	if out, err := exec.CommandContext(ctx, o.RAR, args...).CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("%s %s: %w: %s", o.RAR, strings.Join(args, " "), err, lastLines(out))
 	}

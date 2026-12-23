@@ -149,12 +149,15 @@ func Run(ctx context.Context, o Options) (*Report, error) {
 		nntp.SetProvider(fmt.Sprintf("local:%d", i+1), p)
 	}
 
+	asm := &postproc.Assembler{Log: log, Fetcher: nntp}
+	nntp.SetFollower(asm)
+
 	m, err := download.New(download.Config{
 		Store:     st,
 		Engines:   []engine.Engine{nntp},
 		Fetcher:   fileFetcher{id: "bench-nzb", data: nzb},
 		Dir:       filepath.Join(o.WorkDir, "downloads"),
-		Assembler: &postproc.Assembler{Log: log, Fetcher: nntp},
+		Assembler: asm,
 		Importer:  &library.Importer{Library: lib, Log: log},
 		Log:       log,
 	})

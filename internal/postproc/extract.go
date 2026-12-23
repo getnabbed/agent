@@ -175,6 +175,19 @@ type extractor struct {
 	// joined lists the files joinSplits created in this run.
 	joined  []string
 	skipped int
+	// out, if set, is the directory entries are written to in place of
+	// extractDir, under the paths they would have there (see early.go).
+	out string
+}
+
+// onDisk returns where the entry with the path p under extractDir is
+// written.
+func (x *extractor) onDisk(p string) string {
+	if x.out == "" {
+		return p
+	}
+
+	return x.out + p[len(extractDir):]
 }
 
 // discard removes what this run wrote, after a failure: everything under
@@ -243,7 +256,7 @@ func (x *extractor) mkdir(name string) error {
 		return nil
 	}
 
-	if err := x.root.MkdirAll(p, 0o750); err != nil {
+	if err := x.root.MkdirAll(x.onDisk(p), 0o750); err != nil {
 		return diskError{err}
 	}
 
@@ -260,12 +273,13 @@ func (x *extractor) create(name string, r io.Reader) error {
 	}
 
 	p = uniqueTarget(p, x.used)
+	at := x.onDisk(p)
 
-	if err := x.root.MkdirAll(path.Dir(p), 0o750); err != nil {
+	if err := x.root.MkdirAll(path.Dir(at), 0o750); err != nil {
 		return diskError{err}
 	}
 
-	f, err := x.root.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
+	f, err := x.root.OpenFile(at, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
 	if err != nil {
 		return diskError{err}
 	}
@@ -276,7 +290,7 @@ func (x *extractor) create(name string, r io.Reader) error {
 	}
 
 	if err != nil {
-		_ = x.root.Remove(p)
+		_ = x.root.Remove(at)
 		return err
 	}
 
@@ -405,6 +419,21 @@ func (a *Assembler) unpack(
 		}
 	}
 
+	// What was extracted while the download ran is a guess that only a
+	// set verified as downloaded bears out; see early.go.
+	early := a.takeEarly(job.Dir)
+	if early != nil && (dv != nil || repaired != nil) {
+		early.drop(job.Dir, log)
+		early = nil
+	}
+
+	// A guess left by a run of the agent that did not get this far.
+	if early == nil {
+		if err := root.RemoveAll(earlyDir); err != nil {
+			return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "clear %s: %v", earlyDir, err)
+		}
+	}
+
 	if err := root.RemoveAll(extractDir); err != nil {
 		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "clear %s: %v", extractDir, err)
 	}
@@ -430,6 +459,10 @@ func (a *Assembler) unpack(
 
 	data, pieces, err := x.joinSplits(data)
 	if err != nil {
+		if early != nil {
+			early.drop(job.Dir, log)
+		}
+
 		return nil, classifyJoin(ctx, err)
 	}
 
@@ -442,15 +475,23 @@ func (a *Assembler) unpack(
 
 	remove := slices.Concat(par2Files, pieces)
 
-	for _, arc := range archives {
+	var ahead []string
+	if early != nil {
+		ahead = early.adopt(ctx, x, archives, data, job.Dir)
+	}
+
+	for i, arc := range archives {
 		var (
 			volumes []string
 			err     error
 		)
 
-		if _, direct := dv.volume(arc.name); direct && arc.kind == kindRAR {
+		switch _, direct := dv.volume(arc.name); {
+		case i == 0 && ahead != nil:
+			volumes = ahead
+		case direct && arc.kind == kindRAR:
 			volumes, err = x.rarDirect(dv, arc.name)
-		} else {
+		default:
 			volumes, err = a.extractOne(ctx, x, arc, log)
 		}
 

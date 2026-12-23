@@ -1,0 +1,7 @@
+{
+  "program": "rar550",
+  "args": "-ma5 -m3",
+  "files": {
+    "movie.mkv": "676a8fe15fe8043c05610a81194e5dd59d9d81687f93b70e63c6c5d776494989"
+  }
+}
