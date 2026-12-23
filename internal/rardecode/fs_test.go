@@ -7,10 +7,13 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"maps"
 	"math/rand/v2"
 	"path"
 	"path/filepath"
+	"slices"
 	"testing"
+	"testing/fstest"
 	"time"
 )
 
@@ -408,6 +411,172 @@ func TestSeekInStoredFile(t *testing.T) {
 
 				checkSeeks(t, name, rs, data)
 				_ = f.Close()
+			}
+		})
+	}
+}
+
+// openDir opens the directory name of fsys for reading its entries.
+func openDir(t *testing.T, fsys fs.FS, name string) fs.ReadDirFile {
+	t.Helper()
+
+	f, err := fsys.Open(name)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", name, err)
+	}
+
+	t.Cleanup(func() { _ = f.Close() })
+
+	dir, ok := f.(fs.ReadDirFile)
+	if !ok {
+		t.Fatalf("Open(%q) is a %T, want a fs.ReadDirFile", name, f)
+	}
+
+	return dir
+}
+
+// entryNames calls ReadDir(n) once and returns the names it gave. It
+// fails the test unless the error is wantErr.
+func entryNames(t *testing.T, dir fs.ReadDirFile, n int, wantErr error) []string {
+	t.Helper()
+
+	entries, err := dir.ReadDir(n)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("ReadDir(%d) = %d entries, %v, want the error %v", n, len(entries), err, wantErr)
+	}
+
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.Name()
+	}
+
+	return names
+}
+
+// TestReadDirInParts reads a directory of five entries a few at a time,
+// as fs.ReadDirFile lays down: ReadDir(n) gives at most n entries for an
+// n above zero, and no entries with io.EOF once none are left; for any
+// other n it gives the entries not yet read, and no error when there
+// are none. ReadDir gave every entry whatever n was, gave them all over
+// again for an n of zero or less, and never said io.EOF.
+func TestReadDirInParts(t *testing.T) {
+	fsys := openSetFS(t, filepath.Join("testdata", "sets", "r5-nested"))
+	all := []string{"a", "b", "c.txt", "d.txt", "e.txt"}
+
+	for n := 1; n <= len(all)+1; n++ {
+		dir := openDir(t, fsys, "deep")
+
+		for at := 0; at < len(all); at += n {
+			want := all[at:min(at+n, len(all))]
+			if got := entryNames(t, dir, n, nil); !slices.Equal(got, want) {
+				t.Fatalf("ReadDir(%d) after %d entries = %v, want %v", n, at, got, want)
+			}
+		}
+
+		// The end is reported every time it is asked for.
+		for range 2 {
+			if got := entryNames(t, dir, n, io.EOF); len(got) != 0 {
+				t.Fatalf("ReadDir(%d) at the end = %v with io.EOF, want no entries", n, got)
+			}
+		}
+
+		for _, rest := range []int{-1, 0} {
+			if got := entryNames(t, dir, rest, nil); len(got) != 0 {
+				t.Fatalf("ReadDir(%d) at the end = %v, want no entries", rest, got)
+			}
+		}
+	}
+
+	// Entries read in parts are not given again when the rest is asked for.
+	for _, rest := range []int{-1, 0} {
+		dir := openDir(t, fsys, "deep")
+
+		if got := entryNames(t, dir, 2, nil); !slices.Equal(got, all[:2]) {
+			t.Fatalf("ReadDir(2) = %v, want %v", got, all[:2])
+		}
+
+		if got := entryNames(t, dir, rest, nil); !slices.Equal(got, all[2:]) {
+			t.Fatalf("ReadDir(%d) after 2 entries = %v, want %v", rest, got, all[2:])
+		}
+
+		if got := entryNames(t, dir, 1, io.EOF); len(got) != 0 {
+			t.Fatalf("ReadDir(1) at the end = %v with io.EOF, want no entries", got)
+		}
+	}
+
+	// What a caller appends to the entries it was given does not land on
+	// the entries still to come.
+	dir := openDir(t, fsys, "deep")
+
+	first, err := dir.ReadDir(1)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("ReadDir(1) = %d entries, %v, want 1 and nil", len(first), err)
+	}
+
+	_ = append(first, first[0])
+
+	if got := entryNames(t, dir, -1, nil); !slices.Equal(got, all[1:]) {
+		t.Fatalf("ReadDir(-1) after 1 entry and an append to it = %v, want %v", got, all[1:])
+	}
+
+	// A directory with nothing in it is at its end from the start.
+	empty := openDir(t, openSetFS(t, filepath.Join(rarmapSets, "directories-rar700-rar5")), "emptydir")
+
+	if got := entryNames(t, empty, -1, nil); len(got) != 0 {
+		t.Fatalf("ReadDir(-1) of an empty directory = %v, want no entries", got)
+	}
+
+	if got := entryNames(t, empty, 1, io.EOF); len(got) != 0 {
+		t.Fatalf("ReadDir(1) of an empty directory = %v with io.EOF, want no entries", got)
+	}
+}
+
+// TestFileSystem runs testing/fstest over the file systems of sets of
+// each shape: one compressed file, files in directories that have
+// entries of their own and in ones that have none, an empty directory,
+// empty files, a symbolic link, stored and compressed files across
+// volumes, encrypted headers. fstest opens and reads everything in
+// several ways and holds each answer to what io/fs lays down, and the
+// files it reads to what io asks of a reader and a seeker.
+//
+// Solid sets are left out: their files cannot be opened by name
+// (ErrSolidOpen), which fstest counts as a fault.
+func TestFileSystem(t *testing.T) {
+	for _, c := range []struct {
+		dir string
+		// more is what the set holds besides the files of its want.json.
+		more []string
+	}{
+		{dir: "testdata/sets/r5-m3"},
+		{dir: "testdata/sets/r4-m3"},
+		{dir: "testdata/sets/r5-nested", more: []string{"deep", "deep/a", "deep/b"}},
+		{dir: "testdata/sets/r5-volumes"},
+		{dir: "testdata/sets/r4-volumes"},
+		{dir: "testdata/sets/r5-encrypted-headers"},
+		{dir: "testdata/sets/r4-encrypted-headers"},
+		{dir: rarmapSets + "/directories-rar700-rar5", more: []string{"dir", "dir/sub", "emptydir"}},
+		{dir: rarmapSets + "/directories-rar420-rar4", more: []string{"dir", "dir/sub", "emptydir"}},
+		{dir: rarmapSets + "/empty-files-rar700-rar5"},
+		{dir: rarmapSets + "/empty-files-rar420-rar4"},
+		{dir: rarmapSets + "/several-files-rar700-rar5"},
+		{dir: rarmapSets + "/several-files-rar420-rar4"},
+		{dir: rarmapSets + "/symlink-rar700-rar5", more: []string{"link", "movie.mkv"}},
+		{dir: rarmapSets + "/symlink-rar420-rar4", more: []string{"link", "movie.mkv"}},
+		{dir: rarmapSets + "/unicode-name-rar700-rar5"},
+	} {
+		t.Run(path.Base(c.dir), func(t *testing.T) {
+			dir := filepath.FromSlash(c.dir)
+			fsys := openSetFS(t, dir)
+
+			expected := slices.Concat(slices.Collect(maps.Keys(readWant(t, dir).Files)), c.more)
+			if len(expected) == 0 {
+				t.Fatalf("nothing is known to be in %s", c.dir)
+			}
+
+			slices.Sort(expected)
+
+			if err := fstest.TestFS(fsys, expected...); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

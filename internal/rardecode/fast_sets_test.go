@@ -211,6 +211,11 @@ func one(kind string, size int) []setFile { return []setFile{{"movie.mkv", kind,
 
 var solidFiles = []setFile{{"a.bin", "mixed", 70 << 10}, {"sub/b.txt", "text", 50 << 10}, {"c.bin", "mixed", 60 << 10}}
 
+// nestedFiles are archived by name, so the set holds no entry for any
+// of their directories.
+var nestedFiles = []setFile{{"top.txt", "text", 2 << 10}, {"deep/a/one.txt", "text", 3 << 10}, {"deep/b/two.txt", "mixed", 3 << 10},
+	{"deep/c.txt", "text", 2 << 10}, {"deep/d.txt", "text", 2 << 10}, {"deep/e.txt", "text", 2 << 10}}
+
 // setCases are the sets TestGenerated builds. Those marked fixture are
 // the ones committed; the rest are too large to commit and run only
 // where a rar program is installed.
@@ -223,6 +228,9 @@ var setCases = []setCase{
 	{name: "r5-m4", files: one("mixed", 150<<10), args: []string{"-m4", "-md1m"}, fixture: true},
 	{name: "r5-m5", files: one("mixed", 300<<10), args: []string{"-m5", "-md128k"}, fixture: true},
 	{name: "r5-solid", files: solidFiles, args: []string{"-m3", "-s", "-md128k"}, fixture: true},
+	// Directories the file system has to make up (fs_test.go). Files of a
+	// solid set cannot be opened by name, so this one is not solid.
+	{name: "r5-nested", files: nestedFiles, args: []string{"-m3"}, fixture: true},
 	{name: "r5-volumes", files: one("mixed", 200<<10), args: []string{"-m3", "-md128k", "-v20k"}, fixture: true},
 	{name: "r5-x86", files: one("x86", 120<<10), args: []string{"-m3", "-mcE+"}, fixture: true},
 	{name: "r5-delta", files: one("wav", 120<<10), args: []string{"-m3", "-mcD+"}, fixture: true},

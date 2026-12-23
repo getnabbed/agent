@@ -40,6 +40,11 @@
 //     it was, so a seek from the current place lands elsewhere, and a
 //     read after a seek ends short of the end of the file or fails with
 //     ErrShortFile (limitedReadSeeker.Seek).
+//   - ReadDir(n) of an open directory returns at most n entries when
+//     n > 0 and io.EOF once none are left, and the entries not yet
+//     returned when n <= 0. Upstream returns every entry whatever n is,
+//     the same ones again when n <= 0, and never io.EOF, so reading a
+//     directory until io.EOF does not end (dirFile.ReadDir).
 //
 // Files named fast_*.go, fs_test.go and this file are new; the rest is
 // upstream's with the changes above. The package variable fastDecode
