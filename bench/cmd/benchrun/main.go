@@ -108,7 +108,7 @@ func run() int {
 	flag.IntVar(&c.conns, "conns", 20, "connections to the server")
 	flag.StringVar(&c.host, "host", "127.0.0.1", "server host")
 	flag.IntVar(&c.port, "port", 1190, "server port")
-	flag.StringVar(&c.user, "user", "bench", "server user name")
+	flag.StringVar(&c.user, "user", "bench", "server user name; empty for a server that asks for none")
 	flag.StringVar(&c.pass, "pass", "bench", "server password")
 	flag.BoolVar(&c.tls, "tls", false, "connect with TLS (to -port), accepting the server's self-signed certificate")
 	flag.BoolVar(&c.serve, "serve", false, "start a server for the release on a free port, in a child process, instead of using -host and -port")
