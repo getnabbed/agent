@@ -59,12 +59,17 @@ func touch(*os.File) {}
 // cloneRung makes the new file share the download's blocks (FICLONE), which
 // btrfs, XFS, bcachefs and ZFS from 2.2 can do within one file system, also
 // between btrfs subvolumes, where a rename or a hard link fails. It is one
-// call for the whole file.
-func cloneRung(_ context.Context, c *copyState) error {
+// call for the whole file, made again if a signal interrupts it, unless
+// the import was cancelled meanwhile.
+func cloneRung(ctx context.Context, c *copyState) error {
 	return c.fds(func(in, out int) error {
 		for {
 			err := sys.clone(out, in)
 			if errors.Is(err, unix.EINTR) {
+				if cerr := ctx.Err(); cerr != nil {
+					return cerr
+				}
+
 				continue
 			}
 

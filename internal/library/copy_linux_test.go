@@ -346,6 +346,49 @@ func TestInterruptedKernelCallIsRetried(t *testing.T) {
 	})
 }
 
+// An interrupted call is not made again for an import cancelled meanwhile,
+// whichever rung it is. The clone has no other call to notice it in.
+func TestInterruptedKernelCallIsNotRetriedOnceCancelled(t *testing.T) {
+	for _, name := range []string{rungClone, rungCopyFileRange, rungSendfile} {
+		t.Run(name, func(t *testing.T) {
+			p, media, _ := ladderSetup(t)
+			src, data := randomFile(t, filepath.Dir(media), kernelChunk+99)
+
+			if name == rungCopyFileRange && !canCopyFileRange(t, media, media) {
+				t.Skipf("copy_file_range does not work in %s", media)
+			}
+
+			forceRung(t, name)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			calls := 0
+
+			intercept(t, name, func() (bool, error) {
+				calls++
+
+				cancel()
+
+				return true, unix.EINTR
+			})
+
+			d := openTestFolder(t, media)
+
+			by, err := p.copyIntoBy(ctx, d, "ep.mkv", Placement{Src: src, Root: media, Rel: "ep.mkv"})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("got %v by %q, want context.Canceled", err, by)
+			}
+
+			if calls != 1 {
+				t.Fatalf("got %d calls, want the interrupted one alone", calls)
+			}
+
+			wantNothingPlaced(t, media, src, data)
+		})
+	}
+}
+
 // A kernel copy that reports success and moves nothing, as some file
 // systems do instead of failing, is handed on rather than repeated.
 func TestKernelCopyMakingNoProgressIsHandedOn(t *testing.T) {
@@ -1107,100 +1150,104 @@ func fakeFICLONE(out, in int) error {
 // last. An import cancelled while that call runs gets no file, though the
 // call finished the copy; a move across file systems keeps the download.
 func TestCancelledDuringTheLastKernelCallLeavesNothing(t *testing.T) {
+	const size = 2*kernelChunk + 12345
+
 	for _, name := range []string{rungClone, rungCopyFileRange, rungSendfile} {
-		t.Run(name, func(t *testing.T) {
-			const size = 2*kernelChunk + 12345
-
+		for _, across := range []bool{false, true} {
 			// copy_file_range refuses two file systems of different kinds.
-			across := name != rungCopyFileRange
+			if across && name == rungCopyFileRange {
+				continue
+			}
 
-			var (
-				p          *Policy
-				media, src string
-				data       []byte
-			)
+			t.Run(fmt.Sprintf("%s across=%v", name, across), func(t *testing.T) {
+				var (
+					p          *Policy
+					media, src string
+					data       []byte
+				)
 
-			if across {
-				p, media, src, data = acrossSetup(t, size, true)
-			} else {
-				p, media, _ = ladderSetup(t)
-				src, data = randomFile(t, filepath.Dir(media), size)
+				if across {
+					p, media, src, data = acrossSetup(t, size, true)
+				} else {
+					p, media, _ = ladderSetup(t)
+					src, data = randomFile(t, filepath.Dir(media), size)
+				}
 
-				if !canCopyFileRange(t, media, media) {
+				if name == rungCopyFileRange && !canCopyFileRange(t, media, media) {
 					t.Skipf("copy_file_range does not work in %s", media)
 				}
-			}
 
-			forceRung(t, name)
+				forceRung(t, name)
 
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
 
-			last := 0
-			realCFR, realSendfile := sys.copyFileRange, sys.sendfile
+				last := 0
+				realCFR, realSendfile := sys.copyFileRange, sys.sendfile
 
-			setSys(t, func() {
-				switch name {
-				case rungClone:
-					sys.clone = func(out, in int) error {
-						last++
-
-						err := fakeFICLONE(out, in)
-
-						cancel()
-
-						return err
-					}
-				case rungCopyFileRange:
-					sys.copyFileRange = func(in int, inOff *int64, out int, outOff *int64, n int) (int, error) {
-						m, err := realCFR(in, inOff, out, outOff, n)
-						if err == nil && *inOff == size {
+				setSys(t, func() {
+					switch name {
+					case rungClone:
+						sys.clone = func(out, in int) error {
 							last++
 
-							cancel()
-						}
-
-						return m, err
-					}
-				case rungSendfile:
-					sys.sendfile = func(out, in int, inOff *int64, n int) (int, error) {
-						m, err := realSendfile(out, in, inOff, n)
-						if err == nil && *inOff == size {
-							last++
+							err := fakeFICLONE(out, in)
 
 							cancel()
-						}
 
-						return m, err
+							return err
+						}
+					case rungCopyFileRange:
+						sys.copyFileRange = func(in int, inOff *int64, out int, outOff *int64, n int) (int, error) {
+							m, err := realCFR(in, inOff, out, outOff, n)
+							if err == nil && *inOff == size {
+								last++
+
+								cancel()
+							}
+
+							return m, err
+						}
+					case rungSendfile:
+						sys.sendfile = func(out, in int, inOff *int64, n int) (int, error) {
+							m, err := realSendfile(out, in, inOff, n)
+							if err == nil && *inOff == size {
+								last++
+
+								cancel()
+							}
+
+							return m, err
+						}
 					}
+				})
+
+				var (
+					by  string
+					err error
+				)
+
+				if across {
+					_, by, err = p.PlaceBy(ctx, Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: pb.ImportMode_IMPORT_MODE_MOVE})
+				} else {
+					// On one file system a move is a rename, so go straight
+					// to the copy.
+					d := openTestFolder(t, media)
+
+					by, err = p.copyIntoBy(ctx, d, "ep.mkv", Placement{Src: src, Root: media, Rel: "ep.mkv"})
 				}
+
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("got %v by %q, want context.Canceled", err, by)
+				}
+
+				if last != 1 || by != name {
+					t.Fatalf("got the copy finished %d times by %q, want once by %q", last, by, name)
+				}
+
+				wantNothingPlaced(t, media, src, data)
 			})
-
-			var (
-				by  string
-				err error
-			)
-
-			if across {
-				_, by, err = p.PlaceBy(ctx, Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: pb.ImportMode_IMPORT_MODE_MOVE})
-			} else {
-				// On one file system a move is a rename, so go straight to
-				// the copy.
-				d := openTestFolder(t, media)
-
-				by, err = p.copyIntoBy(ctx, d, "ep.mkv", Placement{Src: src, Root: media, Rel: "ep.mkv"})
-			}
-
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("got %v by %q, want context.Canceled", err, by)
-			}
-
-			if last != 1 || by != name {
-				t.Fatalf("got the copy finished %d times by %q, want once by %q", last, by, name)
-			}
-
-			wantNothingPlaced(t, media, src, data)
-		})
+		}
 	}
 }
 
