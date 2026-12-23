@@ -68,6 +68,10 @@ func newDownloads(e *env, f runFlags, state *statestore.Store, api *url.URL, hc 
 		e.log.Warn("torrents may contact devices on the local network (torrent.allow_lan is on)")
 	}
 
+	// Extraction of a compressed RAR set starts while its download runs.
+	asm := &postproc.Assembler{Log: e.log, Fetcher: nntp}
+	nntp.SetFollower(asm)
+
 	m, err := download.New(download.Config{
 		Store:         state,
 		Engines:       []engine.Engine{nntp, bt},
@@ -76,7 +80,7 @@ func newDownloads(e *env, f runFlags, state *statestore.Store, api *url.URL, hc 
 		MaxConcurrent: f.maxDownloads,
 		// The usenet engine fetches the PAR2 volumes it deferred when repair
 		// needs them.
-		Assembler: &postproc.Assembler{Log: e.log, Fetcher: nntp},
+		Assembler: asm,
 		Importer:  imp,
 		Log:       e.log,
 	})

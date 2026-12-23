@@ -57,6 +57,9 @@ type Assembler struct {
 	slotsOnce sync.Once
 	slots     chan struct{}
 
+	// follow is extraction started while a download runs; see early.go.
+	follow follow
+
 	// repairProgress, if set, is called after each repair pass (tests).
 	repairProgress func(done, total int)
 }
@@ -96,6 +99,10 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 	}
 
 	log = log.With("download_id", job.ID)
+
+	// What unpack does not take of an extraction started while the
+	// download ran is stopped and deleted, however this ends.
+	defer a.dropEarly(job.Dir, log)
 
 	root, err := os.OpenRoot(job.Dir)
 	if err != nil {

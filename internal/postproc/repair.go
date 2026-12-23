@@ -35,6 +35,10 @@ type repair struct {
 }
 
 func (r *repair) run(ctx context.Context) error {
+	// An extraction started while the download ran has read volumes that
+	// are about to change, and may still hold one open.
+	r.a.dropEarly(r.job.Dir, r.log)
+
 	damaged, missing := 0, 0
 	for _, f := range r.rep.Files {
 		switch f.Status {

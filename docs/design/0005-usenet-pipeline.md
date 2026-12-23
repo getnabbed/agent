@@ -16,7 +16,7 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
 | NNTP | Own code | The protocol is small; the value is in pooling and provider failover, which we want to control. `javi11/nntppool` decodes through `rapidyenc`, which needs cgo by default, and its API moved through v3–v5 in 2026. Our client already refuses plaintext credentials and bounds line length. |
 | yEnc | Own code | `rapidyenc` without cgo needs `GOEXPERIMENT=simd` and speeds up amd64 only. `go-newsgroups/yenc` is in-memory only and new. An article is unstuffed, decoded and checksummed in one pass from the connection's read buffer into a pooled part. Go assembly, which needs no cgo, decodes the data lines: NEON on arm64, AVX2 or SSE4 on amd64, and a word-at-a-time Go loop elsewhere (`NABBED_YENC=portable` forces it). The original byte-wise `DecodeYEnc` stays as the reference the tests compare every path with. |
 | PAR2 | Own code | `go-newsgroups/par2` (v0.3, BSD-3) has not validated repair against par2cmdline output; `akalin/gopar` (BSD-3) has no releases. General Reed–Solomon libraries use a different field and matrix layout. We wrote it and test it against par2cmdline fixtures: our encoder reproduces its recovery slices byte for byte, and it verifies our repairs. |
-| RAR | `nwaples/rardecode/v2` ≥ 2.2.0 | Mature, pure Go, BSD-2; multi-volume, solid and encrypted archives; reads through a caller-supplied `fs.FS`. 2.2.0 fixes GO-2025-4020 (unbounded dictionary size). |
+| RAR | `nwaples/rardecode/v2` 2.4.6, copied into `internal/rardecode` | Mature, pure Go, BSD-2; multi-volume, solid and encrypted archives; reads through a caller-supplied `fs.FS`. 2.2.0 fixed GO-2025-4020 (unbounded dictionary size). The copy adds fast decoding loops for RAR 5 and RAR 3 data, three to four times upstream's speed, and falls back to upstream's code for everything else; `internal/rardecode/doc.go` lists what differs. The tests decode every fixture with upstream too and require the same bytes and the same errors, damaged input included. Stored sets written once are still read with the upstream module (`internal/postproc/direct.go`). |
 | 7z | `bodgit/sevenzip` | Mature, pure Go, BSD-3, multi-volume. |
 | ZIP | standard library | |
 
@@ -184,6 +184,25 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
      - At most two archives are extracted at once across all downloads, so
        decoder memory stays under 512 MiB however many finish together.
        Others wait, and say so in the log.
+   - **Ahead of the download's end.** A compressed RAR set is not written
+     once: its volumes are files, and decoding them is the longest stage.
+     It starts while the download runs. The engine tells assembly when a
+     download begins (`usenet.Follower`), and assembly decodes each volume
+     as soon as every article of it is written, into `extracted.early/`.
+     This is a guess: a complete volume is not a verified one. It is
+     settled where extraction always ran, after verification. If
+     verification passed with no repair, and the archive is the first the
+     ordinary way would extract, from the same volume files and within
+     the same limits, the directory is renamed to `extracted/`: the bytes
+     decoded are the bytes verified, because a file is not written to
+     again once its last article is in. Anything else (a volume with an
+     article missing, a repair, a failed or cancelled download, an error
+     while decoding) deletes the guess, and extraction runs the ordinary
+     way from the start. So damage costs the work done ahead, never a
+     wrong file. Only a release with exactly one archive, a RAR set whose
+     name is not obfuscated, is read ahead: obfuscated volumes are renamed
+     after verification. One guess runs at a time and holds one of the
+     two extraction slots, never waiting for it.
    - **Failures.** Password protection, missing volumes, bad checksums and
      exceeded limits fail `EXTRACT` and are not retryable, so the cloud
      picks another release. Write errors fail `DISK` and are retryable.
