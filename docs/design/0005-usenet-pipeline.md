@@ -524,6 +524,26 @@ much damage PAR2 can repair, and that comes from parsing the index file.
 - **One pool per provider, shared by all downloads.** `connections=N` is
   the account limit, not a per-download count. Before this change, three
   downloads with eight connections each opened 24.
+- **The limit is kept as the provider counts.** A provider that sees one
+  connection more than the account allows refuses it, and the pool then
+  takes the refusal for a lower limit and keeps to it. So a connection
+  has its place under the limit from before it is dialled until the
+  provider has stopped counting it, not only while the agent uses it:
+  - *A dial is never given up half way.* It belongs to the pool, not to
+    the download that asked. A download that no longer wants the
+    connection (it asks for articles in batches, and a batch can end
+    while a connection is still on its way) leaves, and the connection
+    joins the idle ones when it arrives. Dropping it would leave the
+    provider counting a connection whose place the pool had already given
+    to the next dial. Only closing the pool ends a dial.
+  - *A closed connection keeps its place until the provider has ended
+    it.* Closing says `QUIT` and waits for the provider to close its end
+    (RFC 3977 section 5.4), for two seconds at most; only then may another
+    be dialled in its place. There is no waiting where no answer can be
+    expected: with replies still due, where `QUIT` would be answered
+    after all of them, and after a failed read, where the provider has
+    closed the connection already or has stopped answering. Those are
+    closed at once, and the place is free once the socket is closed.
 - **At most 128 articles in flight** across every download, however many
   connections the sources allow between them (up to 32 sources of 100).
   An article in flight holds its raw body and decoded data, typically
@@ -572,7 +592,10 @@ much damage PAR2 can repair, and that comes from parsing the index file.
   - *Providers that cannot do it.* Until a provider has answered a
     request sent ahead, one connection sends one pair and nothing after
     it, with 15 s for the second reply; the others send one request at a
-    time. A provider that drops, refuses or hangs up on the pair gets one
+    time. The pair goes on a connection known to be alive: one that sat
+    idle answers a request first, because a failure on its first use
+    counts against nothing (above) and would leave the question open for
+    the next connection. A provider that drops, refuses or hangs up on the pair gets one
     request at a time for five minutes, doubling up to a day each time it
     fails again. Three failures with requests in flight, more than two
     seconds apart and with no run of 100 good replies between them, do

@@ -16,6 +16,10 @@ const (
 	// count idle connections against the account limit, so holding them
 	// would starve the user's other clients.
 	idleTimeout = 60 * time.Second
+	// closeTimeout bounds how long closing a connection waits for the
+	// provider to end it, and so how long a closed connection can keep its
+	// place under the limit.
+	closeTimeout = 2 * time.Second
 	// maxDialFailures consecutive failed dials mark a provider down for
 	// downCooldown, so downloads fail fast instead of each retrying alone.
 	maxDialFailures = 5
@@ -79,6 +83,12 @@ var (
 
 // pool shares one provider's connections between every download, so the
 // provider's connection limit applies to the agent as a whole.
+//
+// The limit is kept from the provider's point of view. A connection has its
+// place in open from before it is dialled until it is closed and, where the
+// provider can still say so, the provider has ended it too. So a new one is
+// never dialled while the provider may still count an old one, and no dial
+// is given up half way: see dialSlot and discard.
 type pool struct {
 	p       Provider
 	timeout time.Duration
@@ -86,9 +96,15 @@ type pool struct {
 	dial    func(context.Context) (*conn, error)
 	backoff func(failures int) time.Duration
 
+	// life ends when the pool is closed. Dials run on it, not on the
+	// context of the caller that asked for the connection.
+	life context.Context
+	end  context.CancelFunc
+
 	mu       sync.Mutex
 	idle     []idleConn
-	open     int // in use, idle or being dialled
+	open     int // in use, idle, being dialled or being closed
+	closing  int // of open: being closed
 	limit    int
 	failures int       // consecutive failed dials
 	retryAt  time.Time // no dials before this
@@ -161,6 +177,8 @@ func newPool(p Provider, timeout time.Duration, log *slog.Logger) *pool {
 		probeWait: min(probeTimeout, timeout),
 	}
 
+	pl.life, pl.end = context.WithCancel(context.Background())
+
 	if p.Pipeline > 0 {
 		pl.pipe.depth, pl.pipe.auto = min(p.Pipeline, maxPipeline), false
 	}
@@ -176,6 +194,12 @@ func (pl *pool) get(ctx context.Context) (*conn, error) {
 	waited := false
 
 	for {
+		// A dial outlives its caller, so a caller that has already gone
+		// must not start one.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
 		pl.mu.Lock()
 
 		c, wait, err := pl.tryGet(waited)
@@ -262,9 +286,7 @@ func (pl *pool) tryGet(waited bool) (*conn, <-chan struct{}, error) {
 		pl.idle = pl.idle[:len(pl.idle)-1]
 
 		if now.Sub(ic.used) > idleTimeout {
-			pl.open--
-			go func() { _ = ic.c.close() }()
-
+			pl.discard(ic.c)
 			continue
 		}
 
@@ -289,9 +311,45 @@ func (pl *pool) tryGet(waited bool) (*conn, <-chan struct{}, error) {
 
 // dialSlot dials for a slot already counted in open. A nil connection and
 // nil error mean the caller should try again.
+//
+// The dial belongs to the pool, not to the caller. When ctx ends first the
+// caller leaves with its error and the dial goes on: the connection joins
+// the idle ones, a failure is counted like any other. Giving the dial up
+// instead would drop a connection the provider has already accepted and
+// still counts for a moment, while the slot it had is free for a new one.
+// It would also throw away a connection the download wants again as soon
+// as its next batch of articles starts.
 func (pl *pool) dialSlot(ctx context.Context) (*conn, error) {
-	c, err := pl.dial(ctx)
+	type result struct {
+		c   *conn
+		err error
+	}
 
+	done := make(chan result)
+
+	go func() {
+		c, err := pl.dialed(pl.dial(pl.life))
+
+		select {
+		case done <- result{c, err}:
+		case <-ctx.Done():
+			if c != nil {
+				pl.put(c, true)
+			}
+		}
+	}()
+
+	select {
+	case r := <-done:
+		return r.c, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// dialed records the outcome of a dial for a slot counted in open, and
+// returns what dialSlot returns for it.
+func (pl *pool) dialed(c *conn, err error) (*conn, error) {
 	// Registered first so it runs after the unlock below.
 	changed, full, capped := false, false, 0
 	defer func() {
@@ -312,7 +370,7 @@ func (pl *pool) dialSlot(ctx context.Context) (*conn, error) {
 		pl.failures = 0
 		changed = pl.setHealth(Health{State: HealthOK})
 
-		if !pl.learned && !pl.fullSeen && pl.open-pl.dialing >= pl.p.Connections {
+		if !pl.learned && !pl.fullSeen && pl.open-pl.dialing-pl.closing >= pl.p.Connections {
 			pl.fullSeen, full = true, true
 		}
 
@@ -322,8 +380,8 @@ func (pl *pool) dialSlot(ctx context.Context) (*conn, error) {
 	pl.open--
 
 	switch {
-	case ctx.Err() != nil:
-		return nil, ctx.Err()
+	case pl.life.Err() != nil:
+		return nil, errPoolClosed
 	case errors.Is(err, ErrAuth), errors.Is(err, netguard.ErrBlocked):
 		pl.fatalErr = err
 		changed = pl.setHealth(Health{State: HealthFailing, Detail: Describe(err)})
@@ -382,10 +440,8 @@ func (pl *pool) release(c *conn, healthy, forWaiters bool) {
 		pl.pipe.prober = nil
 	}
 
-	if !healthy || pl.closed || pl.open > pl.limit {
-		pl.open--
-		go func() { _ = c.close() }()
-
+	if !healthy || pl.closed || pl.open-pl.closing > pl.limit {
+		pl.discard(c)
 		return
 	}
 
@@ -419,6 +475,11 @@ func (pl *pool) pipeDepth(c *conn) (int, time.Duration) {
 		return 1, 0
 	case ps.proven:
 		return ps.depth, 0
+	case c != nil && c.reused:
+		// The provider may have closed a connection that sat idle, and a
+		// failure on its first use is put down to that. It would say nothing
+		// about requests sent ahead, so the connection answers one request
+		// before it may be the one to try them.
 	case ps.prober == nil || ps.prober == c:
 		ps.prober = c
 
@@ -517,9 +578,7 @@ func (pl *pool) closeIdle() {
 
 	for _, ic := range pl.idle {
 		if now.Sub(ic.used) > idleTimeout {
-			pl.open--
-			go func() { _ = ic.c.close() }()
-
+			pl.discard(ic.c)
 			continue
 		}
 
@@ -536,13 +595,34 @@ func (pl *pool) close() {
 	defer pl.signal()
 
 	pl.closed = true
+	pl.end()
 
 	for _, ic := range pl.idle {
-		pl.open--
-		go func() { _ = ic.c.close() }()
+		pl.discard(ic.c)
 	}
 
 	pl.idle = nil
+}
+
+// discard closes c, which must be out of use and off the idle list. Call
+// with mu held. The connection keeps its place in open until the close has
+// returned, which is after the provider ended the connection where it
+// still answers (see conn.close): until then the provider may count it, and
+// a connection dialled in its place could be one more than the account
+// allows.
+func (pl *pool) discard(c *conn) {
+	pl.closing++
+
+	go func() {
+		_ = c.close()
+
+		pl.mu.Lock()
+		defer pl.mu.Unlock()
+
+		pl.open--
+		pl.closing--
+		pl.signal()
+	}()
 }
 
 // signal wakes waiters. Call with mu held.
