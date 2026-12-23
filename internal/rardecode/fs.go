@@ -99,13 +99,21 @@ func (df *dirFile) ReadByte() (byte, error)    { return 0, io.EOF }
 func (df *dirFile) Stat() (fs.FileInfo, error) { return df.info, nil }
 func (df *dirFile) Close() error               { return nil }
 
+// ReadDir returns the entries not yet returned, in order of name: all of
+// them if n <= 0, and at most n of them otherwise, with io.EOF once none
+// are left, as fs.ReadDirFile asks.
 func (d *dirFile) ReadDir(n int) ([]fs.DirEntry, error) {
-	if n <= 0 {
-		return d.files, nil
-	}
 	l := d.files[d.index:]
+	if n > 0 {
+		if len(l) == 0 {
+			return nil, io.EOF
+		}
+		l = l[:min(n, len(l))]
+	}
 	d.index += len(l)
-	return l, nil
+	// The capacity stops at the entries returned, so that a caller
+	// appending to them does not write over the ones still to come.
+	return l[:len(l):len(l)], nil
 }
 
 type fsNode struct {
@@ -251,8 +259,10 @@ func (rfs *RarFS) ReadLink(name string) (string, error) {
 	if node == nil {
 		return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrNotExist}
 	}
+	// A directory OpenFS made up for the parent of a file has no header,
+	// and is no more a link than a file whose header says it is not one.
 	h := node.firstBlock()
-	if h.LinkType == LinkTypeNone {
+	if h == nil || h.LinkType == LinkTypeNone {
 		return "", &fs.PathError{Op: "readlink", Path: name, Err: fs.ErrInvalid}
 	}
 	return h.LinkTarget, nil
