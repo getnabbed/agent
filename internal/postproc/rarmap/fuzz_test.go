@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
@@ -155,6 +156,34 @@ func FuzzVolumes(f *testing.F) {
 		f.Add(seed[0], seed[1], seed[2], true)
 	}
 
+	// Sets whose entries collide by name, and ones that come close.
+	for _, c := range nameCases {
+		for _, fix := range fixturesOf(f, c.set) {
+			base := fixture(f, fix)
+
+			if c.only != 0 && c.only != mustParseSet(f, base).vols[0].Format {
+				continue
+			}
+
+			vols := c.edit.apply(f, base)
+
+			var seed [3][]byte
+			for i, name := range slices.Sorted(maps.Keys(vols)) {
+				if i < len(seed) {
+					seed[i] = vols[name]
+				}
+			}
+
+			f.Add(seed[0], seed[1], seed[2], false)
+		}
+	}
+
+	// A file whose bytes are all in the first volume, which says that it
+	// continues.
+	for _, name := range []string{"one-file-rar420-rar4", "one-file-rar700-rar5"} {
+		f.Add(endsInFirstVolume(f, name), []byte(nil), []byte(nil), false)
+	}
+
 	f.Fuzz(func(t *testing.T, a, b, c []byte, resealed bool) {
 		vols := [][]byte{a, b, c}
 
@@ -233,18 +262,16 @@ func tryVolumes(t *testing.T, vols [][]byte) outcome {
 		return refused
 	}
 
-	if part, err := l.ResolvePartial(); err == nil {
-		if err := part.Validate(); err != nil {
-			t.Fatalf("partial mapping invalid: %v", err)
-		}
-	}
+	// A layout that took its volumes resolves or refuses the set as not
+	// eligible. It never hands out a mapping that breaks the rules, nor
+	// fails with ErrBadMapping over one it built itself.
+	part, err := l.ResolvePartial()
+	checkNameOutcome(t, "ResolvePartial", part, err)
 
 	m, err := l.Resolve()
-	if err != nil {
-		if !errors.Is(err, ErrNotEligible) {
-			t.Fatalf("Resolve failed with %v, want ErrNotEligible", err)
-		}
+	checkNameOutcome(t, "Resolve", m, err)
 
+	if err != nil {
 		return refused
 	}
 
