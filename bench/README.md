@@ -80,6 +80,14 @@ How a release is made:
 2. **RAR.** `rar a -m0 -v<size>b`: store mode, multi-volume
    (`NAME.part01.rar`, ...), 100 MiB volumes by default (`-volume-size`).
    RAR 7 writes the RAR5 format.
+
+   With `-method 1` to `-method 5` the set is compressed instead, and the
+   payload is mixed data that packs to a little over half: stretches of
+   random bytes, low-entropy bytes, text, tables and repeats of earlier
+   stretches. `-dict 32m` sets the dictionary, and `-rar4` with
+   `-rar /path/to/rar624` writes the RAR 4 format, which RAR 7 cannot.
+   A compressed set cannot be written once into its files, so it takes
+   the ordinary path: download, verify, extract.
 3. **PAR2.** `par2 create -s<article size> -r8`: 8% recovery (`-recovery`),
    an index file plus volumes of 1, 2, 4, ... blocks. One block per
    article, so a missing article costs one block. Larger sets use a
