@@ -232,6 +232,13 @@ func TestDamaged(t *testing.T) {
 		rounds = 8
 	}
 
+	// Half of that again where coverage is counted under the race
+	// detector (see sampled): the package's tests reach the same blocks
+	// there with four copies as with eight.
+	if testsize.Reduced() {
+		rounds = 4
+	}
+
 	if n, err := strconv.Atoi(os.Getenv("RARDECODE_DAMAGED")); err == nil {
 		rounds = n
 	}
@@ -301,8 +308,16 @@ func TestVersion7(t *testing.T) {
 				t.Fatalf("no entry decoded: %v", got)
 			}
 
+			// A quarter of the copies of an archive over 64 KiB where
+			// coverage is counted under the race detector (see sampled):
+			// those are the ones that take the time.
+			copies := 40
+			if testsize.Reduced() && len(data) > 64<<10 {
+				copies = 10
+			}
+
 			rng := rand.New(rand.NewPCG(uint64(len(data)), 70))
-			for range 40 {
+			for range copies {
 				check(t, mutate(rng, patched), "", 4<<20, 8<<20)
 			}
 		})

@@ -7,6 +7,8 @@ import (
 	"io"
 	"math/rand/v2"
 	"testing"
+
+	"github.com/getnabbed/agent/internal/testsize"
 )
 
 // The tests here drive decodeReader with a decoder that follows a
@@ -197,6 +199,13 @@ func TestFilterQueue(t *testing.T) {
 	rounds := 150
 	if testing.Short() || raceEnabled {
 		rounds = 20
+	}
+
+	// Where coverage is counted under the race detector as well
+	// (testsize), 8: the package's tests reach the same blocks there
+	// with 8 as with 20.
+	if testsize.Reduced() {
+		rounds = 8
 	}
 
 	for round := range rounds {

@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/getnabbed/agent/internal/testsize"
 )
 
 var updateFixtures = flag.Bool("update-fixtures", false, "rewrite testdata/sets with the rar programs found")
@@ -119,6 +121,28 @@ func unrarSums(t *testing.T, first, pass string) map[string]string {
 	return sums
 }
 
+// largeSet is the unpacked size from which a set that upstream fails on
+// is decoded less often where coverage is counted under the race
+// detector (testsize): a decoder of this package takes seven seconds
+// there for 36 MiB that take it a tenth of a second in a plain run.
+const largeSet = 16 << 20
+
+// unpackedSize adds up the sizes the headers of a set give its files. A
+// set that cannot be listed counts as empty.
+func unpackedSize(first, pass string) int64 {
+	files, err := List(first, forkOptions(pass, 0)...)
+	if err != nil {
+		return 0
+	}
+
+	var total int64
+	for _, f := range files {
+		total += f.UnPackedSize
+	}
+
+	return total
+}
+
 // checkSet proves one set on disk: every decoder agrees, the output is
 // what w says (if it says), and what unrar writes (if installed). A set
 // that w says upstream fails on must fail so, with upstream and with
@@ -136,12 +160,24 @@ func checkSet(t *testing.T, dir string, w want) {
 	if w.Upstream == "" {
 		got = same(t, allImpls, open, 1<<40)
 	} else {
-		theirs := same(t, upstreamImpls, open, 1<<40)
+		// A large set, where coverage is counted under the race detector
+		// (see sampled and largeSet), is decoded twice and not four
+		// times: by upstream, which has to fail as w says, and by this
+		// package as shipped, whose output the checksums and unrar have
+		// to agree with. That this package fails as upstream does when
+		// it is told to, and that it reads the set with its fast loops
+		// off, is left to the other runs.
+		theirImpls, own := upstreamImpls, ownImpls
+		if testsize.Reduced() && unpackedSize(first, pass) > largeSet {
+			theirImpls, own = []impl{implUpstream}, []impl{implFast}
+		}
+
+		theirs := same(t, theirImpls, open, 1<<40)
 		if !theirs.failsWith(w.Upstream) {
 			t.Fatalf("upstream is to fail with %q, and does this:\n%v", w.Upstream, theirs)
 		}
 
-		got = same(t, ownImpls, open, 1<<40)
+		got = same(t, own, open, 1<<40)
 		if got.failed() {
 			t.Fatalf("a set that unrar reads is not read here:\n%v", got)
 		}
@@ -514,6 +550,13 @@ func TestGenerated(t *testing.T) {
 
 			if !c.fixture && (testing.Short() || raceEnabled) {
 				t.Skip("large set")
+			}
+
+			// What is left here is a committed set made again. Where
+			// coverage is counted under the race detector (testsize) the
+			// committed one, which TestFixtures decodes, is enough.
+			if testsize.Reduced() && !*updateFixtures {
+				t.Skip("TestFixtures decodes the committed set")
 			}
 
 			dir := t.TempDir()
