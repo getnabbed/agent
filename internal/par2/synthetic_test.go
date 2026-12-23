@@ -236,11 +236,11 @@ func (s synthetic) intact(t *testing.T, dir string) {
 	}
 }
 
-// heavyLoss is how many lost slices make a shape too slow for the race
-// detector, which multiplies the cost of the scalar reference these tests
-// lean on. The same code runs for fewer slices, and without the detector
-// the large shapes run too.
-const heavyLoss = 100
+// heavyWork is how many bytes of multiplication (lost slices times the
+// set) make a shape too slow for the race detector, which multiplies the
+// cost of the scalar reference these tests lean on. The same code runs on
+// smaller shapes, and without the detector the large ones run too.
+const heavyWork = 100 << 20
 
 func exponentRange(first, n int) []uint32 {
 	out := make([]uint32, n)
@@ -288,7 +288,7 @@ func TestRepairSyntheticSets(t *testing.T) {
 	}
 
 	for n, sh := range shapes {
-		if raceBuild && sh.lose >= heavyLoss {
+		if raceBuild && sh.lose*sh.files*sh.size > heavyWork {
 			continue
 		}
 
@@ -504,7 +504,7 @@ func TestRepairAgainstPar2cmdline(t *testing.T) {
 	}
 
 	for n, sh := range shapes {
-		if raceBuild && sh.lose >= heavyLoss {
+		if raceBuild && sh.lose*sh.files*sh.size > heavyWork {
 			continue
 		}
 
