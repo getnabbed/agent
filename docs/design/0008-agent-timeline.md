@@ -138,6 +138,13 @@ proto.
 | `extract.entries_skipped` | assembling | warning | `count`, `reason` |
 | `import.placed` | importing | info | `method` (rename, link, copy), `files` |
 | `fetch.retried` | fetching | info | `attempts` |
+| `fast.paths` | downloading, assembling, importing | info; warning if a path failed | `used` (names), `detail.<name>` (kernel, depth, copy rungs), `gave_up` (names), `reasons` |
+
+`fast.paths` names the experimental fast paths (design 0005) a stage took
+and those it gave up with the reason, such as a kernel that failed its
+self-test or a release that needed repair before it could be extracted
+early. A stage that took none sends no such note, so downloads with
+`usenet.fast` unset have none.
 
 ### 2. Agent notices
 

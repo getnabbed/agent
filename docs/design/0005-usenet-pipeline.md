@@ -14,7 +14,7 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
 | Stage | Decision | Why |
 |---|---|---|
 | NNTP | Own code | The protocol is small; the value is in pooling and provider failover, which we want to control. `javi11/nntppool` decodes through `rapidyenc`, which needs cgo by default, and its API moved through v3–v5 in 2026. Our client already refuses plaintext credentials and bounds line length. |
-| yEnc | Own code | `rapidyenc` without cgo needs `GOEXPERIMENT=simd` and speeds up amd64 only. `go-newsgroups/yenc` is in-memory only and new. An article is unstuffed, decoded and checksummed in one pass from the connection's read buffer into a pooled part. Go assembly, which needs no cgo, decodes the data lines: NEON on arm64, AVX2 or SSE4 on amd64, and a word-at-a-time Go loop elsewhere (`NABBED_YENC=portable` forces it). The NEON kernel has no branch that depends on the data, for the small cores that pay most for a wrong guess; the one that has is kept as `NABBED_YENC=neon-branch`. The original byte-wise `DecodeYEnc` stays as the reference the tests compare every path with. |
+| yEnc | Own code | `rapidyenc` without cgo needs `GOEXPERIMENT=simd` and speeds up amd64 only. `go-newsgroups/yenc` is in-memory only and new. An article is unstuffed, decoded and checksummed in one pass from the connection's read buffer into a pooled part. Go assembly, which needs no cgo, decodes the data lines: NEON on arm64, AVX2 or SSE4 on amd64, and a word-at-a-time Go loop elsewhere, and everywhere unless the `yenc` fast path is on (`NABBED_YENC=portable` forces it). The NEON kernel has no branch that depends on the data, for the small cores that pay most for a wrong guess; the one that has is kept as `NABBED_YENC=neon-branch`. The original byte-wise `DecodeYEnc` stays as the reference the tests compare every path with. |
 | PAR2 | Own code | `go-newsgroups/par2` (v0.3, BSD-3) has not validated repair against par2cmdline output; `akalin/gopar` (BSD-3) has no releases. General Reed–Solomon libraries use a different field and matrix layout. We wrote it and test it against par2cmdline fixtures: our encoder reproduces its recovery slices byte for byte, and it verifies our repairs. |
 | RAR | `nwaples/rardecode/v2` 2.4.6, copied into `internal/rardecode` | Mature, pure Go, BSD-2; multi-volume, solid and encrypted archives; reads through a caller-supplied `fs.FS`. 2.2.0 fixed GO-2025-4020 (unbounded dictionary size). The copy adds fast decoding loops for RAR 5 and RAR 3 data, three to four times upstream's speed, and falls back to upstream's code for everything else; `internal/rardecode/doc.go` lists what differs. The tests decode every fixture with upstream too and require the same bytes and the same errors, damaged input included. Stored sets written once are still read with the upstream module (`internal/postproc/direct.go`). |
 | 7z | `bodgit/sevenzip` | Mature, pure Go, BSD-3, multi-volume. |
@@ -270,9 +270,11 @@ that, but it would make a failed extraction impossible to retry.
 The stages above describe what is proven and in which order. For the
 common release they no longer run as separate passes over the data: a
 download that starts from nothing does the work of stages 2 to 5 while it
-writes, and assembly finds it done. `NABBED_USENET_WRITE_ONCE=0` turns all
-of it off and the stages run one after another as described; the tests run
-every case both ways and compare what comes out byte for byte
+writes, and assembly finds it done. All of it is behind the fast paths
+`hash-while-writing`, `write-once` and `stop-early` (see
+[Fast paths](#fast-paths)); with them off, which is the default, the
+stages run one after another as described. The tests run every case both
+ways and compare what comes out byte for byte
 (`internal/engine/usenet/once_test.go`).
 
 **The probe.** The download first fetches the first and the last article
@@ -342,7 +344,7 @@ is hashed whole as before, MD5 of its own included:
 One thing is accepted this way that hashing the whole file refuses: a
 recovery set that contradicts itself, with a file MD5 that is not the MD5
 of the bytes its own slice checksums describe. Verification without the
-download's hashing (a resume, a repaired file, `NABBED_USENET_WRITE_ONCE=0`)
+download's hashing (a resume, a repaired file, `hash-while-writing` off)
 still computes both. The RAR checksum of each file written once is an
 end-to-end check that does not depend on any of this.
 
@@ -518,6 +520,128 @@ alone when its file continues in the next volume.
 An early availability check (`STAT` on a sample of articles before
 downloading) waits for stage 2. It is only useful once the agent knows how
 much damage PAR2 can repair, and that comes from parsing the index file.
+
+## Fast paths
+
+Everything this document describes as faster than the v0.2.2 release is
+behind a switch, and every switch is **off unless the host owner turns it
+on**. With none on, a download takes the code path v0.2.2 took, as closely
+as the code allows. The switches exist so that the fast paths can be tried
+one at a time on real downloads before any becomes the default.
+
+One setting names the ones that are on: `usenet.fast` in the config file
+(a list), `NABBED_USENET_FAST` (comma separated) or `--usenet-fast`. `all`
+and `none` are accepted; an unknown name is a configuration error that
+lists the valid ones. `agent config` prints the list. The names and the
+set type are `internal/fast`; `internal/cli` resolves the setting once and
+hands it to the usenet engine (`usenet.WithFast`), to PAR2
+(`par2.Configure`), to the assembler (`postproc.Assembler.Fast`) and to
+the library policy (`library.Policy.Fast`). Nothing below `internal/cli`
+reads the environment for it.
+
+| Name | On | Off, the default |
+|---|---|---|
+| `yenc` | The vector kernel for the processor decodes article data | The portable Go kernel |
+| `par2` | Vector kernels for the arithmetic, MD5 on two or sixteen lanes, every core | The scalar loop, `crypto/md5` on one stream, one goroutine |
+| `pipelining` | Up to 8 requests in flight per connection, deepened while replies keep connections waiting | One request per connection at a time |
+| `hash-while-writing` | The probe, and files hashed against the PAR2 set while written | No probe; verification reads every file |
+| `write-once` | A stored RAR set is laid out directly (`direct/`). Needs `hash-while-writing`, which is turned on with it and logged | Volumes are written as files |
+| `early-extract` | A compressed RAR set is extracted while it downloads | Extraction starts after verification |
+| `rar-fast` | `internal/rardecode` decodes compressed archives | `github.com/nwaples/rardecode/v2` as released, which v0.2.2 used |
+| `import` | The copy ladder (clone, `copy_file_range`, `sendfile`, read and write) | `io.Copy` through a plain reader, as v0.2.2 copied |
+| `stop-early` | A download stops when its damaged PAR2 blocks outnumber the recovery blocks | Only the count of missing bytes stops it, as in v0.2.2 |
+
+The probe runs when any of `hash-while-writing`, `write-once` or
+`stop-early` is on, since each needs what it learns. `pipeline=N` on a
+provider URL sets that provider's depth whatever `pipelining` says.
+
+**Not behind a switch.** These changed since v0.2.2 and run whatever the
+setting, because they are corrections, or the old code is gone and what
+replaced it is proven against it:
+
+- Articles are read and decoded in one pass with bounded lines. The old
+  byte-wise decoder remains as the reference the tests compare with, and
+  `NABBED_YENC=scalar` runs downloads on it.
+- Requests are scheduled per provider, and the article a failed
+  connection owed is asked for again first. With `pipelining` off the
+  depth is one.
+- The checkpoint's syncs no longer hold the lock on the table of open
+  files, and on Linux the kernel is asked to start writing downloaded
+  data out early.
+- PAR2 files are known by their content during assembly, whatever they
+  are called.
+- PAR2 verification and repair are the reworked code (one read per file,
+  repair in cache-sized tiles and bounded batches), run with the scalar
+  arithmetic on one goroutine when `par2` is off.
+- A set written once is read through `internal/rardecode`'s volume reader
+  whatever `rar-fast` says: the upstream module cannot read the direct
+  layout. Nothing is decompressed there.
+
+**Kernel names.** `NABBED_YENC` and `NABBED_PAR2` name a kernel, for
+diagnosis only (`portable`, `scalar`, `avx2`, `sse4`, `neon`, `gfni512`,
+...). They are read in `internal/cli` and win whether the fast path is on
+or off. `TestKernelNames` in both packages prints the names valid on the
+machine, and CI runs the suites once with each.
+
+**Self-test.** Before the first download the agent runs every vector
+kernel the setting selects against the plain code, on inputs fixed in the
+source: the yEnc kernel on articles with every escape and line ending at
+several offsets and feed sizes, the GF(2^16) kernel in each form repair
+uses it (one buffer, the tiled combine, the deferred reduction where the
+kernel has one), and MD5 on two and on sixteen lanes against
+`crypto/md5`. A kernel that gives a wrong answer is logged as an error
+with its name and the processor's features, and the next one down is
+used, ending at the scalar code. If the MD5 kernel that hashes files
+while they are written fails, `hash-while-writing` and `write-once` are
+turned off. The whole check takes about a millisecond on a desktop
+processor (PAR2 0.13 ms, yEnc 0.8 ms measured) and is budgeted at under
+20 ms on a Raspberry Pi 4. Tests break a kernel through a hook and check
+the error and the step down.
+
+**What a download says.** Each download reports the fast paths it took
+and those it gave up, with the reason, as a `fast.paths` note on its
+timeline (design 0008) and as one info log line. A download that took
+none says nothing. No protocol change was needed.
+
+**Tests.** Every suite runs with none and with all: the suites take the
+setting from `NABBED_USENET_FAST` through `internal/fast/fasttest`, unset
+meaning none, and CI runs them a second time with `all`. For each switch a
+test proves that off takes the old path (`fastpaths_test.go` in
+`internal/engine/usenet`, `internal/postproc` and `internal/library`,
+`configure_test.go` in `internal/par2`).
+
+### Coming from and going back to an older version
+
+**Upgrading needs nothing.** A download v0.2.2 left in its work directory,
+cut off partway or downloaded and not yet assembled, is finished by this
+agent with the fast paths off or on: it fetches only the articles the old
+checkpoint lacks and goes on writing volume files, since a set is written
+once only when its download starts from nothing.
+`internal/engine/usenet/testdata/v0.2.2` holds such directories, made
+with the code of that tag, and `upgrade_test.go` runs them.
+
+**Turning fast paths off needs nothing either.** With `write-once` off,
+this agent finishes what a run with it on left behind
+(`downgrade_test.go`): a download cut off partway discards the direct
+layout and downloads its volumes again; one that had ended has its volumes
+written out of the layout as the files they would have been, and is then
+verified, repaired and extracted the ordinary way. Output left by an
+early extraction is removed. Every other fast path keeps nothing on disk
+that the old paths cannot read.
+
+**Installing an older version** is the one case that needs a step first,
+and only if `write-once` was on. An agent from before these changes
+believes the checkpoint of a download written once, finds no volume
+files, and fails the download as incomplete after PAR2 verification
+(tried with the v0.2.2 code on such directories: a clean failure, and
+nothing is placed in the library). To avoid that:
+
+1. Set `usenet.fast` to `none`, or take `write-once` out of it.
+2. Restart the agent and let the downloads in progress finish. As each
+   resumes or is assembled, its work directory goes back to the old form.
+3. Install the older version.
+
+Downloads that start after step 1 never use the direct layout.
 
 ## Connection pool
 
