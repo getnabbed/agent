@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/getnabbed/agent/internal/engine"
+	"github.com/getnabbed/agent/internal/fast/fasttest"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
@@ -57,7 +58,7 @@ func job(t *testing.T, files map[string][]byte) (engine.Job, *engine.Result) {
 }
 
 func assemble(j engine.Job, res *engine.Result) (*engine.Result, error) {
-	return (&Assembler{Log: quiet}).Assemble(context.Background(), j, res)
+	return (&Assembler{Fast: fasttest.Set(), Log: quiet}).Assemble(context.Background(), j, res)
 }
 
 // noted drains j's notes and returns them by code.

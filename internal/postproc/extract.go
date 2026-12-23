@@ -18,6 +18,7 @@ import (
 
 	"github.com/getnabbed/agent/internal/engine"
 	"github.com/getnabbed/agent/internal/engine/usenet"
+	"github.com/getnabbed/agent/internal/fast"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
@@ -92,7 +93,7 @@ var (
 // findArchives returns the first volume of each archive among files, by
 // name, confirmed by the file's signature. Later volumes are found by the
 // readers.
-func findArchives(root *os.Root, files []string, log *slog.Logger) []archive {
+func findArchives(fsys fs.FS, files []string, log *slog.Logger) []archive {
 	var out []archive
 
 	for _, f := range files {
@@ -123,7 +124,7 @@ func findArchives(root *os.Root, files []string, log *slog.Logger) []archive {
 			continue
 		}
 
-		if !hasMagic(root, f, k) {
+		if !hasMagic(fsys, f, k) {
 			log.Warn("not extracting: file does not look like its extension says", "file", f, "kind", k)
 			continue
 		}
@@ -134,8 +135,8 @@ func findArchives(root *os.Root, files []string, log *slog.Logger) []archive {
 	return out
 }
 
-func hasMagic(root *os.Root, name string, k kind) bool {
-	f, err := root.Open(name)
+func hasMagic(fsys fs.FS, name string, k kind) bool {
+	f, err := fsys.Open(name)
 	if err != nil {
 		return false
 	}
@@ -161,6 +162,9 @@ func hasMagic(root *os.Root, name string, k kind) bool {
 type extractor struct {
 	ctx  context.Context
 	root *os.Root
+	// fsys is where archives are read from: the work directory, with the
+	// volumes of a set written once in it as files.
+	fsys fs.FS
 	log  *slog.Logger
 	// files are the job's data files, where multi-volume archives find
 	// their volumes.
@@ -172,6 +176,24 @@ type extractor struct {
 	// joined lists the files joinSplits created in this run.
 	joined  []string
 	skipped int
+	// out, if set, is the directory entries are written to in place of
+	// extractDir, under the paths they would have there (see early.go).
+	out string
+	// fastRAR makes RAR archives be read by the in-tree decoder in place
+	// of the upstream one (the rar-fast fast path), and paths, which may
+	// be nil, is told when one was.
+	fastRAR bool
+	paths   *engine.Paths
+}
+
+// onDisk returns where the entry with the path p under extractDir is
+// written.
+func (x *extractor) onDisk(p string) string {
+	if x.out == "" {
+		return p
+	}
+
+	return x.out + p[len(extractDir):]
 }
 
 // discard removes what this run wrote, after a failure: everything under
@@ -240,7 +262,7 @@ func (x *extractor) mkdir(name string) error {
 		return nil
 	}
 
-	if err := x.root.MkdirAll(p, 0o750); err != nil {
+	if err := x.root.MkdirAll(x.onDisk(p), 0o750); err != nil {
 		return diskError{err}
 	}
 
@@ -257,12 +279,13 @@ func (x *extractor) create(name string, r io.Reader) error {
 	}
 
 	p = uniqueTarget(p, x.used)
+	at := x.onDisk(p)
 
-	if err := x.root.MkdirAll(path.Dir(p), 0o750); err != nil {
+	if err := x.root.MkdirAll(path.Dir(at), 0o750); err != nil {
 		return diskError{err}
 	}
 
-	f, err := x.root.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
+	f, err := x.root.OpenFile(at, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
 	if err != nil {
 		return diskError{err}
 	}
@@ -273,7 +296,7 @@ func (x *extractor) create(name string, r io.Reader) error {
 	}
 
 	if err != nil {
-		_ = x.root.Remove(p)
+		_ = x.root.Remove(at)
 		return err
 	}
 
@@ -347,7 +370,47 @@ func writeMarker(root *os.Root, m *marker) error {
 // unpack extracts the archives among files into extractDir, then deletes
 // the archives and par2 files. It returns the assembled result: extracted
 // files plus downloaded files that were neither archives nor PAR2.
-func (a *Assembler) unpack(ctx context.Context, root *os.Root, job engine.Job, files, par2Files []string, log *slog.Logger) (*engine.Result, error) {
+//
+// dv is the RAR set the download wrote once, or nil. Its files are
+// checked against the RAR checksums and linked into extractDir instead of
+// extracted; repaired, when not nil, says PAR2 repair has run and what it
+// rebuilt.
+func (a *Assembler) unpack(
+	ctx context.Context, root *os.Root, job engine.Job, files, par2Files []string, dv *directView, repaired []damage, log *slog.Logger,
+) (*engine.Result, error) {
+	if dv != nil {
+		// A set laid out around volumes that could not be read is made
+		// whole first, now that PAR2 has had its say on every volume.
+		partial := dv.set.Mapping.Partial
+
+		dv.forget(repaired)
+
+		err := dv.complete(ctx, log)
+		if err == nil && partial {
+			log.Info("laid out the rar volumes that were staged", "volumes", len(dv.set.Volumes), "files", len(dv.set.Files))
+		}
+
+		if err == nil {
+			err = dv.prove(ctx)
+		}
+
+		if err == nil {
+			log.Debug("checked the rar set against its checksums", "read_bytes", dv.reread)
+		}
+
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+
+			if errors.Is(err, errNotDirect) {
+				return nil, err
+			}
+
+			return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "check the rar set written once: %v", err)
+		}
+	}
+
 	var data []string
 	for _, f := range files {
 		if !slices.Contains(par2Files, f) {
@@ -357,8 +420,23 @@ func (a *Assembler) unpack(ctx context.Context, root *os.Root, job engine.Job, f
 
 	var input int64
 	for _, f := range data {
-		if fi, err := root.Stat(f); err == nil {
-			input += fi.Size()
+		if size, ok := dv.size(root, f); ok {
+			input += size
+		}
+	}
+
+	// What was extracted while the download ran is a guess that only a
+	// set verified as downloaded bears out; see early.go.
+	early := a.takeEarly(job.Dir)
+	if early != nil && (dv != nil || repaired != nil) {
+		early.drop(job.Dir, log)
+		early = nil
+	}
+
+	// A guess left by a run of the agent that did not get this far.
+	if early == nil {
+		if err := root.RemoveAll(earlyDir); err != nil {
+			return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "clear %s: %v", earlyDir, err)
 		}
 	}
 
@@ -371,10 +449,13 @@ func (a *Assembler) unpack(ctx context.Context, root *os.Root, job engine.Job, f
 	x := &extractor{
 		ctx:     ctx,
 		root:    root,
+		fsys:    dv.fsys(root),
 		log:     log,
 		budget:  2*input + a.slack(),
 		entries: a.maxEntries(),
 		used:    map[string]bool{},
+		fastRAR: a.Fast.Has(fast.RARFast),
+		paths:   job.Paths,
 	}
 
 	done := false
@@ -386,6 +467,10 @@ func (a *Assembler) unpack(ctx context.Context, root *os.Root, job engine.Job, f
 
 	data, pieces, err := x.joinSplits(data)
 	if err != nil {
+		if early != nil {
+			early.drop(job.Dir, log)
+		}
+
 		return nil, classifyJoin(ctx, err)
 	}
 
@@ -394,12 +479,40 @@ func (a *Assembler) unpack(ctx context.Context, root *os.Root, job engine.Job, f
 	}
 
 	x.files = data
-	archives := findArchives(root, data, log)
+	archives := findArchives(x.fsys, data, log)
 
 	remove := slices.Concat(par2Files, pieces)
 
-	for _, arc := range archives {
-		volumes, err := a.extractOne(ctx, x, arc, log)
+	var ahead []string
+	if early != nil {
+		ahead = early.adopt(ctx, x, archives, data, job.Dir)
+	}
+
+	if ahead != nil {
+		job.Paths.Used(fast.EarlyExtract.String(), "")
+	}
+
+	for i, arc := range archives {
+		var (
+			volumes []string
+			err     error
+		)
+
+		switch _, direct := dv.volume(arc.name); {
+		case i == 0 && ahead != nil:
+			volumes = ahead
+		case direct && arc.kind == kindRAR:
+			if volumes, err = x.rarDirect(dv, arc.name); err == nil {
+				job.Paths.Used(fast.WriteOnce.String(), "")
+			}
+		default:
+			volumes, err = a.extractOne(ctx, x, arc, log)
+		}
+
+		if errors.Is(err, errNotDirect) {
+			return nil, err
+		}
+
 		if err != nil {
 			return nil, classify(ctx, arc, err)
 		}
@@ -408,6 +521,18 @@ func (a *Assembler) unpack(ctx context.Context, root *os.Root, job engine.Job, f
 		job.Notes.Info("extract.done", fmt.Sprintf("Extracted %s (%s, %d volumes)", path.Base(arc.name), arc.kind, len(volumes)),
 			"archive", path.Base(arc.name), "kind", arc.kind, "volumes", len(volumes))
 		remove = append(remove, volumes...)
+	}
+
+	if dv != nil {
+		// A set no archive of the release led to is not extracted the
+		// ordinary way either; what becomes of it then is not for this
+		// path to decide.
+		if !dv.done {
+			return nil, notDirect("no archive of the release is the set written once")
+		}
+
+		dv.close()
+		remove = append(remove, dv.leftovers()...)
 	}
 
 	m := &marker{Remove: remove}

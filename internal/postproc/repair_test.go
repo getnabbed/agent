@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/getnabbed/agent/internal/engine"
+	"github.com/getnabbed/agent/internal/fast/fasttest"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
@@ -75,7 +76,7 @@ func damagedJob(t *testing.T, files map[string][]byte) (engine.Job, *engine.Resu
 }
 
 func assembleWith(f *fakeFetcher, j engine.Job, res *engine.Result) (*engine.Result, error) {
-	return (&Assembler{Log: quiet, Fetcher: f}).Assemble(context.Background(), j, res)
+	return (&Assembler{Fast: fasttest.Set(), Log: quiet, Fetcher: f}).Assemble(context.Background(), j, res)
 }
 
 func wantRelease(t *testing.T, j engine.Job, out *engine.Result) {
@@ -277,7 +278,7 @@ func TestRepairCancelledThenResumed(t *testing.T) {
 	f := &fakeFetcher{}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &Assembler{Log: quiet, Fetcher: f, RepairMemory: 4096, repairProgress: func(int, int) { cancel() }}
+	a := &Assembler{Fast: fasttest.Set(), Log: quiet, Fetcher: f, RepairMemory: 4096, repairProgress: func(int, int) { cancel() }}
 
 	if _, err := a.Assemble(ctx, j, res); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want context.Canceled", err)
