@@ -45,6 +45,39 @@ type kernel struct {
 	// packed, when not nil, is a faster way to combine many buffers, which
 	// combine uses in place of mulAdd.
 	packed *packedKernel
+	// deferred, when not nil, is another faster way to combine many
+	// buffers. A kernel has at most one of the two.
+	deferred *deferredKernel
+}
+
+// deferredKernel multiplies several inputs into one output at a time and
+// leaves the reduction for later: products are summed unreduced, three
+// times the size of the words they come from, and one reduction at the end
+// of a batch of inputs serves them all. Buffers keep their words as they
+// are in a file. What is left of a buffer after its last whole unit is
+// left to the kernel's mulAdd.
+type deferredKernel struct {
+	// group is how many inputs mulAdd takes.
+	group int
+	// unit is how many bytes of a buffer the kernel works on at a time,
+	// staged the bytes of a unit staged for mulAdd and sums the bytes of
+	// its unreduced sums.
+	unit, staged, sums int
+	// l1 and l2 are the bytes of first and second-level cache a goroutine
+	// may count on, from which the tile is sized.
+	l1, l2 int
+	// stage writes the units of src to dst as mulAdd reads them, stride
+	// bytes apart.
+	stage func(dst []byte, stride int, src []byte)
+	// mulAdd adds group inputs, each times a constant, to each of rows
+	// rows of sums, a row after another, each of units units. The inputs
+	// lie interleaved a unit at a time in stage, and consts holds group
+	// constants for each row.
+	mulAdd func(sums []byte, rows int, stage []byte, units int, consts []uint16)
+	// reduce adds the reduced sums to dst, a whole number of units.
+	reduce func(dst, sums []byte)
+	// prefetch asks for b to be brought into the cache.
+	prefetch func(b []byte)
 }
 
 // blockSize is the unit of the packed layout: the low bytes of 64 words

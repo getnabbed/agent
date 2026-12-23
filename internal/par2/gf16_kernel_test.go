@@ -493,7 +493,7 @@ func TestRepairUsesTheFastestKernel(t *testing.T) {
 		}
 	case "arm64":
 		if has("asimd") {
-			want = "neon"
+			want = "neon-clmul"
 		}
 	}
 
