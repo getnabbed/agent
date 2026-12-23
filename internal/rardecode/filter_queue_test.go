@@ -286,3 +286,28 @@ func TestFilterWindowAhead(t *testing.T) {
 		t.Fatal("placing filters as upstream: the filter ran where it belongs, want it a window early, the fault this test is for")
 	}
 }
+
+// TestFilterLimit is the limit on waiting filters, which stays for an
+// archive that queues filters and never gives them their data: with one
+// fewer than maxQueuedFilters waiting a filter is queued, and the one
+// after it is refused.
+func TestFilterLimit(t *testing.T) {
+	dr := &decodeReader{dec: &scriptDecoder{}}
+	if err := dr.init(nil, decode29Ver, minWindowSize, true, true, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+
+	// Filters over no bytes at the read index, set down here and not
+	// queued one by one: queueFilter goes through the list for each.
+	for range maxQueuedFilters - 1 {
+		dr.fl = append(dr.fl, &filterBlock{})
+	}
+
+	if err := dr.queueFilter(&filterBlock{offset: 16, length: 16}); err != nil {
+		t.Fatalf("filter %d: got err = %v, want it queued", maxQueuedFilters, err)
+	}
+
+	if err := dr.queueFilter(&filterBlock{offset: 32, length: 16}); !errors.Is(err, ErrTooManyFilters) {
+		t.Fatalf("filter %d: got err = %v, want ErrTooManyFilters", maxQueuedFilters+1, err)
+	}
+}
