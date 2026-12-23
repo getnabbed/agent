@@ -61,9 +61,15 @@ type Placement struct {
 // renamed through that open folder, so swapping a folder on the way for a
 // link afterwards cannot redirect it; Windows has no such calls and uses the
 // folder's path (see place_windows.go). Copies go to a new file created
-// exclusively, so nothing planted under its name is followed. Without
+// exclusively, so nothing planted under its name is followed; a clone made
+// by name is made where nobody else can plant anything (see clone.go). Without
 // p.Replace the last step fails rather than overwrite a file that appeared
 // meanwhile, and that failure is ErrExists.
+//
+// Cancelling ctx stops a placement that has not yet given the file its
+// name: nothing is left in the library, the download stays, and the error
+// is ctx's. Once the file has its name the placement finishes, and a move
+// still takes the download away.
 //
 // It is safe to call again after a crash: a finished placement is detected
 // and kept.
@@ -131,6 +137,12 @@ func (pol *Policy) place(ctx context.Context, p Placement, by *string) (string, 
 	mode := p.Mode
 	if mode == pb.ImportMode_IMPORT_MODE_AUTO || mode == pb.ImportMode_IMPORT_MODE_UNSPECIFIED {
 		mode = autoMode(p.Torrent, sameDevice(p.Src, d))
+	}
+
+	// A link or a rename is one call that nothing interrupts, and from here
+	// on the download itself is changed. A cancelled import stops before.
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	switch mode {
@@ -259,21 +271,24 @@ func (d *folder) move(src, name string, replace bool) error {
 	return d.moveFromNoReplace(src, name)
 }
 
-// commit renames the finished partial file tmp to name. Without replace it
-// never replaces name.
-func (d *folder) commit(tmp, name string, replace bool) error {
-	if replace {
-		return d.root.Rename(tmp, name)
+// commit renames the finished partial copy to name in d. Without replace
+// it never replaces name.
+func (d *folder) commit(part *partial, name string, replace bool) error {
+	switch {
+	case part.dir != d:
+		return d.take(part.dir, part.name, name, replace)
+	case replace:
+		return d.root.Rename(part.name, name)
 	}
 
-	return d.renameNoReplace(tmp, name)
+	return d.renameNoReplace(part.name, name)
 }
 
-// copyInto copies p.Src to name in d through a partial file in the same
-// folder: created exclusively, filled by the cheapest copy that works (see
-// copy.go), given its permissions and synced, then renamed to name. Only
-// then is the folder synced, and only after that may a caller remove the
-// download.
+// copyInto copies p.Src to name in d through a partial file: created
+// exclusively in d and filled by the cheapest copy that works (see
+// copy.go), or cloned beside the download (see clone.go), then given its
+// permissions and synced, then renamed to name. Only then is the folder
+// synced, and only after that may a caller remove the download.
 func (pol *Policy) copyInto(ctx context.Context, d *folder, name string, p Placement) error {
 	_, err := pol.copyIntoBy(ctx, d, name, p)
 
@@ -296,22 +311,14 @@ func (pol *Policy) copyIntoBy(ctx context.Context, d *folder, name string, p Pla
 
 	d.removePartials(name)
 
-	tmp := partialName(name)
-
-	var (
-		out *os.File
-		by  string
-	)
-
-	if pol.Fast.Has(fast.Import) {
-		out, by, err = d.createPartial(in, tmp, pol.FileMode)
-	} else {
-		out, err = d.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, pol.FileMode)
-	}
-
+	part, by, err := pol.newPartial(in, d, name, p.Src)
 	if err != nil {
 		return "", fmt.Errorf("create in library: %w", err)
 	}
+
+	defer part.release(d)
+
+	out := part.f
 
 	switch {
 	case !pol.Fast.Has(fast.Import):
@@ -322,6 +329,12 @@ func (pol *Policy) copyIntoBy(ctx context.Context, d *folder, name string, p Pla
 		_, err = io.Copy(out, &ctxReader{ctx: ctx, r: in})
 	case by == "":
 		by, err = copyFile(ctx, out, in)
+	}
+
+	// A rung asks about cancellation between its calls, so the last call,
+	// or a clone, may have finished the file after the import was cancelled.
+	if err == nil {
+		err = ctx.Err()
 	}
 
 	if err == nil {
@@ -337,8 +350,15 @@ func (pol *Policy) copyIntoBy(ctx context.Context, d *folder, name string, p Pla
 		err = cerr
 	}
 
+	// The rename below is where the import happens: before it nothing is in
+	// the library and the download is whole, after it the file is placed
+	// whatever comes. The sync may have taken long, so ask once more.
+	if err == nil {
+		err = ctx.Err()
+	}
+
 	if err != nil {
-		_ = d.root.Remove(tmp)
+		part.remove()
 
 		if ctx.Err() != nil {
 			return by, ctx.Err()
@@ -347,8 +367,8 @@ func (pol *Policy) copyIntoBy(ctx context.Context, d *folder, name string, p Pla
 		return by, fmt.Errorf("copy into library: %w", err)
 	}
 
-	if err := d.commit(tmp, name, p.Replace); err != nil {
-		_ = d.root.Remove(tmp)
+	if err := d.commit(part, name, p.Replace); err != nil {
+		part.remove()
 
 		if errors.Is(err, fs.ErrExist) {
 			return by, fmt.Errorf("%w: %s", ErrExists, p.Rel)
@@ -362,52 +382,48 @@ func (pol *Policy) copyIntoBy(ctx context.Context, d *folder, name string, p Pla
 	return by, nil
 }
 
-// createPartial makes the partial file tmp in d and opens it for writing.
-// Where the platform can clone a file under a new name (macOS), tmp is
-// first tried as a clone of in, and the result names the rung: nothing is
-// left to copy. Otherwise tmp is created empty and exclusively.
-func (d *folder) createPartial(in *os.File, tmp string, perm os.FileMode) (*os.File, string, error) {
-	if err := hooks.cloneNew(in, d, tmp); err == nil {
-		if out := d.openClone(tmp); out != nil {
-			touch(out)
-
-			return out, rungClone, nil
-		}
-
-		_ = d.root.Remove(tmp)
-	}
-
-	out, err := d.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-
-	return out, "", err
+// partial is a copy that does not have its name yet.
+type partial struct {
+	// f is the copy, open for writing.
+	f *os.File
+	// dir holds the copy under name until it is committed: the destination
+	// folder, or for a clone the download's own (see cloneBeside).
+	dir  *folder
+	name string
 }
 
-// openClone opens the clone just made at tmp. It returns nil unless what
-// it opened is a regular file and is what tmp names, so that a link put
-// there in the meantime is neither followed nor given the file's mode.
-func (d *folder) openClone(tmp string) *os.File {
-	out, err := d.root.OpenFile(tmp, os.O_WRONLY, 0)
-	if err != nil {
-		return nil
+// remove deletes a copy that will not be committed.
+func (part *partial) remove() { _ = part.dir.root.Remove(part.name) }
+
+// release closes the folder a clone was made in. The destination folder d
+// is its caller's to close.
+func (part *partial) release(d *folder) {
+	if part.dir != d {
+		part.dir.close()
 	}
+}
 
-	opened, err := out.Stat()
-	if err == nil {
-		var named fs.FileInfo
-
-		named, err = d.root.Lstat(tmp)
-		if err == nil && (!opened.Mode().IsRegular() || !os.SameFile(opened, named)) {
-			err = fs.ErrInvalid
+// newPartial makes the partial copy of the download in, whose path is src,
+// that will be named name in d, and opens it for writing. With the import
+// fast path on, and where the platform can clone a file under a new name
+// (macOS), it is first tried as a clone, and the result names the rung:
+// nothing is left to copy. Otherwise it is created in d, empty and
+// exclusively.
+func (pol *Policy) newPartial(in *os.File, d *folder, name, src string) (*partial, string, error) {
+	if pol.Fast.Has(fast.Import) {
+		if part := cloneBeside(in, src); part != nil {
+			return part, rungClone, nil
 		}
 	}
 
-	if err != nil {
-		_ = out.Close()
+	tmp := partialName(name)
 
-		return nil
+	out, err := d.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, pol.FileMode)
+	if err != nil {
+		return nil, "", err
 	}
 
-	return out
+	return &partial{f: out, dir: d, name: tmp}, "", nil
 }
 
 // partialPrefix starts the names of name's partial copies. They are hidden,

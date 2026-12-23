@@ -4,6 +4,7 @@ package library
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +21,18 @@ func sameDevice(src string, d *folder) bool {
 // isCrossDevice reports whether a rename failed because it would cross
 // volumes.
 func isCrossDevice(err error) bool { return errors.Is(err, windows.ERROR_NOT_SAME_DEVICE) }
+
+// alone reports whether this process's user is the only one who can change
+// what d holds. Windows keeps that in access control lists, which are not
+// read here, so the answer is no; nothing on Windows needs a yes, since it
+// has no clone under a new name (see clone.go).
+func (d *folder) alone() bool { return false }
+
+// ownerAndLinks is not available on Windows.
+func ownerAndLinks(fs.FileInfo) (owner int, links uint64, ok bool) { return 0, 0, false }
+
+// take is for clones made in another folder, which Windows never makes.
+func (d *folder) take(*folder, string, string, bool) error { return errors.ErrUnsupported }
 
 // sync is a no-op on Windows, where renames are durable once the file is.
 func (d *folder) sync() {}

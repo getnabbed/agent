@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -58,10 +59,10 @@ func TestImportOffCopiesPlainly(t *testing.T) {
 			return oldSync(f)
 		}
 
-		p, media, _ := placeSetup(t)
+		p, media, video := placeSetup(t)
 		p.Fast = on
 
-		src, data := randomFile(t, filepath.Dir(media), 3<<20)
+		src, data := randomFile(t, filepath.Dir(video), 3<<20)
 		d := openTestFolder(t, media)
 
 		by, err := p.copyIntoBy(context.Background(), d, "ep.mkv", Placement{Src: src, Root: media, Rel: "ep.mkv"})
@@ -79,7 +80,9 @@ func TestImportOffCopiesPlainly(t *testing.T) {
 		}
 
 		if on.Has(fast.Import) {
-			if len(*asked) == 0 || by != rungReadWrite {
+			// Windows has no kernel rung and makes no clone (see
+			// clone.go), so there is nothing to ask there.
+			if (len(*asked) == 0 && runtime.GOOS != "windows") || by != rungReadWrite {
 				t.Fatalf("fast paths %v: got the ladder asked %v and the copy made by %q, want it asked and, every rung declining, %q", on, *asked, by, rungReadWrite)
 			}
 

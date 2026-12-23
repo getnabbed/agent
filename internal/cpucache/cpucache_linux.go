@@ -15,7 +15,9 @@ var procCPUInfo = "/proc/cpuinfo"
 // fromOS reads the caches of the first core from sysfs. On ARM the kernel
 // knows the sizes only when the device tree gives them, which the
 // Raspberry Pi's did not for years: ok is false unless both levels are
-// there.
+// there. It is false too when the kernel does not say which processors
+// share the second level: to take that for one core's own would hand each
+// core the whole of a cache it shares.
 func fromOS() (s Sizes, ok bool) {
 	for i := range 8 {
 		dir := sysCPU + "/cache/index" + strconv.Itoa(i) + "/"
@@ -34,13 +36,13 @@ func fromOS() (s Sizes, ok bool) {
 		case strings.TrimSpace(string(level)) == "1" && kind == "Data":
 			s.L1D = size
 		case strings.TrimSpace(string(level)) == "2" && kind != "Instruction":
-			s.L2, s.L2Shared = size, max(countList(read(dir+"shared_cpu_list")), 1)
+			s.L2, s.L2Shared = size, countList(read(dir+"shared_cpu_list"))
 		}
 	}
 
 	s.Source = "sysfs"
 
-	return s, s.L1D > 0 && s.L2 > 0
+	return s, s.L1D > 0 && s.L2 > 0 && s.L2Shared > 0
 }
 
 // midr returns the implementer and part number of the first core: from
