@@ -15,6 +15,8 @@ import (
 	"testing"
 
 	upstream "github.com/nwaples/rardecode/v2"
+
+	"github.com/getnabbed/agent/internal/testsize"
 )
 
 // singles returns the committed sets of this package that are one file,
@@ -213,6 +215,12 @@ func TestDamaged(t *testing.T) {
 		rounds = 8
 	}
 
+	// Half of that again where coverage is counted under the race
+	// detector: see sampled.
+	if testsize.Reduced() {
+		rounds = 4
+	}
+
 	if n, err := strconv.Atoi(os.Getenv("RARDECODE_DAMAGED")); err == nil {
 		rounds = n
 	}
@@ -272,8 +280,10 @@ func TestVersion7(t *testing.T) {
 				t.Fatalf("no entry decoded: %v", got)
 			}
 
+			// Eight damaged copies, not forty, where coverage is counted
+			// under the race detector: see sampled.
 			rng := rand.New(rand.NewPCG(uint64(len(data)), 70))
-			for range 40 {
+			for range testsize.Pick(40, 8) {
 				sameBytes(t, mutate(rng, patched), "", 4<<20, 8<<20)
 			}
 		})
@@ -367,7 +377,15 @@ func TestBrokenVolumes(t *testing.T) {
 				}
 			})
 
-			for _, keep := range []int{0, 1, 7, 64, 3000, 12345} {
+			// Where coverage is counted under the race detector (see
+			// sampled), each volume is cut at three of the six lengths,
+			// the next volume at the other three.
+			cuts := []int{0, 1, 7, 64, 3000, 12345}
+			if testsize.Reduced() {
+				cuts = [][]int{{0, 7, 3000}, {1, 64, 12345}}[i%2]
+			}
+
+			for _, keep := range cuts {
 				t.Run(name+"/cut-"+base, func(t *testing.T) {
 					dir := copySet(t, name)
 					first := firstVolume(t, dir)
@@ -388,13 +406,25 @@ func TestBrokenVolumes(t *testing.T) {
 // caller skipped; in any archive the read-ahead of one entry must not
 // reach the next.
 func TestSkippedEntries(t *testing.T) {
-	for _, name := range []string{"r5-solid", "r4-solid", "r4-auto"} {
+	for n, name := range []string{"r5-solid", "r4-solid", "r4-auto"} {
 		first := firstVolume(t, filepath.Join("testdata", "sets", name))
 
 		for pattern := range 27 {
+			// Where coverage is counted under the race detector (see
+			// sampled), a third of the patterns for each archive, those
+			// whose three digits add up to its number modulo 3: each of
+			// the first three entries is still read in full, in part and
+			// not at all in each archive, and the three archives have
+			// all 27 patterns between them.
+			if testsize.Reduced() && (pattern%3+pattern/3%3+pattern/9)%3 != n {
+				continue
+			}
+
 			var first3 trace
 
-			for i, im := range allImpls {
+			impls, _ := sampled(allImpls, []readMode{byRead})
+
+			for i, im := range impls {
 				got := run(im, func() (*archive, error) {
 					a, err := im.open(first, "")
 					if err != nil {
