@@ -14,15 +14,34 @@ on:
 permissions:
   contents: read
 
+env:
+  # The setting that turns the Usenet fast paths on, which are off unless
+  # asked for. Tests run a second time with it set to "all"
+  # (.github/scripts/test-fast-paths.sh). This is the one place that names
+  # it; a tree in which no Go file does skips that second run.
+  FAST_ENV: NABBED_USENET_FAST
+  # go test's limit for one package, which is ten minutes unless given. The
+  # PAR2 and Usenet tests take minutes under the race detector, more on
+  # Windows and under emulation.
+  TEST_TIMEOUT: 20m
+
 # Actions are pinned to commit SHAs; Dependabot keeps them current.
+#
+# The main ruleset requires Test (ubuntu-latest), Test (macos-latest),
+# Test (windows-latest), Lint, Vulnerabilities, Protobuf, Docker image,
+# Release config and Helm chart by name. Renaming one of those jobs blocks
+# every pull request until the ruleset follows.
 jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # ubuntu-24.04-arm is GitHub's arm64 Linux runner. It has no -latest
+        # label, so move it by hand when ubuntu-latest moves.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,12 +49,144 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      # The tests that check the agent's PAR2 and RAR code against par2 and
+      # unrar skip without them.
+      - name: Install par2 and unrar
+        if: runner.os == 'Linux'
+        run: .github/scripts/install-test-tools.sh
       - run: go build ./...
-      - run: go test -race -cover ./...
+      - run: go test -race -cover -timeout ${{ env.TEST_TIMEOUT }} ./...
+      - name: Test the Usenet packages with the fast paths on
+        shell: bash
+        run: bash .github/scripts/test-fast-paths.sh -race -timeout "$TEST_TIMEOUT"
+
+  # Every kernel the runner's processor has, one at a time. The Test jobs
+  # only ever run the fastest one. A run covers the kernels of the
+  # processor it happened to get, and lists them in its summary.
+  kernels:
+    name: Kernels (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install par2 and unrar
+        run: .github/scripts/install-test-tools.sh
+      - name: Test with each kernel forced
+        run: .github/scripts/test-kernels.sh -race -timeout "$TEST_TIMEOUT"
+
+  # 32-bit: the release has an ARMv7 image, and int is 32 bits there. 386
+  # runs on the x64 runner as it is, so it takes the whole suite; there is
+  # no race detector for either.
+  test-386:
+    name: Test (linux/386)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install par2 and unrar
+        run: .github/scripts/install-test-tools.sh
+      - env:
+          GOARCH: '386'
+        run: go test -timeout "$TEST_TIMEOUT" ./...
+      - name: Test the Usenet packages with the fast paths on
+        env:
+          GOARCH: '386'
+        run: .github/scripts/test-fast-paths.sh -timeout "$TEST_TIMEOUT"
+
+  # ARMv7 under qemu's user-mode emulation, which is slow: only the
+  # packages of the Usenet download path, where the 32-bit code differs.
+  test-armv7:
+    name: Test (linux/arm v7, qemu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      QEMU_TIMEOUT: 40m
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install par2, unrar and qemu
+        run: .github/scripts/install-test-tools.sh qemu-user-static
+      - name: Test the Usenet packages
+        env:
+          GOARCH: arm
+          GOARM: '7'
+        run: |
+          pkgs="$(.github/scripts/speed-packages.sh)"
+          if [[ -z "$pkgs" ]]; then
+            echo "This tree has none of the packages of the Usenet download path."
+            exit 0
+          fi
+
+          qemu="$(command -v qemu-arm-static || command -v qemu-arm)"
+          "$qemu" --version | head -n 1
+
+          # shellcheck disable=SC2086 # one word per package
+          go test -exec "$qemu" -timeout "$QEMU_TIMEOUT" $pkgs
+      - name: Test the Usenet packages with the fast paths on
+        env:
+          GOARCH: arm
+          GOARM: '7'
+        run: |
+          qemu="$(command -v qemu-arm-static || command -v qemu-arm)"
+          .github/scripts/test-fast-paths.sh -exec "$qemu" -timeout "$QEMU_TIMEOUT"
+
+  # Nightly, and when run by hand: never on a pull request, where go test
+  # already runs every target on its seed corpus. arm64 as well as x64,
+  # because a fuzz target only reaches the kernels of the processor it
+  # runs on.
+  fuzz:
+    name: Fuzz (${{ matrix.os }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Fuzz every target for two minutes
+        env:
+          FUZZTIME: 2m
+          FUZZ_OUT: ${{ runner.temp }}/fuzz-findings
+        run: .github/scripts/fuzz.sh
+      # The failing inputs and the logs; fuzz.sh says how to run them again.
+      - name: Keep what failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-findings-${{ matrix.os }}
+          path: ${{ runner.temp }}/fuzz-findings
+          if-no-files-found: ignore
+          retention-days: 30
 
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,6 +210,7 @@ jobs:
   vulnerabilities:
     name: Vulnerabilities
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,6 +233,7 @@ jobs:
   proto:
     name: Protobuf
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,6 +259,7 @@ jobs:
   docker:
     name: Docker image
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -129,6 +283,7 @@ jobs:
   release-config:
     name: Release config
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,6 +296,7 @@ jobs:
   helm:
     name: Helm chart
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -179,6 +335,7 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [test, lint, vulnerabilities, proto, docker]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # Queue rather than cancel, so :main always ends on the newest commit.
     concurrency:
       group: dev-image
