@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/getnabbed/agent/internal/engine/usenet"
 	"github.com/getnabbed/agent/internal/par2/par2test"
 	"github.com/getnabbed/agent/internal/postproc"
+	"github.com/getnabbed/agent/internal/postproc/rarmap"
 )
 
 // These tests run the same release through a download that writes a
@@ -99,6 +101,9 @@ type postOptions struct {
 	obfuscate, hidePAR2 bool
 	// noPAR2 posts no PAR2 files at all.
 	noPAR2 bool
+	// par2OfPosted makes the PAR2 set from the files as they are posted,
+	// so it cannot give obfuscated volumes their names back.
+	par2OfPosted bool
 	// recovery is how many recovery slices are posted, in two volumes.
 	recovery int
 }
@@ -121,6 +126,11 @@ func (f fixture) post(o postOptions) release {
 
 		rel.names[v.Name] = name
 		rel.files = append(rel.files, usenet.Posted{Name: name, Data: v.Data})
+		if o.par2OfPosted {
+			protected = append(protected, par2test.File{Name: name, Data: v.Data})
+			continue
+		}
+
 		protected = append(protected, par2test.File{Name: v.Name, Data: v.Data})
 	}
 
@@ -159,6 +169,8 @@ func (r release) id(volume string, part int) string {
 type logs struct {
 	mu   sync.Mutex
 	msgs []string
+	// on, if set, is called with every message, in the goroutine that logs.
+	on func(msg string)
 }
 
 func (l *logs) Enabled(context.Context, slog.Level) bool { return true }
@@ -167,9 +179,12 @@ func (l *logs) WithGroup(string) slog.Handler            { return l }
 
 func (l *logs) Handle(_ context.Context, r slog.Record) error {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-
 	l.msgs = append(l.msgs, r.Message)
+	l.mu.Unlock()
+
+	if l.on != nil {
+		l.on(r.Message)
+	}
 
 	return nil
 }
@@ -198,7 +213,21 @@ type outcome struct {
 	// once says the download laid the set out directly, and fellBack that
 	// assembly then wrote the volumes out after all.
 	once, fellBack bool
+	// staged says the set was laid out around volumes whose headers could
+	// not be read, and completed that assembly laid those out after repair.
+	staged, completed bool
 }
+
+const (
+	msgOnce      = "writing rar set once"
+	msgStaged    = "staging the rar volumes whose headers cannot be read"
+	msgCompleted = "laid out the rar volumes that were staged"
+	msgFellBack  = "extracting the rar set the ordinary way"
+	// What assembly logs while it lays out staged volumes: after it has
+	// made room for them, and after the checkpoint describes the whole set.
+	msgExtending = "laying out the staged rar volumes"
+	msgRecorded  = "recorded the whole rar set"
+)
 
 func sum(data []byte) string {
 	h := sha256.Sum256(data)
@@ -229,6 +258,9 @@ type runOptions struct {
 	// download replaces the plain download, for runs that are interrupted
 	// and resumed.
 	download func(t *testing.T, srv *usenet.TestServer, job engine.Job, log *slog.Logger) (*usenet.Engine, *engine.Result, error)
+	// onLog is called with every log message of the run and the job, in
+	// the goroutine that logs it.
+	onLog func(msg string, srv *usenet.TestServer, job engine.Job)
 }
 
 // run posts rel to a server of its own, downloads and assembles it.
@@ -246,6 +278,10 @@ func run(t *testing.T, rel release, drop map[string]bool, corrupt map[string]int
 	seen := &logs{}
 	log := slog.New(seen)
 
+	if o.onLog != nil {
+		seen.on = func(msg string) { o.onLog(msg, srv, job) }
+	}
+
 	var (
 		e   *usenet.Engine
 		res *engine.Result
@@ -260,7 +296,7 @@ func run(t *testing.T, rel release, drop map[string]bool, corrupt map[string]int
 		res, err = e.Download(context.Background(), job, nil)
 	}
 
-	out := outcome{once: seen.has("writing rar set once")}
+	out := outcome{once: seen.has(msgOnce), staged: seen.has(msgStaged)}
 
 	if err == nil {
 		out.Missing, out.Deferred = res.MissingArticles, slices.Sorted(slices.Values(res.Deferred))
@@ -287,7 +323,7 @@ func run(t *testing.T, rel release, drop map[string]bool, corrupt map[string]int
 		out.Err = err.Error()
 	}
 
-	out.fellBack = seen.has("extracting the rar set the ordinary way")
+	out.fellBack, out.completed = seen.has(msgFellBack), seen.has(msgCompleted)
 	out.Tree = workTree(t, job.Dir)
 
 	for _, n := range job.Notes.Drain() {
@@ -450,19 +486,275 @@ func TestWriteOnceRepairsMissingArticles(t *testing.T) {
 	}
 }
 
+// staged fails the test unless the set was laid out around volumes whose
+// headers could not be read, completed after repair and never written out
+// as volume files, and the work directory holds exactly the set's files.
+func (f fixture) stagedAndCompleted(t *testing.T, o outcome) {
+	t.Helper()
+
+	if !o.once || !o.staged || !o.completed || o.fellBack || o.Err != "" {
+		t.Fatalf("got written once %v, staged %v, completed %v, fell back %v, error %q; want a set written once around its unreadable volumes and completed after repair",
+			o.once, o.staged, o.completed, o.fellBack, o.Err)
+	}
+
+	f.holds(t, o)
+}
+
 // The first or the last article of a volume is missing: its headers
-// cannot be read, so nothing is guessed. The whole set is downloaded as
-// volume files and repaired and extracted the ordinary way.
-func TestWriteOnceNeedsEveryVolumesHeaders(t *testing.T) {
+// cannot be read, so nothing is guessed about it. That volume alone, or
+// with the volumes whose place hangs on it, is downloaded as a file; the
+// others are written once. After PAR2 has repaired it, its headers are
+// read, the whole set is resolved and held against what was written, and
+// its payload is copied into place. Every volume of every set, both ends.
+func TestWriteOnceStagesVolumesWhoseHeadersAreMissing(t *testing.T) {
 	for _, name := range damageSets {
-		for _, which := range []string{"first", "last"} {
-			t.Run(name+"/"+which, func(t *testing.T) {
+		f := loadFixture(t, name)
+		rel := f.post(postOptions{recovery: 12})
+
+		for v := range f.volumes {
+			for _, which := range []string{"first", "last"} {
+				t.Run(fmt.Sprintf("%s/volume %d/%s", name, v, which), func(t *testing.T) {
+					part := 1
+					if which == "last" {
+						part = f.parts(v)
+					}
+
+					drop := map[string]bool{rel.id(f.volumes[v].Name, part): true}
+
+					once := run(t, rel, drop, nil, runOptions{single: true})
+					plain := run(t, rel, drop, nil, runOptions{})
+
+					same(t, once, plain)
+					f.stagedAndCompleted(t, once)
+				})
+			}
+		}
+	}
+}
+
+// Several volumes cannot be read: next to each other, apart with a
+// readable one between them whose place then hangs on both, at both ends
+// of the set, and all but one. Payload is missing as well, in a volume
+// that cannot be read and in one that is written once.
+func TestWriteOnceStagesSeveralVolumes(t *testing.T) {
+	for _, name := range damageSets {
+		f := loadFixture(t, name)
+		rel := f.post(postOptions{recovery: 40})
+		last := len(f.volumes) - 1
+
+		type lost struct{ volume, part int }
+
+		for _, c := range []struct {
+			name string
+			lost []lost
+		}{
+			{"neighbours", []lost{{1, 1}, {2, 1}}},
+			{"apart", []lost{{0, 1}, {2, 1}}},
+			{"both ends", []lost{{0, 1}, {last, f.parts(last)}}},
+			{"head and tail of one", []lost{{1, 1}, {1, f.parts(1)}}},
+			{"all but the first", func() (out []lost) {
+				for v := 1; v <= last; v++ {
+					out = append(out, lost{v, 1})
+				}
+
+				return out
+			}()},
+			{"all but the last", func() (out []lost) {
+				for v := range last {
+					out = append(out, lost{v, f.parts(v)})
+				}
+
+				return out
+			}()},
+			{"headers and payload of one", []lost{{1, 1}, {1, 2}, {1, 3}}},
+			{"headers of one, payload of others", []lost{{2, 1}, {0, 2}, {1, 3}, {last - 1, 2}}},
+		} {
+			t.Run(name+"/"+c.name, func(t *testing.T) {
+				drop := map[string]bool{}
+				for _, l := range c.lost {
+					drop[rel.id(f.volumes[l.volume].Name, l.part)] = true
+				}
+
+				once := run(t, rel, drop, nil, runOptions{single: true})
+				plain := run(t, rel, drop, nil, runOptions{})
+
+				same(t, once, plain)
+
+				if once.Missing != len(drop) {
+					t.Fatalf("got %d articles missing, want %d", once.Missing, len(drop))
+				}
+
+				// One file through every volume, and neither its first part
+				// nor its last can be read: no volume's place in the file is
+				// known, so there is nothing to write once.
+				if c.name == "both ends" && strings.HasPrefix(name, "one-file") {
+					if once.once || once.Err != "" {
+						t.Fatalf("got written once %v, error %q; want the ordinary path and a repaired release", once.once, once.Err)
+					}
+
+					f.holds(t, once)
+
+					return
+				}
+
+				f.stagedAndCompleted(t, once)
+			})
+		}
+	}
+}
+
+// No volume's headers can be read: there is nothing to lay out, and the
+// release takes the ordinary path from the start.
+func TestWriteOnceNeedsOneReadableVolume(t *testing.T) {
+	for _, name := range damageSets {
+		t.Run(name, func(t *testing.T) {
+			f := loadFixture(t, name)
+			rel := f.post(postOptions{recovery: 40})
+
+			drop := map[string]bool{}
+			for _, v := range f.volumes {
+				drop[rel.id(v.Name, 1)] = true
+			}
+
+			once := run(t, rel, drop, nil, runOptions{single: true})
+			plain := run(t, rel, drop, nil, runOptions{})
+
+			same(t, once, plain)
+
+			if once.once || once.Err != "" {
+				t.Fatalf("got written once %v, error %q; want the ordinary path and a repaired release", once.once, once.Err)
+			}
+
+			f.holds(t, once)
+		})
+	}
+}
+
+// A set laid out around an unreadable volume that PAR2 cannot repair, or
+// that has no PAR2 files at all, fails exactly as the ordinary path does
+// and leaves nothing that looks like a finished file.
+func TestWriteOnceStagedBeyondRepair(t *testing.T) {
+	for _, name := range damageSets {
+		for _, par2 := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/par2 %v", name, par2), func(t *testing.T) {
 				f := loadFixture(t, name)
+				rel := f.post(postOptions{recovery: 3, noPAR2: !par2})
+
+				drop := map[string]bool{
+					rel.id(f.volumes[1].Name, 1): true,
+					rel.id(f.volumes[1].Name, 2): true,
+					rel.id(f.volumes[2].Name, 3): true,
+				}
+
+				once := run(t, rel, drop, nil, runOptions{single: true})
+				plain := run(t, rel, drop, nil, runOptions{})
+
+				same(t, once, plain)
+
+				if !once.once || !once.staged || once.completed || once.Err == "" {
+					t.Fatalf("got written once %v, staged %v, completed %v, error %q; want a set written once around volume 1 and a failed repair",
+						once.once, once.staged, once.completed, once.Err)
+				}
+
+				for name := range once.Tree {
+					if strings.HasPrefix(name, "extracted/") {
+						t.Fatalf("got %s left after a failed repair", name)
+					}
+				}
+			})
+		}
+	}
+}
+
+// Obfuscated posts with a volume that cannot be read: the staged volume
+// is a file that PAR2 renames, the others have no file to rename, and the
+// set is completed under the names PAR2 gave.
+func TestWriteOnceStagedObfuscated(t *testing.T) {
+	for _, name := range damageSets {
+		for _, hide := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/par2 hidden %v", name, hide), func(t *testing.T) {
+				f := loadFixture(t, name)
+				rel := f.post(postOptions{obfuscate: true, hidePAR2: hide, recovery: 12})
+				drop := map[string]bool{rel.id(f.volumes[1].Name, 1): true, rel.id(f.volumes[2].Name, 2): true}
+
+				once := run(t, rel, drop, nil, runOptions{single: true})
+				plain := run(t, rel, drop, nil, runOptions{})
+
+				if hide {
+					// See TestWriteOnceObfuscated.
+					once.Deferred, plain.Deferred = nil, nil
+					once.Notes, plain.Notes = nil, nil
+				}
+
+				same(t, once, plain)
+				f.stagedAndCompleted(t, once)
+			})
+		}
+	}
+}
+
+// A file that is no volume, with its first article missing, cannot be
+// told from a volume by the download. With every volume readable the set
+// is written once as ever; with one unreadable, the file is staged with
+// it and found not to be a volume once PAR2 has repaired both.
+func TestWriteOnceStagesAFileThatIsNoVolume(t *testing.T) {
+	for _, name := range damageSets {
+		for _, alsoVolume := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/volume unreadable %v", name, alsoVolume), func(t *testing.T) {
+				f := loadFixture(t, name)
+
+				// The extra file is the release's first, where a sample or an
+				// nfo is posted, and PAR2 protects it like the volumes.
+				extra := usenet.Posted{Name: "release.nfo", Data: bytes.Repeat([]byte("nfo text, not an archive. "), 20)}
+				f.volumes = append([]usenet.Posted{extra}, f.volumes...)
 				rel := f.post(postOptions{recovery: 12})
 
+				drop := map[string]bool{rel.id(extra.Name, 1): true}
+				if alsoVolume {
+					drop[rel.id(f.volumes[2].Name, 1)] = true
+				}
+
+				once := run(t, rel, drop, nil, runOptions{single: true})
+				plain := run(t, rel, drop, nil, runOptions{})
+
+				same(t, once, plain)
+
+				if !once.once || once.staged != alsoVolume || once.completed != alsoVolume || once.fellBack || once.Err != "" {
+					t.Fatalf("got written once %v, staged %v, completed %v, fell back %v, error %q; want a set written once, staged: %v",
+						once.once, once.staged, once.completed, once.fellBack, once.Err, alsoVolume)
+				}
+
+				want := map[string]string{"data/" + extra.Name: sum(extra.Data)}
+				for name, sum := range f.files {
+					want["extracted/"+name] = sum
+				}
+
+				if !reflect.DeepEqual(once.Tree, want) {
+					t.Fatalf("got work directory %v, want the set's files and the repaired extra file %v", once.Tree, want)
+				}
+			})
+		}
+	}
+}
+
+// Volumes whose names say nothing, with a PAR2 set that cannot give them
+// back, and an article missing: from a volume's headers, so the volume is
+// staged, or from its payload. The set is repaired, and laid out if it
+// was staged, and then, as no archive is found by name, every volume is
+// written out as the file it would have been. What was done before that
+// is told once, as the ordinary way tells it.
+func TestWriteOnceRepairedSetFallsBackToVolumeFiles(t *testing.T) {
+	for _, name := range damageSets {
+		for _, staged := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/staged %v", name, staged), func(t *testing.T) {
+				f := loadFixture(t, name)
+				rel := f.post(postOptions{obfuscate: true, par2OfPosted: true, recovery: 12})
+
+				// The first article holds headers; the first one that holds
+				// none is payload alone.
 				part := 1
-				if which == "last" {
-					part = f.parts(1)
+				for !staged && slices.Contains(f.headerParts(t, 1), part) {
+					part++
 				}
 
 				drop := map[string]bool{rel.id(f.volumes[1].Name, part): true}
@@ -472,11 +764,267 @@ func TestWriteOnceNeedsEveryVolumesHeaders(t *testing.T) {
 
 				same(t, once, plain)
 
-				if once.once || once.Err != "" {
-					t.Fatalf("got written once %v, error %q; want the ordinary path and a repaired release", once.once, once.Err)
+				if !once.once || once.staged != staged || once.completed != staged || !once.fellBack || once.Err != "" {
+					t.Fatalf("got written once %v, staged %v, completed %v, fell back %v, error %q; want the set repaired and then written out, staged: %v",
+						once.once, once.staged, once.completed, once.fellBack, once.Err, staged)
+				}
+
+				if !slices.ContainsFunc(once.Notes, func(n string) bool { return strings.Contains(n, "par2.repaired") }) {
+					t.Fatalf("got notes %v, want the repair told", once.Notes)
+				}
+
+				// Byte for byte the volumes that were posted, the repaired one
+				// too, and nothing else.
+				want := map[string]string{}
+				for _, v := range f.volumes {
+					want["data/"+rel.names[v.Name]] = sum(v.Data)
+				}
+
+				if !reflect.DeepEqual(once.Tree, want) {
+					t.Fatalf("got work directory %v, want the volumes %v", once.Tree, want)
+				}
+			})
+		}
+	}
+}
+
+// headerParts lists the articles, from 1, of a fixture volume that hold
+// any byte that is not payload: the ones its headers cannot be read
+// without.
+func (f fixture) headerParts(t *testing.T, volume int) []int {
+	t.Helper()
+
+	data := f.volumes[volume].Data
+
+	v, err := rarmap.Parse(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var parts []int
+
+	for _, r := range v.Meta {
+		for p := r.Off / partSize; p <= (r.Off+r.Len-1)/partSize; p++ {
+			if !slices.Contains(parts, int(p)+1) {
+				parts = append(parts, int(p)+1)
+			}
+		}
+	}
+
+	return parts
+}
+
+// Any one article that holds headers, of any volume of any fixture that
+// can be laid out, is missing. Headers in the middle of a volume are only
+// asked for once the first and last article have been read, so some of
+// these are found missing late in the probe. Either way the outcome is
+// the ordinary path's, and the set is written once around the unreadable
+// volume whenever another volume's place is known.
+func TestWriteOnceAnyMissingHeaderArticle(t *testing.T) {
+	entries, err := os.ReadDir(setsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var runs, staged atomic.Int64
+
+	t.Run("sets", func(t *testing.T) {
+		for _, e := range entries {
+			f := loadFixture(t, e.Name())
+			if !f.eligible || len(f.volumes) < 2 {
+				continue
+			}
+
+			rel := f.post(postOptions{recovery: 12})
+
+			for v := range f.volumes {
+				for _, part := range f.headerParts(t, v) {
+					t.Run(fmt.Sprintf("%s/volume %d/article %d", e.Name(), v, part), func(t *testing.T) {
+						t.Parallel()
+
+						drop := map[string]bool{rel.id(f.volumes[v].Name, part): true}
+
+						once := run(t, rel, drop, nil, runOptions{single: true})
+						plain := run(t, rel, drop, nil, runOptions{})
+
+						same(t, once, plain)
+						runs.Add(1)
+
+						// rardecode cannot read what rar 5.00 wrote around a
+						// recovery record: such a set fails either way.
+						if plain.Err != "" {
+							return
+						}
+
+						// Bytes of a recovery record are no payload and no
+						// header either: without them the set is laid out whole.
+						if once.Err != "" || once.fellBack || once.completed != once.staged || (once.staged && !once.once) {
+							t.Fatalf("got written once %v, staged %v, completed %v, fell back %v, error %q", once.once, once.staged, once.completed, once.fellBack, once.Err)
+						}
+
+						f.holds(t, once)
+
+						if once.completed {
+							staged.Add(1)
+						}
+					})
+				}
+			}
+		}
+	})
+
+	if runs.Load() < 400 || staged.Load() < 250 {
+		t.Fatalf("got %d of %d releases written once around the unreadable volume, want at least 250 of 400", staged.Load(), runs.Load())
+	}
+}
+
+// copyTree copies the directory from to a new one and returns it.
+func copyTree(t *testing.T, from string) string {
+	t.Helper()
+
+	to := t.TempDir()
+	if err := os.CopyFS(to, os.DirFS(from)); err != nil {
+		t.Fatal(err)
+	}
+
+	return to
+}
+
+// restarted is what a new process makes of the work directory dir of job:
+// it downloads what the checkpoint says is left and assembles.
+func restarted(t *testing.T, srv *usenet.TestServer, job engine.Job, dir string) outcome {
+	t.Helper()
+
+	job.Dir, job.PayloadPath = dir, filepath.Join(dir, filepath.Base(job.PayloadPath))
+	job.Notes = &engine.Notes{}
+
+	seen := &logs{}
+	log := slog.New(seen)
+
+	e := srv.LoggedEngine(t, 2, log)
+	e.SetSinglePass(true)
+
+	out := outcome{}
+
+	res, err := e.Download(context.Background(), job, nil)
+	if err == nil {
+		var done *engine.Result
+		if done, err = (&postproc.Assembler{Log: log, Fetcher: e}).Assemble(context.Background(), job, res); err == nil {
+			out.Files = done.Files
+		}
+	}
+
+	if err != nil {
+		out.Err = err.Error()
+	}
+
+	out.fellBack, out.completed = seen.has(msgFellBack), seen.has(msgCompleted)
+	out.Tree = workTree(t, dir)
+
+	return out
+}
+
+// A download of a set laid out around an unreadable volume is killed in
+// the middle, in a volume written once or in the staged one, and resumed
+// by a new process: the checkpoint holds the partial layout and which
+// files are staged, so the rest goes where it would have gone.
+func TestWriteOnceStagedKillAndResume(t *testing.T) {
+	for _, name := range damageSets {
+		f := loadFixture(t, name)
+		rel := f.post(postOptions{recovery: 12})
+		drop := map[string]bool{rel.id(f.volumes[1].Name, 1): true}
+		plain := run(t, rel, drop, nil, runOptions{})
+
+		for where, stall := range map[string]string{
+			"in a volume written once": rel.id(f.volumes[len(f.volumes)-2].Name, 3),
+			"in the staged volume":     rel.id(f.volumes[1].Name, 3),
+		} {
+			t.Run(name+"/"+where, func(t *testing.T) {
+				var set *usenet.DirectSet
+
+				once := run(t, rel, drop, nil, runOptions{download: interrupted(stall, true, func(t *testing.T, job engine.Job) {
+					root, err := os.OpenRoot(job.Dir)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					defer func() { _ = root.Close() }()
+
+					if set, _, err = usenet.LoadDirect(root); err != nil {
+						t.Fatal(err)
+					}
+				})})
+
+				same(t, once, plain)
+
+				if set == nil || !set.Mapping.Partial || len(set.Staged) == 0 {
+					t.Fatalf("got %+v in the checkpoint of the interrupted download, want a partial layout with staged files", set)
+				}
+
+				if !once.completed || once.fellBack || once.Err != "" {
+					t.Fatalf("got completed %v, fell back %v, error %q; want the resumed set completed after repair", once.completed, once.fellBack, once.Err)
 				}
 
 				f.holds(t, once)
+			})
+		}
+	}
+}
+
+// Assembly is cut off while it lays out the staged volumes: after it has
+// made room for them in the set, with the checkpoint still describing the
+// partial layout, and after the checkpoint describes the whole set, with
+// the staged files not yet deleted. A new process, given the work
+// directory exactly as it was at that moment, ends with the same files.
+func TestWriteOnceStagedCrashStates(t *testing.T) {
+	for _, name := range damageSets {
+		f := loadFixture(t, name)
+		rel := f.post(postOptions{recovery: 12})
+		drop := map[string]bool{rel.id(f.volumes[1].Name, 1): true, rel.id(f.volumes[2].Name, 2): true}
+
+		for _, at := range []string{msgExtending, msgRecorded} {
+			t.Run(name+"/"+at, func(t *testing.T) {
+				var (
+					snapshot string
+					server   *usenet.TestServer
+					crashed  engine.Job
+				)
+
+				once := run(t, rel, drop, nil, runOptions{single: true, onLog: func(msg string, srv *usenet.TestServer, job engine.Job) {
+					if msg == at && snapshot == "" {
+						snapshot, server, crashed = copyTree(t, job.Dir), srv, job
+					}
+				}})
+
+				f.stagedAndCompleted(t, once)
+
+				if snapshot == "" {
+					t.Fatalf("assembly never logged %q", at)
+				}
+
+				root, err := os.OpenRoot(snapshot)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				set, ok, err := usenet.LoadDirect(root)
+				_ = root.Close()
+
+				// Before the checkpoint is replaced the set is the partial one,
+				// whatever was already made for the whole one; after, the whole.
+				if want := at == msgExtending; err != nil || !ok || set.Mapping.Partial != want {
+					t.Fatalf("got a set %v (%v) in the snapshot, partial %v; want one, partial %v", ok, err, set != nil && set.Mapping.Partial, want)
+				}
+
+				again := restarted(t, server, crashed, snapshot)
+
+				if again.Err != "" || again.fellBack || again.completed != (at == msgExtending) {
+					t.Fatalf("got error %q, fell back %v, completed %v from the restarted assembly", again.Err, again.fellBack, again.completed)
+				}
+
+				if !reflect.DeepEqual(again.Tree, once.Tree) || !reflect.DeepEqual(again.Files, once.Files) {
+					t.Fatalf("got %v, %+v from the restarted assembly, want %v, %+v", again.Tree, again.Files, once.Tree, once.Files)
+				}
 			})
 		}
 	}
@@ -626,9 +1174,10 @@ func TestWriteOnceBeyondRepair(t *testing.T) {
 			same(t, once, plain)
 
 			// In a set of several files the missing articles hold file
-			// headers, so that set is not written once to begin with.
-			if want := strings.HasPrefix(name, "one-file"); once.Err == "" || once.once != want {
-				t.Fatalf("got error %q, written once %v; want a failed repair, of a set written once: %v", once.Err, once.once, want)
+			// headers: its first volumes are staged, the others written once.
+			if want := !strings.HasPrefix(name, "one-file"); once.Err == "" || !once.once || once.staged != want {
+				t.Fatalf("got error %q, written once %v, staged %v; want a failed repair of a set written once, staged: %v",
+					once.Err, once.once, once.staged, want)
 			}
 
 			for name := range once.Tree {
@@ -820,7 +1369,7 @@ func TestWriteOnceCrashStates(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				changed := bytes.Replace(raw, []byte(`"direct":{"version":1,`), []byte(`"direct":{"version":99,`), 1)
+				changed := bytes.Replace(raw, []byte(`"direct":{"version":2,`), []byte(`"direct":{"version":99,`), 1)
 				if bytes.Equal(changed, raw) {
 					t.Fatalf("checkpoint has no layout version to change: %s", raw)
 				}

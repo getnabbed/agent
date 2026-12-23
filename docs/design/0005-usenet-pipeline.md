@@ -253,21 +253,79 @@ Assembly sees every volume, byte for byte, through
   for clean-up, so until clean-up runs a crash loses nothing, and import
   is a rename.
 
+**A volume whose headers cannot be read.** When an article that holds a
+volume's headers is missing (its first, its last, or one in between that
+the probe went back for), nothing is guessed about that volume, and the
+rest of the set is still written once. `rarmap.Layout.ResolvePartial`
+maps what the headers that were read determine: a file's parts are placed
+from its first byte onwards as far as the volumes are known in unbroken
+order, and from its last byte backwards likewise, since the parts of a
+stored file total its size. Three kinds of volume come out of that:
+
+- *placed*: written once, as above;
+- *unreadable*: the download cannot even tell which file of the NZB it
+  is. A file whose first article is missing may be it, and so may one
+  that is a RAR volume with a header article missing;
+- *read but not placed*: its headers are known, but where its payload
+  goes hangs on an unreadable volume before and after it.
+
+The last two are downloaded as volume files, exactly as on the ordinary
+path, and the checkpoint lists them as *staged* next to the partial
+mapping. The set is laid out this way only when at least one volume is
+placed and the release has at least as many files that may be the
+unreadable volumes as there are volumes unread; otherwise it takes the
+ordinary path as before.
+
+Assembly then runs PAR2 over all of it at once: the placed volumes
+through `rarmap.VirtualVolume`, the staged ones as the files they are. A
+repair restores the staged files like any damaged file. Before anything
+is checked against the RAR checksums or put in place, the set is
+*completed* (`postproc.directView.complete`):
+
+1. Every volume's headers are read again, the placed ones through their
+   virtual volumes and the staged ones from their files, all of them bytes
+   PAR2 has just proven. A staged file that is no RAR volume (an `.nfo`
+   that lost its first article) is left alone.
+2. The whole set is resolved and held against the partial mapping
+   (`rarmap.Mapping.Extends`): every placed volume must map byte for byte
+   as before, into files of the same name and size. So what was written
+   is where the whole mapping wants it, without having been trusted.
+3. `DirectSet.Extend` makes the files the partial mapping did not know of
+   and gives the new volumes room at the end of the sidecar; nothing that
+   exists moves. Each staged volume is copied to its place
+   (`rarmap.Mapping.CopyIn`), the set is synced, the checkpoint is made
+   to describe the whole set (`DirectSet.Commit`), and only then are the
+   staged files deleted.
+
+From there on the set is a whole one. A crash before the commit leaves
+the partial set and the staged files, and completion runs again from the
+start; after it, the leftover staged files are deleted when the set is
+next opened. If any step does not hold (a staged file claims a volume
+number that is taken, the whole set does not resolve, or it does not
+extend the partial one) the set is given up as described below, with the
+partial mapping still the one in force. A release that PAR2 cannot
+repair fails in the repair stage, before any of this, with the failure
+and the notes of the ordinary path.
+
 **When it is not used.** The set takes the ordinary path, unchanged, when
 it is compressed, encrypted, solid, or anything else `rarmap` does not
-call eligible; when it is 7z or ZIP; when a volume's headers cannot be
-fetched (its first or last article is missing) or fail their checksum;
-when two files claim one volume number; when it holds more than 64
-files; when the work directory cannot hard-link; and when the download is a resume of one that did not start
-this way. The decision is made once, before any payload is written.
+call eligible; when it is 7z or ZIP; when a volume's headers fail their
+checksum; when no volume's place can be told from the headers that could
+be read; when two files claim one volume number; when it holds more than
+64 files; when the work directory cannot hard-link; and when the
+download is a resume of one that did not start this way. The decision is
+made once, before any payload is written.
 
 Assembly can also give the set up afterwards. If a file fails its RAR
 checksum after PAR2 has passed, if the archive reader lists anything the
 mapping does not account for (an entry, a size, a volume), or if a link
 fails, nothing is guessed: every volume is written out as the file it
-would have been, the set's own files are deleted, and assembly starts
-again the ordinary way, so the outcome, failures included, is the
-ordinary one. That costs a copy of the release and needs its space.
+would have been, under the name it has by then, the set's own files are
+deleted, and the files are unpacked the ordinary way. Verification,
+renaming and repair are not done again: they were done on the volumes'
+bytes, as the ordinary path does them on files, and their notes stand,
+so the outcome, failures and notes included, is the ordinary one. That
+costs a copy of the release and needs its space.
 
 **Resume and durability.** The checkpoint records the mapping, which NZB
 file is which volume, and a layout version. It is stored only after the
@@ -279,12 +337,18 @@ checkpoint that speaks of their data. A resumed download writes into the
 same files. It has neither hashing nor tally, both lived in memory, so
 PAR2 and the RAR checksums are proven by reading. A checkpoint with
 another layout version, or one whose files are not all there in full, is
-not continued: the set's volumes are downloaded again as files.
+not continued: the set's volumes are downloaded again as files. The
+checkpoint also names the file that stores each file of the set and
+where each volume's part of the sidecar begins, so that completing a
+partial set never has to move or rename anything, and for a partial set
+the staged files; a resumed download goes on writing the placed volumes
+once and the staged ones as files.
 
-Not done: a set with a missing header article could still be written
-once in part (`rarmap.ResolvePartial`); today it takes the ordinary path
-as a whole. The final files live in the work directory, not yet on the
+Not done: the final files live in the work directory, not yet on the
 library's file system, so import is a rename only when both are on one.
+A volume whose first article is present but whose end is missing is
+staged, although a RAR 5 volume could be placed from its first article
+alone when its file continues in the next volume.
 
 An early availability check (`STAT` on a sample of articles before
 downloading) waits for stage 2. It is only useful once the agent knows how

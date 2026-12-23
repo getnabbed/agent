@@ -39,6 +39,14 @@ import (
 //     name rules. A file entry is not copied: the file the download wrote
 //     is linked into extracted/ under the entry's name.
 //
+// A set laid out around volumes whose headers could not be read (a
+// partial mapping) has those volumes as ordinary files, which PAR2
+// verifies and repairs like any other. Before anything is put in place
+// the set is completed: every volume's headers are read again, from the
+// bytes PAR2 has proven, the whole set is resolved and held against what
+// the partial mapping promised, and the payload of the volumes that were
+// files is copied to where it belongs. See complete.
+//
 // Whenever something is not as expected (a checksum, an entry the layout
 // does not account for, a link that fails) nothing is guessed: the
 // volumes are written out as the files they would have been, the direct
@@ -58,8 +66,11 @@ type directView struct {
 	root *os.Root
 	set  *usenet.DirectSet
 	// names holds each volume's current path: the one it was downloaded
-	// under until PAR2 restores another.
+	// under until PAR2 restores another. A volume a partial mapping does
+	// not place has "": it is a file, one of staged.
 	names []string
+	// staged holds the current paths of the set's Staged files, by index.
+	staged []string
 	// tallies are the download's checksums of what it wrote to each file,
 	// or nil.
 	tallies []*rarmap.Tally
@@ -89,7 +100,7 @@ func openDirect(root *os.Root, proof *usenet.Proof, log *slog.Logger) (*directVi
 		return nil, nil //nolint:nilerr // see above
 	}
 
-	dv := &directView{root: root, set: set, names: slices.Clone(set.Volumes)}
+	dv := &directView{root: root, set: set, names: slices.Clone(set.Volumes), staged: slices.Clone(set.Staged)}
 
 	if proof != nil && proof.Mapping != nil && len(proof.Tallies) == len(set.Mapping.Files) && sameMapping(proof.Mapping, set.Mapping) {
 		dv.tallies = proof.Tallies
@@ -98,6 +109,10 @@ func openDirect(root *os.Root, proof *usenet.Proof, log *slog.Logger) (*directVi
 	// A volume file under a volume's name is what an interrupted fallback
 	// left: the set written once still holds everything.
 	for _, name := range set.Volumes {
+		if name == "" {
+			continue
+		}
+
 		if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
@@ -108,7 +123,7 @@ func openDirect(root *os.Root, proof *usenet.Proof, log *slog.Logger) (*directVi
 		return nil, err
 	}
 
-	log.Info("assembling a rar set that was written once", "volumes", len(set.Volumes), "files", len(set.Files))
+	log.Info("assembling a rar set that was written once", "volumes", len(set.Volumes), "files", len(set.Files), "staged", len(set.Staged))
 
 	return dv, nil
 }
@@ -145,15 +160,19 @@ func (dv *directView) open() error {
 		stores[k] = f
 	}
 
-	dv.vols = dv.vols[:0]
+	dv.vols = make([]*rarmap.VirtualVolume, len(dv.set.Volumes))
 
-	for n := range dv.set.Volumes {
+	for n, name := range dv.set.Volumes {
+		if name == "" {
+			continue
+		}
+
 		v, err := dv.set.Mapping.Open(n, offsetStore{f: dv.sidecar, base: dv.set.SidecarOff[n]}, stores)
 		if err != nil {
 			return err
 		}
 
-		dv.vols = append(dv.vols, v)
+		dv.vols[n] = v
 	}
 
 	return nil
@@ -180,7 +199,7 @@ func (dv *directView) close() {
 
 // volume returns the number of the volume currently called name.
 func (dv *directView) volume(name string) (int, bool) {
-	if dv == nil {
+	if dv == nil || name == "" {
 		return 0, false
 	}
 
@@ -197,7 +216,9 @@ func (dv *directView) fsys(root *os.Root) fs.FS {
 
 	o := &rarmap.OverlayFS{Base: root.FS(), Volumes: map[string]*rarmap.VirtualVolume{}}
 	for n, name := range dv.names {
-		o.Volumes[name] = dv.vols[n]
+		if name != "" {
+			o.Volumes[name] = dv.vols[n]
+		}
 	}
 
 	return o
@@ -209,7 +230,14 @@ func (dv *directView) with(files []string) []string {
 		return files
 	}
 
-	out := slices.Concat(files, dv.names)
+	out := slices.Clone(files)
+
+	for _, name := range dv.names {
+		if name != "" {
+			out = append(out, name)
+		}
+	}
+
 	slices.Sort(out)
 
 	return slices.Compact(out)
@@ -234,6 +262,10 @@ func (dv *directView) size(root *os.Root, name string) (int64, bool) {
 // an archive volume.
 func (dv *directView) usable() error {
 	for _, name := range dv.names {
+		if name == "" {
+			continue
+		}
+
 		base := path.Base(name)
 
 		switch {
@@ -302,12 +334,232 @@ func (dv *directView) repairOpen(name string, flag int, perm os.FileMode) (par2.
 	return dv.root.OpenFile(name, flag, perm)
 }
 
+// renamed records that the file at from is now at to, if it is one of the
+// set's staged files.
+func (dv *directView) renamed(from, to string) {
+	if dv == nil {
+		return
+	}
+
+	if k := slices.Index(dv.staged, from); k >= 0 {
+		dv.staged[k] = to
+	}
+}
+
+// parseStaged reads the headers of a staged file. It returns nil when the
+// file is not there or is no RAR volume: a file whose first article was
+// missing was staged without knowing what it is.
+func (dv *directView) parseStaged(name string) (*rarmap.Volume, error) {
+	f, err := dv.root.Open(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = f.Close() }()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+
+	v, err := rarmap.Parse(f, fi.Size())
+	if errors.Is(err, rarmap.ErrNotRAR) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, notDirect("%s: %v", name, err)
+	}
+
+	if !v.Eligible() {
+		return nil, notDirect("%s: %v", name, v.Reason())
+	}
+
+	return v, nil
+}
+
+// complete lays out the whole of a set that was written under a partial
+// mapping. It runs once PAR2 has verified or repaired every volume, the
+// staged files included, so the headers it reads are proven ones.
+//
+// Every volume's headers are read again and resolved into the mapping of
+// the whole set, which must keep what the partial one promised: then
+// every byte written so far is where the whole mapping wants it. The
+// staged volumes' bytes are copied to their places, everything is synced,
+// the checkpoint is made to describe the whole set, and only then are the
+// staged files deleted. A crash before the checkpoint leaves the partial
+// set and the staged files, and this runs again.
+//
+// An error wrapping errNotDirect leaves the partial set as it was, for
+// the volumes to be written out as files.
+func (dv *directView) complete(ctx context.Context, log *slog.Logger) error {
+	if !dv.set.Mapping.Partial {
+		return nil
+	}
+
+	layout := rarmap.NewLayout()
+
+	for n, v := range dv.vols {
+		if v == nil {
+			continue
+		}
+
+		vol, err := rarmap.Parse(v, v.Size())
+		if err != nil {
+			return notDirect("the headers of volume %d no longer read: %v", n, err)
+		}
+
+		if vol.Number != n {
+			return notDirect("volume %d now says it is volume %d", n, vol.Number)
+		}
+
+		if err := layout.Add(vol); err != nil {
+			return notDirect("%v", err)
+		}
+	}
+
+	// For each volume that was a file: its path as downloaded, which the
+	// set knows it by, and its path now.
+	was, now := map[int]string{}, map[int]string{}
+
+	for k, name := range dv.staged {
+		vol, err := dv.parseStaged(name)
+		if err != nil {
+			return err
+		}
+
+		if vol == nil {
+			continue
+		}
+
+		if _, twice := now[vol.Number]; twice || layout.Has(vol.Number) {
+			return notDirect("%s is volume %d, which another file is too", name, vol.Number)
+		}
+
+		if err := layout.Add(vol); err != nil {
+			return notDirect("%v", err)
+		}
+
+		was[vol.Number], now[vol.Number] = dv.set.Staged[k], name
+	}
+
+	full, err := layout.Resolve()
+	if err != nil {
+		return notDirect("%v", err)
+	}
+
+	if err := full.Extends(dv.set.Mapping); err != nil {
+		return notDirect("%v", err)
+	}
+
+	next, err := dv.set.Extend(dv.root, full, was)
+	if err != nil {
+		return notDirect("%v", err)
+	}
+
+	nv := &directView{root: dv.root, set: next, names: make([]string, len(next.Volumes))}
+
+	for n := range nv.names {
+		if name, ok := now[n]; ok {
+			nv.names[n] = name
+		} else if n < len(dv.names) {
+			nv.names[n] = dv.names[n]
+		}
+	}
+
+	if err := nv.usable(); err != nil {
+		return err
+	}
+
+	log.Debug("laying out the staged rar volumes", "volumes", len(now))
+
+	if err := nv.fill(ctx, was, now); err != nil {
+		nv.close()
+		return err
+	}
+
+	if err := next.Commit(dv.root); err != nil {
+		nv.close()
+		return err
+	}
+
+	log.Debug("recorded the whole rar set", "volumes", len(next.Volumes))
+
+	// The set holds the volumes now; their files are only in the way. One
+	// that cannot be deleted is deleted when the set is next opened.
+	for _, name := range was {
+		_ = dv.root.Remove(name)
+	}
+
+	dv.close()
+
+	dv.set, dv.names, dv.staged, dv.tallies = nv.set, nv.names, nil, nil
+	dv.sidecar, dv.files, dv.vols = nv.sidecar, nv.files, nv.vols
+
+	return nil
+}
+
+// fill copies the staged volume files into the set and syncs it. was
+// holds each one's path as downloaded and now its path at present: a file
+// PAR2 gave its name back is first moved to the path the set knows it by,
+// under which a later run finds and deletes it.
+func (dv *directView) fill(ctx context.Context, was, now map[int]string) error {
+	if err := dv.open(); err != nil {
+		return err
+	}
+
+	for n, name := range was {
+		if now[n] != name {
+			if err := dv.root.Rename(now[n], name); err != nil {
+				return err
+			}
+		}
+
+		if err := dv.copyIn(ctx, n, name); err != nil {
+			return fmt.Errorf("copy in %s: %w", name, err)
+		}
+	}
+
+	return dv.sync()
+}
+
+// copyIn copies the volume file at name, volume n of the set, to where
+// the mapping puts its bytes.
+func (dv *directView) copyIn(ctx context.Context, n int, name string) error {
+	f, err := dv.root.Open(name)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = f.Close() }()
+
+	m := dv.set.Mapping
+	side := offsetStore{f: dv.sidecar, base: dv.set.SidecarOff[n]}
+
+	return m.CopyIn(n, f, 0, m.Volumes[n].Size, func(file int, at int64, p []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		var dst rarmap.Store = side
+		if file != rarmap.Sidecar {
+			dst = dv.files[file]
+		}
+
+		_, err := dst.WriteAt(p, at)
+
+		return err
+	})
+}
+
 // prove checks the files against the checksums in the RAR headers: from
 // what the download tallied while writing, if that covers every byte and
 // nothing has been repaired since, and by reading the files otherwise. It
 // is the proof extraction gives the ordinary way, and the only one for a
 // release without PAR2 files.
-func (dv *directView) prove(ctx context.Context, repaired bool) error {
+func (dv *directView) prove(ctx context.Context, repaired []damage) error {
 	m := dv.set.Mapping
 
 	for k := range m.Files {
@@ -315,7 +567,7 @@ func (dv *directView) prove(ctx context.Context, repaired bool) error {
 			return err
 		}
 
-		if !repaired && dv.tallies != nil {
+		if repaired == nil && dv.tallies != nil {
 			if damaged, complete := dv.tallies[k].Check(); complete {
 				if len(damaged) > 0 {
 					return notDirect("%q does not match its checksum in volumes %v", m.Files[k].Name, damaged)
@@ -338,9 +590,10 @@ func (dv *directView) prove(ctx context.Context, repaired bool) error {
 	return nil
 }
 
-// materialise writes every volume out as the file it would have been,
-// under the name it was downloaded as, and deletes the set's own files.
-// After it the work directory is what a download the ordinary way leaves.
+// materialise writes every volume out as the file it would have been and
+// deletes the set's own files. After it the work directory is what the
+// ordinary way has at the same point: the volumes are files, under the
+// names they have by now.
 func (dv *directView) materialise(ctx context.Context) error {
 	if err := dv.open(); err != nil {
 		return err
@@ -351,6 +604,11 @@ func (dv *directView) materialise(ctx context.Context) error {
 	for n, name := range dv.set.Volumes {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+
+		// A volume a partial mapping does not place is a file already.
+		if name == "" {
+			continue
 		}
 
 		if err := dv.writeOut(n, name); err != nil {
@@ -367,7 +625,22 @@ func (dv *directView) materialise(ctx context.Context) error {
 		return err
 	}
 
-	return dv.root.RemoveAll(dv.set.Dir)
+	if err := dv.root.RemoveAll(dv.set.Dir); err != nil {
+		return err
+	}
+
+	// A volume PAR2 gave its name back gets it now, as its file would
+	// have. From here on the work directory is an ordinary one, and a
+	// rename that is cut off is one PAR2 makes again.
+	for n, name := range dv.set.Volumes {
+		if name != "" && dv.names[n] != name {
+			if err := dv.root.Rename(name, dv.names[n]); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
 }
 
 func (dv *directView) writeOut(n int, name string) error {
@@ -393,6 +666,26 @@ func (dv *directView) writeOut(n int, name string) error {
 // directory, last.
 func (dv *directView) leftovers() []string {
 	return append(slices.Concat(dv.set.Files, []string{dv.set.Sidecar}), dv.set.Dir)
+}
+
+// damage is a range of a file that PAR2 repair rebuilt.
+type damage struct {
+	name   string
+	off, n int64
+}
+
+// repairedSlices lists what a repair of rep's damaged files rebuilt. It
+// is never nil: an empty list says a repair ran and rebuilt nothing.
+func repairedSlices(rep *par2.Report, sliceSize int64) []damage {
+	out := []damage{}
+
+	for _, r := range rep.Files {
+		for _, i := range r.Bad {
+			out = append(out, damage{name: r.Found, off: int64(i) * sliceSize, n: sliceSize})
+		}
+	}
+
+	return out
 }
 
 // planned is one archive entry and what to do with it.

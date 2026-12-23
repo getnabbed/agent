@@ -123,42 +123,69 @@ func (a *Assembler) Assemble(ctx context.Context, job engine.Job, res *engine.Re
 
 	defer dv.close()
 
-	// The set is handled as it was written, and the ordinary way if that
-	// turns out not to hold. Notes are kept aside until it is known which,
-	// so the ordinary way does not tell of the same things twice.
-	notes := job.Notes
-	job.Notes = &engine.Notes{}
-
-	err = dv.usable()
-	if err == nil {
-		var out *engine.Result
-
-		out, err = a.assemble(ctx, root, job, res, proof, dv, log)
-		if !errors.Is(err, errNotDirect) {
-			notes.Append(job.Notes.Drain())
-			return out, err
+	// A set whose volumes' names would mean something else as files is
+	// written out before anything is done with it.
+	if err := dv.usable(); err != nil {
+		if err := a.writeOut(ctx, dv, err, log); err != nil {
+			return nil, err
 		}
+
+		return a.assemble(ctx, root, job, res, nil, nil, log)
 	}
 
-	log.Info("extracting the rar set the ordinary way", "reason", err)
+	return a.assemble(ctx, root, job, res, proof, dv, log)
+}
 
-	job.Notes = notes
+// writeOut gives up handling dv as a set written once, for the reason
+// given: its volumes become the files they would have been.
+func (a *Assembler) writeOut(ctx context.Context, dv *directView, reason error, log *slog.Logger) error {
+	log.Info("extracting the rar set the ordinary way", "reason", reason)
 
 	if err := dv.materialise(ctx); err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 
-		return nil, engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "write out the rar volumes: %v", err)
+		return engine.Fail(pb.FailureClass_FAILURE_CLASS_DISK, true, "write out the rar volumes: %v", err)
 	}
 
-	return a.assemble(ctx, root, job, res, nil, nil, log)
+	return nil
+}
+
+// unpackSet is unpack for a work directory that may hold a RAR set
+// written once. When the set turns out not to be what its layout says (an
+// error wrapping errNotDirect), its volumes are written out as files,
+// under the names they have by now, and unpacked the ordinary way.
+// Verification, renaming and repair are behind at that point and were
+// done on the volumes' bytes, as the ordinary way does them on files, so
+// only what unpacking the set noted is taken back.
+func (a *Assembler) unpackSet(
+	ctx context.Context, root *os.Root, job engine.Job, files, par2Files []string, dv *directView, repaired []damage, log *slog.Logger,
+) (*engine.Result, error) {
+	if dv == nil {
+		return a.unpack(ctx, root, job, files, par2Files, nil, nil, log)
+	}
+
+	notes := job.Notes
+	job.Notes = &engine.Notes{}
+
+	out, err := a.unpack(ctx, root, job, files, par2Files, dv, repaired, log)
+	if !errors.Is(err, errNotDirect) {
+		notes.Append(job.Notes.Drain())
+		return out, err
+	}
+
+	job.Notes = notes
+
+	if err := a.writeOut(ctx, dv, err, log); err != nil {
+		return nil, err
+	}
+
+	return a.unpack(ctx, root, job, files, par2Files, nil, nil, log)
 }
 
 // assemble is Assemble once the work directory is open. dv is the RAR
-// set the download wrote once, or nil; with it, an error wrapping
-// errNotDirect asks for the set to be written out as volume files and
-// assembled again without it.
+// set the download wrote once, or nil.
 func (a *Assembler) assemble(
 	ctx context.Context, root *os.Root, job engine.Job, res *engine.Result, proof *usenet.Proof, dv *directView, log *slog.Logger,
 ) (*engine.Result, error) {
@@ -182,7 +209,7 @@ func (a *Assembler) assemble(
 			return nil, err
 		}
 
-		return a.unpack(ctx, root, job, files, par2Files, dv, false, log)
+		return a.unpackSet(ctx, root, job, files, par2Files, dv, nil, log)
 	}
 
 	p, set, err := readSet(root, index)
@@ -193,7 +220,7 @@ func (a *Assembler) assemble(
 			return nil, err
 		}
 
-		return a.unpack(ctx, root, job, files, par2Files, dv, false, log)
+		return a.unpackSet(ctx, root, job, files, par2Files, dv, nil, log)
 	}
 
 	dir := path.Dir(index[0])
@@ -244,7 +271,7 @@ func (a *Assembler) assemble(
 	if rep.Complete() {
 		log.Info("par2 verification passed", "files", len(rep.Files), "renamed", len(renamed))
 		job.Notes.Info("par2.verified", fmt.Sprintf("PAR2 verified %d files", len(rep.Files)), "files", len(rep.Files))
-		return a.unpack(ctx, root, job, current, par2Files, dv, false, log)
+		return a.unpackSet(ctx, root, job, current, par2Files, dv, nil, log)
 	}
 
 	// Repair works on the files where they are now.
@@ -277,7 +304,7 @@ func (a *Assembler) assemble(
 	files = dv.with(files)
 	index, volumes, _ = sortFiles(root, files)
 
-	return a.unpack(ctx, root, job, files, slices.Concat(index, volumes), dv, true, log)
+	return a.unpackSet(ctx, root, job, files, slices.Concat(index, volumes), dv, repairedSlices(rep, set.SliceSize), log)
 }
 
 // sortFiles sorts the downloaded files into PAR2 index files, PAR2
@@ -395,6 +422,8 @@ func (a *Assembler) restoreNames(
 			log.Warn("restore file name", "from", r.Found, "to", to, "err", err)
 			continue
 		}
+
+		dv.renamed(r.Found, to)
 
 		log.Info("restored file name from par2", "from", r.Found, "to", to)
 		renamed[r.Found] = to
