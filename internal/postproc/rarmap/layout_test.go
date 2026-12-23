@@ -725,3 +725,30 @@ func TestConcurrentSplit(t *testing.T) {
 		t.Fatal("files written concurrently differ")
 	}
 }
+
+// TestMarkedNamesAreLeft parses two stored archives rar wrote under the
+// POSIX locale, so that the bytes of their names over 0x7f are stored as
+// private use characters. The extractor puts such bytes back, and a set
+// with such a name is left to it: the RAR 4 one for a Unicode name
+// longer than its plain name, the RAR 5 one for the marker rar puts in.
+func TestMarkedNamesAreLeft(t *testing.T) {
+	for _, name := range []string{"posix-r4.rar", "posix-r5.rar"} {
+		data, err := os.ReadFile(filepath.Join("..", "..", "rardecode", "testdata", "names", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		v, err := ParseHead(data, int64(len(data)))
+		if err != nil {
+			t.Fatalf("%s: ParseHead: %v", name, err)
+		}
+
+		if v.Eligible() {
+			t.Fatalf("%s: eligible, with files %+v", name, v.Files)
+		}
+
+		if reason := v.Reason().Error(); !strings.Contains(reason, "file name") {
+			t.Fatalf("%s: refused for %q, want it refused for a file name", name, reason)
+		}
+	}
+}

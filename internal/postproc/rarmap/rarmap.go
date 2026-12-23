@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -336,6 +337,12 @@ func checkName(v *Volume, name string) {
 		v.disqualify("file name is not valid UTF-8")
 	case containsNUL(name):
 		v.disqualify("file name holds a NUL byte")
+	case strings.ContainsRune(name, '\uFFFE'):
+		// rar marks so a name whose bytes it stored as private use
+		// characters for want of a UTF-8 locale. The extractor puts the
+		// bytes back (internal/rardecode, names.go); this reader leaves
+		// the set to it instead of doing the same.
+		v.disqualify("file name holds bytes rar could not convert")
 	}
 }
 
