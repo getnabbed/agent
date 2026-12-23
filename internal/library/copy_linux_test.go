@@ -1273,3 +1273,47 @@ func TestMoveCancelledOnceNamedStillRemovesTheDownload(t *testing.T) {
 		t.Fatal("got the download kept after a finished move")
 	}
 }
+
+// A clone is made beside the download, so it could be made whenever the
+// download's own file system can clone. It is only any use if the library
+// is on that file system too: otherwise it could not be renamed into
+// place. Between two file systems no clone is asked for, and the bytes are
+// copied.
+func TestNoCloneBesideTheDownloadAcrossFileSystems(t *testing.T) {
+	for _, toShm := range []bool{true, false} {
+		for _, mode := range []pb.ImportMode{pb.ImportMode_IMPORT_MODE_COPY, pb.ImportMode_IMPORT_MODE_MOVE} {
+			p, media, src, data := acrossSetup(t, kernelChunk+99, toShm)
+
+			if err := os.Chmod(filepath.Dir(src), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			asked := 0
+
+			setHooks(t, func() {
+				hooks.cloneNew = func(in *os.File, d *folder, name string) error {
+					asked++
+
+					return fakeClone(in, d, name)
+				}
+			})
+
+			method, by, err := p.PlaceBy(context.Background(), Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: mode})
+			if err != nil || method != "copy" {
+				t.Fatalf("%v to shm=%v: got %q, %v; want a copy", mode, toShm, method, err)
+			}
+
+			if asked != 0 || by == rungClone || by == "" {
+				t.Fatalf("%v to shm=%v: got %d clones asked for and the copy made by %q, want none and the bytes copied", mode, toShm, asked, by)
+			}
+
+			wantFile(t, filepath.Join(media, "ep.mkv"), data)
+
+			if exists(src) != (mode == pb.ImportMode_IMPORT_MODE_COPY) {
+				t.Fatalf("%v to shm=%v: download kept = %v", mode, toShm, exists(src))
+			}
+
+			wantNoPartials(t, media, src)
+		}
+	}
+}

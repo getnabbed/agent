@@ -28,6 +28,10 @@ func isCrossDevice(err error) bool { return errors.Is(err, windows.ERROR_NOT_SAM
 // has no clone under a new name (see clone.go).
 func (d *folder) alone() bool { return false }
 
+// onDeviceOf is asked only for clones made in another folder, which Windows
+// never makes.
+func onDeviceOf(fs.FileInfo, *folder) bool { return false }
+
 // ownerAndLinks is not available on Windows.
 func ownerAndLinks(fs.FileInfo) (owner int, links uint64, ok bool) { return 0, 0, false }
 

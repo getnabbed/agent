@@ -112,6 +112,8 @@ func TestPlainCopyCancelledLeavesNothing(t *testing.T) {
 		t.Fatalf("got %d files after a cancelled copy", len(ents))
 	}
 
+	wantNoPartials(t, media, src)
+
 	wantFile(t, src, data)
 }
 

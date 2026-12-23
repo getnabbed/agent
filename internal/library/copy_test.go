@@ -241,6 +241,8 @@ func TestCancelledMidCopyLeavesNothing(t *testing.T) {
 			t.Fatalf("%v: got %d files after a cancelled copy", mode, len(ents))
 		}
 
+		wantNoPartials(t, media, src)
+
 		wantFile(t, src, data)
 	}
 }
@@ -275,111 +277,105 @@ func setHooks(t *testing.T, set func()) {
 // The order that makes a copy safe to lose power in: the bytes are complete
 // and have their permissions under the partial name before they are synced,
 // the final name appears only after the sync, and the download goes last.
+// That holds wherever the partial copy is made.
 func TestCopyIsSyncedBeforeItIsNamed(t *testing.T) {
-	p, media, _ := ladderSetup(t)
-	src, data := randomFile(t, filepath.Dir(media), 200_000)
-	dst := filepath.Join(media, "ep.mkv")
+	eachWay(t, func(t *testing.T, w way) {
+		p, media, src, data := w.setup(t, 200_000)
+		dst := filepath.Join(media, "ep.mkv")
 
-	synced := 0
+		synced := 0
 
-	setHooks(t, func() {
-		hooks.syncFile = func(f *os.File) error {
-			synced++
+		setHooks(t, func() {
+			hooks.syncFile = func(f *os.File) error {
+				synced++
 
-			if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
-				t.Errorf("got %v for the final name before the sync, want it absent", err)
+				if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("got %v for the final name before the sync, want it absent", err)
+				}
+
+				wantFile(t, w.partial(t, media, src), data)
+
+				if fi, err := f.Stat(); err != nil || fi.Size() != int64(len(data)) {
+					t.Errorf("got %v, %v for the file being synced", fi, err)
+				} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o644 {
+					t.Errorf("got mode %v at the sync, want 0644", fi.Mode().Perm())
+				}
+
+				if _, err := os.Stat(src); err != nil {
+					t.Errorf("got %v for the download at the sync, want it still there", err)
+				}
+
+				return f.Sync()
 			}
+		})
 
-			left := partials(t, media)
-			if len(left) != 1 {
-				t.Fatalf("got partial copies %v at the sync, want one", left)
-			}
+		// A move that cannot rename copies, then removes the download.
+		d := openTestFolder(t, media)
 
-			wantFile(t, filepath.Join(media, left[0]), data)
-
-			if fi, err := f.Stat(); err != nil || fi.Size() != int64(len(data)) {
-				t.Errorf("got %v, %v for the file being synced", fi, err)
-			} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o644 {
-				t.Errorf("got mode %v at the sync, want 0644", fi.Mode().Perm())
-			}
-
-			if _, err := os.Stat(src); err != nil {
-				t.Errorf("got %v for the download at the sync, want it still there", err)
-			}
-
-			return f.Sync()
+		by, err := p.copyIntoBy(context.Background(), d, "ep.mkv", Placement{Src: src, Root: media, Rel: "ep.mkv"})
+		if err != nil {
+			t.Fatal(err)
 		}
+
+		w.wantBy(t, by)
+
+		if synced != 1 {
+			t.Fatalf("got %d syncs of the copy, want 1", synced)
+		}
+
+		wantFile(t, dst, data)
+		wantNoPartials(t, media, src)
 	})
-
-	// A move that cannot rename copies, then removes the download.
-	d := openTestFolder(t, media)
-	if err := p.copyInto(context.Background(), d, "ep.mkv", Placement{Src: src, Root: media, Rel: "ep.mkv"}); err != nil {
-		t.Fatal(err)
-	}
-
-	if synced != 1 {
-		t.Fatalf("got %d syncs of the copy, want 1", synced)
-	}
-
-	wantFile(t, dst, data)
-
-	if left := partials(t, media); len(left) != 0 {
-		t.Fatalf("got partial copies left: %v", left)
-	}
 }
 
 // A copy that cannot be synced is not there: nothing takes the final name
-// and the partial copy is removed.
+// and the partial copy is removed, wherever it was made.
 func TestFailedSyncLeavesNothing(t *testing.T) {
-	errDisk := errors.New("disk gone")
+	eachWay(t, func(t *testing.T, w way) {
+		errDisk := errors.New("disk gone")
+		p, media, src, data := w.setup(t, 100_000)
 
-	setHooks(t, func() { hooks.syncFile = func(*os.File) error { return errDisk } })
+		setHooks(t, func() { hooks.syncFile = func(*os.File) error { return errDisk } })
 
-	p, media, _ := ladderSetup(t)
-	src, data := randomFile(t, filepath.Dir(media), 100_000)
+		_, by, err := p.PlaceBy(context.Background(), Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: pb.ImportMode_IMPORT_MODE_COPY})
+		if !errors.Is(err, errDisk) {
+			t.Fatalf("got %v, want the sync failure", err)
+		}
 
-	_, err := p.Place(context.Background(), Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: pb.ImportMode_IMPORT_MODE_COPY})
-	if !errors.Is(err, errDisk) {
-		t.Fatalf("got %v, want the sync failure", err)
-	}
-
-	if ents, _ := os.ReadDir(media); len(ents) != 0 {
-		t.Fatalf("got %d files after a failed sync", len(ents))
-	}
-
-	wantFile(t, src, data)
+		w.wantBy(t, by)
+		wantNothingPlaced(t, media, src, data)
+	})
 }
 
 // A file that takes the name while the copy runs, as from another import,
 // is kept. The copy is refused and a move keeps the download.
 func TestNameTakenDuringTheCopyIsNotReplaced(t *testing.T) {
-	p, media, _ := ladderSetup(t)
-	src, data := randomFile(t, filepath.Dir(media), 100_000)
-	dst := filepath.Join(media, "ep.mkv")
+	eachWay(t, func(t *testing.T, w way) {
+		p, media, src, data := w.setup(t, 100_000)
+		dst := filepath.Join(media, "ep.mkv")
 
-	setHooks(t, func() {
-		hooks.syncFile = func(f *os.File) error {
-			if err := os.WriteFile(dst, []byte("theirs"), 0o644); err != nil {
-				t.Error(err)
+		setHooks(t, func() {
+			hooks.syncFile = func(f *os.File) error {
+				if err := os.WriteFile(dst, []byte("theirs"), 0o644); err != nil {
+					t.Error(err)
+				}
+
+				return f.Sync()
 			}
+		})
 
-			return f.Sync()
+		d := openTestFolder(t, media)
+
+		by, err := p.copyIntoBy(context.Background(), d, "ep.mkv", Placement{Src: src, Root: media, Rel: "ep.mkv"})
+		if !errors.Is(err, ErrExists) {
+			t.Fatalf("got %v, want ErrExists", err)
 		}
+
+		w.wantBy(t, by)
+		wantFile(t, dst, []byte("theirs"))
+		wantFile(t, src, data)
+		wantNoPartials(t, media, src)
 	})
-
-	d := openTestFolder(t, media)
-
-	err := p.copyInto(context.Background(), d, "ep.mkv", Placement{Src: src, Root: media, Rel: "ep.mkv"})
-	if !errors.Is(err, ErrExists) {
-		t.Fatalf("got %v, want ErrExists", err)
-	}
-
-	wantFile(t, dst, []byte("theirs"))
-	wantFile(t, src, data)
-
-	if left := partials(t, media); len(left) != 0 {
-		t.Fatalf("got partial copies left: %v", left)
-	}
 }
 
 // fakeClone stands in for a platform's clone call: it makes name in d a
@@ -527,6 +523,14 @@ func cloneSetup(t *testing.T, size int) (p *Policy, media, src string, data []by
 		t.Skip("Windows makes no clone: it cannot tell that the download's folder is this user's alone")
 	}
 
+	return workSetup(t, size)
+}
+
+// workSetup is ladderSetup with a download of size bytes in the work
+// folder, which is made this user's alone.
+func workSetup(t *testing.T, size int) (p *Policy, media, src string, data []byte) {
+	t.Helper()
+
 	p, media, video := ladderSetup(t)
 	work := filepath.Dir(video)
 
@@ -538,6 +542,74 @@ func cloneSetup(t *testing.T, size int) (p *Policy, media, src string, data []by
 	src, data = randomFile(t, work, size)
 
 	return p, media, src, data
+}
+
+// way is one of the two places a partial copy is made in: created in the
+// library folder, as every copy is on Linux and Windows, or cloned beside
+// the download, as on macOS where the file system can. Which of them a
+// platform takes when left alone must not decide what a test checks, so the
+// tests of the steps around a partial copy run both ways on every platform,
+// the second with the platform's clone call or a stand-in for it.
+type way struct {
+	name   string
+	cloned bool
+}
+
+// eachWay runs test once for each way of making the partial copy.
+func eachWay(t *testing.T, test func(t *testing.T, w way)) {
+	t.Helper()
+
+	for _, w := range []way{{"created in the library", false}, {"cloned beside the download", true}} {
+		t.Run(w.name, func(t *testing.T) { test(t, w) })
+	}
+}
+
+// setup is ladderSetup with a download of size bytes whose copies are made
+// w's way for the rest of the test.
+func (w way) setup(t *testing.T, size int) (p *Policy, media, src string, data []byte) {
+	t.Helper()
+
+	if !w.cloned {
+		setHooks(t, func() { hooks.cloneNew = nil })
+
+		return workSetup(t, size)
+	}
+
+	p, media, src, data = cloneSetup(t, size)
+	clone := cloneForTest(t, filepath.Dir(src))
+
+	setHooks(t, func() { hooks.cloneNew = clone })
+
+	return p, media, src, data
+}
+
+// partial returns the path of the one partial copy there is. It fails
+// unless there is exactly one and it is where w makes it.
+func (w way) partial(t *testing.T, media, src string) string {
+	t.Helper()
+
+	in, beside := media, filepath.Dir(src)
+	if w.cloned {
+		in, beside = beside, in
+	}
+
+	here, there := partials(t, in), partials(t, beside)
+	if len(here) != 1 || len(there) != 0 {
+		t.Fatalf("%s: got partial copies %v in %s and %v in %s, want one and none", w.name, here, in, there, beside)
+	}
+
+	return filepath.Join(in, here[0])
+}
+
+// wantBy fails unless a copy made by the rungs by was made w's way.
+func (w way) wantBy(t *testing.T, by string) {
+	t.Helper()
+
+	// A copy created in the library may be a clone too, where Linux can
+	// clone into an open file; where the partial copy was says which way.
+	if by == "" || (w.cloned && by != rungClone) {
+		t.Fatalf("%s: got the copy made by %q", w.name, by)
+	}
 }
 
 // wantNoPartials fails if a partial copy is left in the library folder

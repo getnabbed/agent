@@ -92,13 +92,10 @@ func TestCancelledDuringACloneLeavesNothing(t *testing.T) {
 
 // A copy is complete some time before it has its name: it is synced first,
 // and that can take long. An import cancelled meanwhile gets no file, with
-// the copy ladder or without it.
+// the copy ladder or without it, wherever the partial copy was made.
 func TestCancelledDuringTheSyncLeavesNothing(t *testing.T) {
-	for _, on := range []fast.Set{fast.None, fast.Import} {
-		p, media, _ := placeSetup(t)
-		p.Fast = on
-
-		src, data := randomFile(t, filepath.Dir(media), 100_000)
+	cancelInSync := func(t *testing.T, p *Policy, media, src string, data []byte) string {
+		t.Helper()
 
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
@@ -119,15 +116,32 @@ func TestCancelledDuringTheSyncLeavesNothing(t *testing.T) {
 
 		_, by, err := p.PlaceBy(ctx, Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: pb.ImportMode_IMPORT_MODE_COPY})
 		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("fast paths %v: got %v by %q, want context.Canceled", on, err, by)
+			t.Fatalf("got %v by %q, want context.Canceled", err, by)
 		}
 
 		if synced != 1 {
-			t.Fatalf("fast paths %v: got %d syncs, want 1", on, synced)
+			t.Fatalf("got %d syncs, want 1", synced)
 		}
 
 		wantNothingPlaced(t, media, src, data)
+
+		return by
 	}
+
+	t.Run("import off", func(t *testing.T) {
+		p, media, src, data := workSetup(t, 100_000)
+		p.Fast = fast.None
+
+		if by := cancelInSync(t, p, media, src, data); by != rungPlain {
+			t.Fatalf("got the copy made by %q, want %q", by, rungPlain)
+		}
+	})
+
+	eachWay(t, func(t *testing.T, w way) {
+		p, media, src, data := w.setup(t, 100_000)
+
+		w.wantBy(t, cancelInSync(t, p, media, src, data))
+	})
 }
 
 // A link or a rename is not started for a cancelled import: the download
@@ -173,6 +187,36 @@ func TestCancelledBeforeALinkOrRenameKeepsTheDownload(t *testing.T) {
 // arrives then changes nothing: the placement reports success, and a move
 // goes on to take the download away.
 func TestCancelledOnceNamedStillFinishes(t *testing.T) {
+	finish := func(t *testing.T, p *Policy, media, src string, data []byte, mode pb.ImportMode, method string, keepSrc bool) {
+		t.Helper()
+
+		dst := filepath.Join(media, "ep.mkv")
+		ctx := &cancelWhen{Context: context.Background(), done: func() bool { return exists(dst) }}
+
+		got, err := p.Place(ctx, Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: mode})
+		if err != nil || got != method {
+			t.Fatalf("got %q, %v; want %q", got, err, method)
+		}
+
+		if ctx.Err() == nil {
+			t.Fatal("the context never reported its cancellation")
+		}
+
+		wantFile(t, dst, data)
+
+		if exists(src) != keepSrc {
+			t.Fatalf("download kept = %v, want %v", exists(src), keepSrc)
+		}
+
+		if left := partials(t, media); len(left) != 0 {
+			t.Fatalf("got partial copies left in the library: %v", left)
+		}
+
+		if left := partials(t, filepath.Dir(src)); len(left) != 0 {
+			t.Fatalf("got partial copies left beside the download: %v", left)
+		}
+	}
+
 	for _, tc := range []struct {
 		mode    pb.ImportMode
 		method  string
@@ -182,31 +226,19 @@ func TestCancelledOnceNamedStillFinishes(t *testing.T) {
 		{pb.ImportMode_IMPORT_MODE_MOVE, "rename", false},
 		{pb.ImportMode_IMPORT_MODE_HARDLINK, "link", true},
 	} {
-		for _, on := range []fast.Set{fast.None, fast.Import} {
-			p, media, src := placeSetup(t)
-			p.Fast = on
+		t.Run(tc.mode.String()+" import off", func(t *testing.T) {
+			p, media, src, data := workSetup(t, 5)
+			p.Fast = fast.None
 
-			dst := filepath.Join(media, "ep.mkv")
-			ctx := &cancelWhen{Context: context.Background(), done: func() bool { return exists(dst) }}
+			finish(t, p, media, src, data, tc.mode, tc.method, tc.keepSrc)
+		})
 
-			method, err := p.Place(ctx, Placement{Src: src, Root: media, Rel: "ep.mkv", Mode: tc.mode})
-			if err != nil || method != tc.method {
-				t.Fatalf("%v fast paths %v: got %q, %v; want %q", tc.mode, on, method, err, tc.method)
-			}
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			eachWay(t, func(t *testing.T, w way) {
+				p, media, src, data := w.setup(t, 5)
 
-			if ctx.Err() == nil {
-				t.Fatalf("%v fast paths %v: the context never reported its cancellation", tc.mode, on)
-			}
-
-			wantFile(t, dst, []byte("video"))
-
-			if exists(src) != tc.keepSrc {
-				t.Fatalf("%v fast paths %v: download kept = %v, want %v", tc.mode, on, exists(src), tc.keepSrc)
-			}
-
-			if left := partials(t, media); len(left) != 0 {
-				t.Fatalf("%v fast paths %v: got partial copies left: %v", tc.mode, on, left)
-			}
-		}
+				finish(t, p, media, src, data, tc.mode, tc.method, tc.keepSrc)
+			})
+		})
 	}
 }

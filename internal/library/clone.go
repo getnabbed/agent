@@ -24,8 +24,14 @@ import (
 // can then name, rename or remove anything in it, wherever its path leads
 // later, because everything is done through the open folder. The finished
 // clone is renamed straight from there to its name in the library, which
-// is one atomic step, since a clone and its download share a file system.
-// The checks of cloneFacts on the opened file remain as a second line.
+// is one atomic step. The checks of cloneFacts on the opened file remain
+// as a second line.
+//
+// A clone shares a file system with its download, not with the library, so
+// one is made only when the library is on that file system too; a clone
+// that could not be renamed into place would be no use. Should the rename
+// fail all the same, the clone is removed and the file is copied the
+// ordinary way (see copyIntoBy).
 //
 // Using the download's folder asks for no new trust. Whoever can change
 // that folder can already swap the download itself, which is opened, and
@@ -35,15 +41,21 @@ import (
 // Where the folder is not this user's alone, or the platform cannot tell,
 // there is no clone: the copy is created exclusively in the library, as
 // every other copy is.
+//
+// A run that dies between the clone and the rename leaves the clone beside
+// the download, under a partial copy's name. The next import of that
+// download removes it before it does anything else there, whether or not
+// it can clone this time.
 
 // errNotTheClone means the file found at a clone's name cannot be shown to
 // be the clone.
 var errNotTheClone = errors.New("not the clone")
 
 // cloneBeside makes a clone of the download in, whose path is src, beside
-// it, and opens the clone for writing. It returns nil where no clone can be
-// made safely or at all; nothing is left behind then.
-func cloneBeside(in *os.File, src string) *partial {
+// it, and opens the clone for writing. The clone is to be renamed into the
+// folder to. It returns nil where no clone can be made safely, usefully or
+// at all; nothing is left behind then, by this run or an earlier one.
+func cloneBeside(in *os.File, src string, to *folder) *partial {
 	if hooks.cloneNew == nil {
 		return nil
 	}
@@ -54,8 +66,13 @@ func cloneBeside(in *os.File, src string) *partial {
 	}
 
 	beside := &folder{root: root}
+	base := filepath.Base(src)
 
-	part := beside.cloneOf(in, filepath.Base(src))
+	// Clones an earlier run left here, as after a crash. This comes before
+	// the questions below: what was true of the folder then need not be now.
+	beside.removePartials(base)
+
+	part := beside.cloneOf(in, base, to)
 	if part == nil {
 		beside.close()
 	}
@@ -64,15 +81,17 @@ func cloneBeside(in *os.File, src string) *partial {
 }
 
 // cloneOf makes a clone of in, a file called base, in d and opens it for
-// writing. It returns nil unless d is this user's alone and what it opened
-// is the clone.
-func (d *folder) cloneOf(in *os.File, base string) *partial {
+// writing. It returns nil unless d is this user's alone, the clone could be
+// renamed into the folder to, and what it opened is the clone.
+func (d *folder) cloneOf(in *os.File, base string, to *folder) *partial {
 	if !d.alone() {
 		return nil
 	}
 
-	// Clones an earlier run left here, as after a crash.
-	d.removePartials(base)
+	// The clone will be on the download's file system.
+	if fi, err := in.Stat(); err != nil || !onDeviceOf(fi, to) {
+		return nil
+	}
 
 	tmp := partialName(base)
 	if err := hooks.cloneNew(in, d, tmp); err != nil {

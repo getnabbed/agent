@@ -19,12 +19,17 @@ func sameDevice(src string, d *folder) bool {
 		return false
 	}
 
+	return onDeviceOf(fa, d)
+}
+
+// onDeviceOf reports whether the file fi describes is on d's file system.
+func onDeviceOf(fi fs.FileInfo, d *folder) bool {
 	fb, err := d.root.Stat(".")
 	if err != nil {
 		return false
 	}
 
-	sa, ok1 := fa.Sys().(*syscall.Stat_t)
+	sa, ok1 := fi.Sys().(*syscall.Stat_t)
 	sb, ok2 := fb.Sys().(*syscall.Stat_t)
 
 	return ok1 && ok2 && sa.Dev == sb.Dev
