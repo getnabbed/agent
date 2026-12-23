@@ -49,6 +49,10 @@ const (
 // fakeNNTP serves yEnc articles from memory. It reads one command at a
 // time and answers in order, so pipelined commands work as RFC 3977
 // section 3.5 requires, unless noPipe says otherwise.
+//
+// Tests set rtt, noPipe, noPipeAfter, noEcho and errAfter as plain fields,
+// before they ask for the server's address with provider. Each connection
+// reads them once, under mu, when it starts: see settings.
 type fakeNNTP struct {
 	ln       net.Listener
 	user     string
@@ -138,6 +142,13 @@ func newFakeNNTP(t testing.TB, user, pass string) *fakeNNTP {
 }
 
 func (s *fakeNNTP) provider(user, pass string, conns int) Provider {
+	// The fields a test set before this call are written before mu is
+	// released here, and every connection takes mu before it reads them.
+	// Without that the accept loop, started before the test set them,
+	// would hand them to connections with nothing to order the two.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	addr := s.ln.Addr().(*net.TCPAddr)
 
 	return Provider{Host: "127.0.0.1", Port: addr.Port, Username: user, Password: pass, Connections: conns}
@@ -259,19 +270,16 @@ func dotStuff(body []byte) []byte {
 	return append(out, '.', '\r', '\n')
 }
 
+// settings is what a test set on a fakeNNTP as plain fields.
+type settings struct {
+	rtt         time.Duration
+	noPipe      int
+	noPipeAfter int64
+	noEcho      bool
+	errAfter    int
+}
+
 func (s *fakeNNTP) serve(nc net.Conn) {
-	c := nc
-
-	var dc *delayConn
-	if s.rtt > 0 {
-		dc = newDelayConn(nc, s.rtt/2)
-		c = dc
-	}
-
-	defer func() { _ = c.Close() }()
-
-	tp := textproto.NewConn(c)
-
 	s.mu.Lock()
 	s.accepted++
 	full := s.maxConns > 0 && s.active >= s.maxConns
@@ -280,7 +288,20 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 		s.peak = max(s.peak, s.active)
 		s.conns[nc] = struct{}{}
 	}
+	set := settings{rtt: s.rtt, noPipe: s.noPipe, noPipeAfter: s.noPipeAfter, noEcho: s.noEcho, errAfter: s.errAfter}
 	s.mu.Unlock()
+
+	c := nc
+
+	var dc *delayConn
+	if set.rtt > 0 {
+		dc = newDelayConn(nc, set.rtt/2)
+		c = dc
+	}
+
+	defer func() { _ = c.Close() }()
+
+	tp := textproto.NewConn(c)
 
 	if full {
 		_ = tp.PrintfLine("502 Too many connections")
@@ -323,7 +344,7 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 			s.ahead = max(s.ahead, ahead)
 			s.mu.Unlock()
 
-			if s.noPipe == pipeClose && s.bodies.Load() >= s.noPipeAfter {
+			if set.noPipe == pipeClose && s.bodies.Load() >= set.noPipeAfter {
 				return
 			}
 		}
@@ -360,14 +381,14 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 
 			commands++
 
-			if s.bodies.Add(1) > s.noPipeAfter && s.noPipe == pipeDiscard {
+			if s.bodies.Add(1) > set.noPipeAfter && set.noPipe == pipeDiscard {
 				discardInput(nc, dc, tp)
 			}
 
 			id := strings.Trim(arg, "<>")
 			body, ok, f := s.lookup(id)
 
-			if s.errAfter > 0 && commands > s.errAfter {
+			if set.errAfter > 0 && commands > set.errAfter {
 				_ = tp.PrintfLine("502 command limit reached")
 				continue
 			}
@@ -403,7 +424,7 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 			if !ok {
 				_ = tp.PrintfLine("430 no such article")
 			} else {
-				if s.noEcho {
+				if set.noEcho {
 					arg = "body follows"
 				}
 

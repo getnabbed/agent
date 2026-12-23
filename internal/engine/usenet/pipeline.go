@@ -389,6 +389,7 @@ func (s *sched) pipeline(pl *pool, i int, c *conn, first *task) (reuse, yield bo
 
 		flight = flight[1:]
 		replies++
+		c.reused = false
 	}
 }
 

@@ -76,7 +76,7 @@ func (pl *pool) check(ctx context.Context) error {
 		case pl.closed:
 			pl.mu.Unlock()
 			return errPoolClosed
-		case pl.health.State == HealthOK && pl.open > 0 && pl.fatalErr == nil:
+		case pl.health.State == HealthOK && pl.open-pl.closing > 0 && pl.fatalErr == nil:
 			pl.mu.Unlock()
 			return nil
 		case pl.open >= pl.limit:
@@ -93,40 +93,60 @@ func (pl *pool) check(ctx context.Context) error {
 		pl.open++
 		pl.mu.Unlock()
 
-		c, err := pl.dial(ctx)
+		// The dial is the pool's, as in dialSlot: a caller that gives up
+		// leaves it to finish.
+		done := make(chan error, 1)
+		go func() { done <- pl.checkDial() }()
 
-		pl.mu.Lock()
-		changed := false
-
-		if err == nil {
-			if pl.fatalErr != nil {
-				pl.log.Info("usenet provider usable again", "was", pl.fatalErr)
-			}
-
-			pl.failures, pl.fatalErr = 0, nil
-			changed = pl.setHealth(Health{State: HealthOK})
-			pl.idle = append(pl.idle, idleConn{c: c, used: time.Now()})
-		} else {
-			pl.open--
-
-			if errors.Is(err, ErrAuth) || errors.Is(err, netguard.ErrBlocked) {
-				pl.fatalErr = err
-			}
-
-			if ctx.Err() == nil {
-				changed = pl.setHealth(Health{State: HealthFailing, Detail: Describe(err)})
-			}
+		select {
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-
-		pl.signal()
-		pl.mu.Unlock()
-
-		if changed {
-			pl.notify()
-		}
-
-		return err
 	}
+}
+
+// checkDial dials for check, for a slot already counted in open, and
+// records the outcome.
+func (pl *pool) checkDial() error {
+	c, err := pl.dial(pl.life)
+
+	pl.mu.Lock()
+	changed := false
+
+	switch {
+	case err != nil:
+		pl.open--
+
+		if errors.Is(err, ErrAuth) || errors.Is(err, netguard.ErrBlocked) {
+			pl.fatalErr = err
+		}
+
+		if pl.life.Err() == nil {
+			changed = pl.setHealth(Health{State: HealthFailing, Detail: Describe(err)})
+		}
+	case pl.closed:
+		pl.discard(c)
+		err = errPoolClosed
+	default:
+		if pl.fatalErr != nil {
+			pl.log.Info("usenet provider usable again", "was", pl.fatalErr)
+		}
+
+		pl.failures, pl.fatalErr = 0, nil
+		changed = pl.setHealth(Health{State: HealthOK})
+		pl.idle = append(pl.idle, idleConn{c: c, used: time.Now()})
+	}
+
+	pl.signal()
+	pl.mu.Unlock()
+
+	if changed {
+		pl.notify()
+	}
+
+	return err
 }
 
 // Describe explains a dial or login failure in words for the user.

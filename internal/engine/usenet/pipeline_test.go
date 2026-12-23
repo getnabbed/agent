@@ -858,6 +858,45 @@ func TestStaleIdleConnectionIsNotHeldAgainstAnything(t *testing.T) {
 	}
 }
 
+// A connection that sat idle does not try requests sent ahead on its first
+// request. If the provider then hung up, that would be put down to the
+// idle time, the provider would not be found out, and the next connection
+// would try again and lose its connection too.
+func TestIdleConnectionAnswersARequestBeforeItProbes(t *testing.T) {
+	s := newFakeNNTP(t, "", "")
+	s.noPipe = pipeClose
+
+	e := pipeEngine(t, 0, piped(s, 1, 8))
+
+	// One article: nothing is sent ahead, pipelining stays untried, and the
+	// connection goes back to the pool.
+	job, files := buildJob(t, s, map[string][]byte{"first.bin": randBytes(1_000)}, 2_000, nil)
+
+	res, err := e.Download(context.Background(), job, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	checkOnce(t, job, res, files)
+
+	job, files = buildJob(t, s, map[string][]byte{"a.bin": randBytes(40_000)}, 2_000, nil)
+
+	res, err = e.Download(context.Background(), job, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	checkOnce(t, job, res, files)
+
+	if depth, _ := e.pool("p0").pipeDepth(nil); depth != 1 {
+		t.Fatalf("got depth %d after the provider hung up on the pair, want 1", depth)
+	}
+
+	if _, accepted := s.stats(); accepted != 2 {
+		t.Fatalf("got %d connections, want 2: the first and the one that replaced it after the pair", accepted)
+	}
+}
+
 // A download that holds every connection gives them up in turn when
 // another download waits, so both make progress.
 func TestPipelineYieldsConnectionToAnotherDownload(t *testing.T) {
