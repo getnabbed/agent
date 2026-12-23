@@ -1,8 +1,11 @@
 package rarmap
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 )
 
 const (
@@ -20,7 +23,9 @@ const (
 // volume is continued there under the same name and size, parts appear
 // in order with no gap, and the stored parts of a file total exactly its
 // unpacked size. A set may hold any number of files and directories.
-// Files and directories must have distinct names.
+// Files and directories must have distinct names, and nothing may lie
+// inside a path that is a file. Names are told apart byte for byte, as
+// the parser returns them: two that differ only in case are two names.
 //
 // A Layout is not safe for concurrent use.
 type Layout struct {
@@ -255,6 +260,10 @@ func (l *Layout) resolve(partial bool) (*Mapping, error) {
 
 // build turns the chains into a mapping.
 func (l *Layout) build(chains []*chain, dirs []string, partial bool) (*Mapping, error) {
+	if err := checkNames(chains, dirs); err != nil {
+		return nil, err
+	}
+
 	m := &Mapping{Version: MappingVersion, Format: l.format, Partial: partial, Dirs: dirs}
 	index := map[string]int{}
 
@@ -404,6 +413,71 @@ func (l *Layout) build(chains []*chain, dirs []string, partial bool) (*Mapping, 
 	}
 
 	return m, nil
+}
+
+// checkNames refuses a set whose entries cannot all exist side by side:
+// a directory entry that appears twice, a file and a directory under one
+// name, and an entry inside a path that is a file. Mapping.Validate
+// refuses the first two as well, but a set that holds them is not a
+// broken mapping, it is a set for the ordinary path.
+//
+// Two files under one name are left to build, which has to tell them
+// from the runs of one file in a partial mapping.
+func checkNames(chains []*chain, dirs []string) error {
+	isDir := make(map[string]bool, len(chains)+len(dirs))
+
+	for _, c := range chains {
+		isDir[c.name] = false
+	}
+
+	for _, name := range dirs {
+		dir, seen := isDir[name]
+
+		switch {
+		case seen && dir:
+			return notEligible("two directories named %q", name)
+		case seen:
+			return notEligible("a file and a directory are both named %q", name)
+		}
+
+		isDir[name] = true
+	}
+
+	// In path order whatever lies inside a path follows it directly, so
+	// looking at each name's successor finds every entry inside a file.
+	names := slices.SortedFunc(maps.Keys(isDir), pathOrder)
+
+	for i := 1; i < len(names); i++ {
+		if outer, inner := names[i-1], names[i]; !isDir[outer] && inside(inner, outer) {
+			return notEligible("%q lies inside %q, which is a file", inner, outer)
+		}
+	}
+
+	return nil
+}
+
+// inside reports whether name is a path below outer.
+func inside(name, outer string) bool {
+	return len(name) > len(outer) && name[len(outer)] == '/' && strings.HasPrefix(name, outer)
+}
+
+// pathOrder orders names byte by byte, but with the separator before
+// every other byte, which puts the names inside a path right after it:
+// "a", "a/b", "a/b/c", "a.b", where plain byte order has "a.b" second.
+func pathOrder(a, b string) int {
+	for i := range min(len(a), len(b)) {
+		switch {
+		case a[i] == b[i]:
+		case a[i] == '/':
+			return -1
+		case b[i] == '/':
+			return 1
+		default:
+			return cmp.Compare(a[i], b[i])
+		}
+	}
+
+	return cmp.Compare(len(a), len(b))
 }
 
 func lastEnd(f *File) int64 {
