@@ -33,25 +33,7 @@ type want struct {
 	Upstream string `json:"upstream,omitempty"`
 }
 
-// upstreamFails tells whether a committed set of this package is one
-// that upstream fails on.
-func upstreamFails(t testing.TB, name string) bool {
-	t.Helper()
-
-	raw, err := os.ReadFile(filepath.Join("testdata", "sets", name, "want.json"))
-	if err != nil {
-		t.Fatalf("read want.json: %v", err)
-	}
-
-	var w want
-	if err := json.Unmarshal(raw, &w); err != nil {
-		t.Fatalf("parse want.json: %v", err)
-	}
-
-	return w.Upstream != ""
-}
-
-func readWant(t *testing.T, dir string) want {
+func readWant(t testing.TB, dir string) want {
 	t.Helper()
 
 	raw, err := os.ReadFile(filepath.Join(dir, "want.json"))
@@ -65,6 +47,18 @@ func readWant(t *testing.T, dir string) want {
 	}
 
 	return w
+}
+
+// differsFromUpstream tells whether damaged copies of a committed set
+// of this package may be read differently by upstream: a set upstream
+// fails on as it is, or one with BLAKE2sp hashes, which upstream does
+// not check.
+func differsFromUpstream(t testing.TB, name string) bool {
+	t.Helper()
+
+	w := readWant(t, filepath.Join("testdata", "sets", name))
+
+	return w.Upstream != "" || strings.Contains(w.Args, "-htb")
 }
 
 // unrarSums extracts the set with unrar, if it is installed, and returns
@@ -276,6 +270,12 @@ var setCases = []setCase{
 	{name: "r5-runs", files: one("runs", 300<<10), args: []string{"-m3", "-md128k"}, fixture: true},
 	{name: "r5-text", files: one("text", 150<<10), args: []string{"-m5"}, fixture: true},
 	{name: "r5-blake2", files: one("mixed", 60<<10), args: []string{"-m3", "-htb"}, fixture: true},
+	// BLAKE2sp over stored data, where nothing else can tell a changed
+	// byte; of a file in several volumes, whose last part holds the hash;
+	// and of an encrypted file, whose hash is stored keyed.
+	{name: "r5-blake2-stored", files: one("text", 6<<10), args: []string{"-m0", "-htb"}, fixture: true},
+	{name: "r5-blake2-volumes", files: one("mixed", 40<<10), args: []string{"-m0", "-htb", "-v20k"}, fixture: true},
+	{name: "r5-blake2-encrypted", files: one("text", 6<<10), args: []string{"-m3", "-htb", "-psecret"}, fixture: true},
 	{name: "r5-encrypted", files: one("mixed", 60<<10), args: []string{"-m3", "-psecret"}, fixture: true},
 	{name: "r5-encrypted-headers", files: one("mixed", 60<<10), args: []string{"-m3", "-hpsecret", "-v20k"}, fixture: true},
 	{name: "r5-tiny", files: one("text", 6<<10), args: []string{"-m3"}, fixture: true},

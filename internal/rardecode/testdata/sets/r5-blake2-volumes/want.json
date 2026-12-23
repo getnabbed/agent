@@ -1,0 +1,7 @@
+{
+  "program": "rar700",
+  "args": "-ma5 -m0 -htb -v20k",
+  "files": {
+    "movie.mkv": "63feffbaf536be2c2e535abcbec4683d4db19a68d968b113616dbe2e8536dfe9"
+  }
+}

@@ -2,8 +2,9 @@
 // github.com/nwaples/rardecode/v2 at v2.4.6 (BSD 2-clause, see LICENSE)
 // with faster decoding of compressed files and with faults in its
 // handling of filters put right. Its exported names are upstream's. An
-// archive upstream reads gives the same bytes here, and the archives
-// upstream refuses that are read here are listed below.
+// archive upstream reads gives the same bytes here, with the one
+// exception below, and the archives upstream refuses that are read here
+// are listed below.
 //
 // The differences from upstream in how packed data is decoded, which
 // change the speed and nothing else:
@@ -37,9 +38,16 @@
 //     not, where filtered data follows a window of data without filters
 //     (decodeReader.queueFilter).
 //
-// Files named fast_*.go and this file are new; the rest is upstream's
-// with the changes above. Two package variables let the tests compare
-// with the upstream module on the same input: fastDecode turns the new
-// loops off, and upstreamFilterPositions places filters as upstream
-// does, faults included.
+// And one archive that upstream reads and this package refuses, as
+// unrar does: a RAR 5 file with a BLAKE2sp hash (rar -htb) whose bytes
+// do not have that hash. Such a file has no CRC32, and upstream passes
+// over the hash, so it checks nothing; here ErrBadFileChecksum is
+// returned at the end of the file (parseFileHashRecord, blake2sp.go).
+//
+// Files named fast_*.go, blake2sp.go and this file are new; the rest is
+// upstream's with the changes above. Three package variables let the
+// tests compare with the upstream module on the same input: fastDecode
+// turns the new loops off, upstreamFilterPositions places filters as
+// upstream does, faults included, and upstreamSkipsHash passes over the
+// BLAKE2sp hash.
 package rardecode

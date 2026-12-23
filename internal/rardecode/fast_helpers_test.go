@@ -27,11 +27,13 @@ import (
 // name, every byte of output and the text of every error.
 //
 // This package places filters differently from upstream where upstream
-// is at fault (upstreamFilterPositions), so it runs twice more, placing
-// them as upstream does. Those two must agree with upstream on any
-// input at all, which is what proves the fast loops. The two that run as
-// the package is shipped must agree with each other on any input, and
-// with upstream on every archive that does not meet upstream's faults.
+// is at fault (upstreamFilterPositions), and checks the BLAKE2sp hash
+// of a file, which upstream passes over (upstreamSkipsHash). So it runs
+// twice more, doing both as upstream does. Those two must agree with
+// upstream on any input at all, which is what proves the fast loops.
+// The two that run as the package is shipped must agree with each other
+// on any input, and with upstream on every archive that does not meet
+// upstream's faults and is not a damaged one with BLAKE2sp hashes.
 
 // archive is what the tests need of either package's reader.
 type archive struct {
@@ -46,7 +48,8 @@ type impl struct {
 	name string
 	// fast is the value of fastDecode while it runs; upstream ignores it.
 	fast bool
-	// asUpstream is the value of upstreamFilterPositions while it runs.
+	// asUpstream is the value of upstreamFilterPositions and of
+	// upstreamSkipsHash while it runs.
 	asUpstream bool
 	open       func(name, pass string) (*archive, error)
 	read       func(data []byte, pass string, maxDict int64) (*archive, error)
@@ -160,14 +163,15 @@ var (
 	}
 	implFast   = forkImpl("fast", true, false)
 	implSlow   = forkImpl("slow", false, false)
-	implFastUp = forkImpl("fast, filters placed as upstream", true, true)
-	implSlowUp = forkImpl("slow, filters placed as upstream", false, true)
+	implFastUp = forkImpl("fast, as upstream", true, true)
+	implSlowUp = forkImpl("slow, as upstream", false, true)
 
 	// upstreamImpls agree on any input.
 	upstreamImpls = []impl{implUpstream, implFastUp, implSlowUp}
 	// ownImpls are the package as shipped; they agree on any input.
 	ownImpls = []impl{implFast, implSlow}
-	// allImpls agree on input that does not meet upstream's faults.
+	// allImpls agree on input that does not meet upstream's faults and
+	// has no BLAKE2sp hash that does not fit.
 	allImpls = []impl{implUpstream, implFastUp, implSlowUp, implFast, implSlow}
 )
 
@@ -322,13 +326,13 @@ func walk(a *archive, mode readMode, limit int64, keep func(name string, data []
 	}
 }
 
-// run decodes with one implementation, with fastDecode and
-// upstreamFilterPositions set as it asks.
+// run decodes with one implementation, with fastDecode,
+// upstreamFilterPositions and upstreamSkipsHash set as it asks.
 func run(im impl, open func() (*archive, error), mode readMode, limit int64, keep func(string, []byte)) trace {
-	old, oldPositions := fastDecode, upstreamFilterPositions
-	fastDecode, upstreamFilterPositions = im.fast, im.asUpstream
+	old, oldPositions, oldHash := fastDecode, upstreamFilterPositions, upstreamSkipsHash
+	fastDecode, upstreamFilterPositions, upstreamSkipsHash = im.fast, im.asUpstream, im.asUpstream
 
-	defer func() { fastDecode, upstreamFilterPositions = old, oldPositions }()
+	defer func() { fastDecode, upstreamFilterPositions, upstreamSkipsHash = old, oldPositions, oldHash }()
 
 	a, err := open()
 	if err != nil {
