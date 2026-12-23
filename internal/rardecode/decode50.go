@@ -300,6 +300,9 @@ func (d *decoder50) fill(dr *decodeReader) error {
 				continue
 			default: // sym == 256:
 				err = d.readFilter(dr)
+				if err == nil && dr.filtersWaiting() {
+					return nil
+				}
 			}
 		} else if err == io.EOF {
 			// reached end of the block

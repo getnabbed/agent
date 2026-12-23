@@ -9,6 +9,11 @@ import (
 const (
 	minWindowSize    = 0x40000
 	maxQueuedFilters = 8192
+
+	// manyQueuedFilters is how many filters may wait before the RAR 5
+	// decoder stops filling the window to let the reader run them
+	// (filtersWaiting).
+	manyQueuedFilters = maxQueuedFilters / 2
 )
 
 var (
@@ -164,6 +169,26 @@ func (d *decodeReader) copyBytes(length, offset int) {
 	// save possible overflow for later fill()
 	d.len = length
 	d.off = offset
+}
+
+// filtersWaiting tells the RAR 5 decoder, which has just queued a
+// filter, to stop filling the window: many filters wait and there are
+// bytes for the reader to work on.
+//
+// Upstream fills the whole window before it runs a filter and gives up
+// with ErrTooManyFilters at maxQueuedFilters. rar sets a filter for
+// every few KiB of data that changes kind often, some 200 for a MiB of
+// tables and sound in pieces of 2 KiB, so a file of 40 MiB of it with a
+// dictionary of 64 MiB has more than that in one window, and unrar
+// reads it. rar 5.00 to 7.00 name a RAR 5 filter at most two blocks of
+// 64 KiB before its data, so once the reader has run the filters whose
+// data is there, few are left. The limit stays for an archive that
+// queues filters and never gives them their data.
+//
+// RAR 3 and 4 archives need no such thing: their window is 4 MiB at
+// most, and the most rar 3.00 to 6.24 queued for one was 836.
+func (d *decodeReader) filtersWaiting() bool {
+	return len(d.fl) >= manyQueuedFilters && d.w > d.r && !upstreamFilterPositions
 }
 
 // queueFilter adds a filterBlock to the end decodeReader's filters.

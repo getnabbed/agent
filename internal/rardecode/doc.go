@@ -39,6 +39,12 @@
 //     checksum fails. Archives by rar 3.00 to 4.11 do this, solid or
 //     not, where filtered data follows a window of data without filters
 //     (decodeReader.queueFilter).
+//   - More than 8192 filters in one window. Upstream fills the window
+//     before it runs any filter and fails with ErrTooManyFilters. A RAR
+//     5 file of data that changes kind every few KiB, 40 MiB of it and
+//     a dictionary as large, does this. The RAR 5 decoder now stops
+//     filling when 4096 wait, and the reader runs them
+//     (decodeReader.filtersWaiting).
 //
 // And one archive that upstream reads and this package refuses, as
 // unrar does: a RAR 5 file with a BLAKE2sp hash (rar -htb) whose bytes
