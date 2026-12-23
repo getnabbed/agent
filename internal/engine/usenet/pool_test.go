@@ -122,7 +122,7 @@ func TestBackupFillsMissingArticles(t *testing.T) {
 		t.Fatalf("got stats %+v, want the primary p0 as the main source and every byte from this run", s)
 	}
 
-	notes := job.Notes.Drain()
+	notes := otherNotes(job.Notes.Drain())
 	if len(notes) != 1 || notes[0].GetCode() != "usenet.provider_fallback" ||
 		notes[0].GetAttrs()["from"] != "p0" || notes[0].GetAttrs()["to"] != "p1" || notes[0].GetAttrs()["articles"] != "2" {
 		t.Fatalf("got notes %v, want one fallback note for 2 articles from p1", notes)
@@ -290,7 +290,12 @@ func TestReplacedProviderFailsRetryableNotMissing(t *testing.T) {
 	e.SetProvider("p0", s.provider("", "", 1)) // closes the pool in route
 
 	d := &download{e: e, route: route}
-	err := d.fetch(context.Background(), workItem{segment: Segment{MessageID: "a.bin-1@test"}})
+
+	ctx, fatal := context.WithCancelCause(context.Background())
+	defer fatal(nil)
+
+	d.fetchAll(ctx, fatal, []workItem{{segment: Segment{MessageID: "a.bin-1@test"}}})
+	err := context.Cause(ctx)
 
 	var f *engine.Failure
 	if !errors.As(err, &f) || !f.Retryable {

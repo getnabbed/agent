@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
+	"time"
 
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
@@ -48,7 +49,7 @@ func (f *fakeNotifier) snapshot() []noticeCall {
 func notifyingEngine(t *testing.T, n Notifier) *Engine {
 	t.Helper()
 
-	e := New(slog.New(slog.DiscardHandler))
+	e := New(slog.New(slog.DiscardHandler), SuiteOptions()...)
 	t.Cleanup(func() { _ = e.Close() })
 	e.SetNotifier(n)
 
@@ -58,6 +59,12 @@ func notifyingEngine(t *testing.T, n Notifier) *Engine {
 func TestCappedConnectionsRaiseANotice(t *testing.T) {
 	s := newFakeNNTP(t, "", "")
 	s.limit(2)
+
+	// A round trip keeps the first connections waiting on the network, as
+	// a real provider does, so the others are tried while work remains.
+	// Without it two connections finish the 40 articles before a third is
+	// dialled.
+	s.rtt = 4 * time.Millisecond
 
 	n := &fakeNotifier{}
 	e := notifyingEngine(t, n)
@@ -88,6 +95,11 @@ func TestCappedConnectionsRaiseANotice(t *testing.T) {
 
 func TestFullPoolResolvesTheCap(t *testing.T) {
 	s := newFakeNNTP(t, "", "")
+
+	// A round trip keeps the first connection waiting on the network, so
+	// the second opens while work remains: one alone finishes the 40
+	// articles in a few milliseconds.
+	s.rtt = 4 * time.Millisecond
 
 	n := &fakeNotifier{}
 	e := notifyingEngine(t, n)
