@@ -439,6 +439,10 @@ func cpuFlags() map[string]bool {
 // system rather than from the detection under test, so a kernel that is
 // never registered, or registered after the choice is made, fails here.
 func TestRepairUsesTheFastestKernel(t *testing.T) {
+	if name := os.Getenv(kernelEnv); name != "" && name != "auto" {
+		t.Skipf("%s=%s chose the kernel", kernelEnv, name)
+	}
+
 	var used []*kernel
 
 	repairKernelHook = func(k *kernel) { used = append(used, k) }
@@ -493,7 +497,7 @@ func TestRepairUsesTheFastestKernel(t *testing.T) {
 		}
 	case "arm64":
 		if has("asimd") {
-			want = "neon"
+			want = "neon-clmul"
 		}
 	}
 
@@ -503,5 +507,20 @@ func TestRepairUsesTheFastestKernel(t *testing.T) {
 
 	if want == "gfni512" && used[0].packed == nil {
 		t.Fatal("got the gfni512 kernel without its packed form")
+	}
+}
+
+// The environment picks any kernel the processor has, and nothing else.
+func TestKernelSelectionByName(t *testing.T) {
+	for _, k := range kernels {
+		if got := selectKernel(k.name); got != k {
+			t.Fatalf("got kernel %q for its own name %q", got.name, k.name)
+		}
+	}
+
+	for _, name := range []string{"", "auto", "no-such-kernel"} {
+		if got := selectKernel(name); got != kernels[0] {
+			t.Fatalf("got kernel %q for %q, want the default %q", got.name, name, kernels[0].name)
+		}
 	}
 }

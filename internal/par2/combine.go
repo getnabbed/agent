@@ -86,11 +86,19 @@ type scratch struct {
 	tab       tables
 	stage     []byte
 	outs, ins [][]byte
+	// sums and consts are a deferred kernel's unreduced sums of a tile and
+	// the constants of the group of inputs it is adding to them.
+	sums   []byte
+	consts []uint16
 }
 
 // tileSize is how many bytes of each row a tile of a grid of rows rows
 // holds for k.
 func tileSize(k *kernel, rows int) int {
+	if d := k.deferred; d != nil {
+		return d.tileSize(rows)
+	}
+
 	p := k.packed
 	if p == nil {
 		return k.stripe
@@ -129,6 +137,10 @@ func (c *combiner) combine(ctx context.Context, dst *grid, src source, coef []ui
 	ni := src.rows()
 	if dst.rows == 0 || dst.width == 0 {
 		return nil
+	}
+
+	if c.k.deferred != nil && ni > 0 {
+		return c.tiles(ctx, dst, func(t int, s *scratch) { c.deferredTile(dst, src, coef, t, s, fresh) })
 	}
 
 	p := c.k.packed
@@ -256,6 +268,112 @@ func (c *combiner) packedTile(dst *grid, src source, coef []uint16, i0, i1, t in
 			}
 
 			mulAddRegion(c.k, out, in, coef[o*ni+i], &s.tab)
+		}
+	}
+}
+
+// minDeferredTile is the least a deferred kernel is given of each buffer at
+// a time, in units: below it, loading a row's constants costs as much as
+// using them.
+const minDeferredTile = 4
+
+// tileSize is how many bytes of each row a tile of a grid of rows rows
+// holds. The unreduced sums of a tile's rows are to stay in the core's
+// share of the second-level cache while a batch of inputs passes, and a
+// staged group of inputs with one row's sums and the row itself in the
+// first.
+func (d *deferredKernel) tileSize(rows int) int {
+	units := min(d.l2/(max(rows, 1)*d.sums), d.l1/(d.group*d.staged+d.sums+d.unit))
+
+	return max(units, minDeferredTile) * d.unit
+}
+
+// deferredTile is combine for tile t with a deferred kernel. The inputs
+// are taken a group at a time: the group's part of the tile is staged,
+// which also brings it into the first-level cache, and added unreduced to
+// the sums of every output. When every input has passed, each output's
+// sums are reduced and added to it, once.
+func (c *combiner) deferredTile(dst *grid, src source, coef []uint16, t int, s *scratch, fresh bool) {
+	d := c.k.deferred
+	g := d.group
+	tile, w := dst.at(t)
+	a := t * dst.tile
+	units := w / d.unit
+	whole := units * d.unit
+	ni := src.rows()
+
+	if fresh {
+		clear(tile)
+	}
+
+	var from []byte
+	if src.grid != nil {
+		from, _ = src.grid.at(t)
+	}
+
+	in := func(i int) []byte {
+		if from != nil {
+			return from[i*w : (i+1)*w]
+		}
+
+		return src.bufs[i][a : a+w]
+	}
+
+	if units > 0 {
+		stride := g * d.staged
+
+		if len(s.stage) < units*stride {
+			s.stage = make([]byte, dst.tile/d.unit*stride)
+		}
+
+		if len(s.sums) < dst.rows*units*d.sums {
+			s.sums = make([]byte, dst.rows*(dst.tile/d.unit)*d.sums)
+		}
+
+		if len(s.consts) < dst.rows*g {
+			s.consts = make([]uint16, dst.rows*g)
+		}
+
+		sums := s.sums[:dst.rows*units*d.sums]
+		clear(sums)
+
+		for g0 := 0; g0 < ni; g0 += g {
+			g1 := min(g0+g, ni)
+
+			for i := g0; i < g1; i++ {
+				d.stage(s.stage[(i-g0)*d.staged:], stride, in(i)[:whole])
+			}
+
+			// As for a packed kernel: the next group's part of the tile
+			// is too short a run for the processor to see coming.
+			for i := g1; from == nil && i < min(g1+g, ni); i++ {
+				d.prefetch(src.bufs[i][a : a+whole])
+			}
+
+			// Where the last group is short, the stage still holds an
+			// earlier group's units, and their constants are zeros.
+			for o := range dst.rows {
+				row := s.consts[o*g : o*g+g]
+				clear(row[copy(row, coef[o*ni+g0:o*ni+g1]):])
+			}
+
+			d.mulAdd(sums, dst.rows, s.stage, units, s.consts)
+		}
+
+		for o := range dst.rows {
+			d.reduce(tile[o*w:o*w+whole], sums[o*units*d.sums:(o+1)*units*d.sums])
+		}
+	}
+
+	if whole == w {
+		return
+	}
+
+	for o := range dst.rows {
+		out := tile[o*w+whole : o*w+w]
+
+		for i := range ni {
+			mulAddRegion(c.k, out, in(i)[whole:], coef[o*ni+i], &s.tab)
 		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"math/bits"
+	"os"
 )
 
 // Region multiplication: dst ^= c*src over buffers of 16-bit little-endian
@@ -45,6 +46,39 @@ type kernel struct {
 	// packed, when not nil, is a faster way to combine many buffers, which
 	// combine uses in place of mulAdd.
 	packed *packedKernel
+	// deferred, when not nil, is another faster way to combine many
+	// buffers. A kernel has at most one of the two.
+	deferred *deferredKernel
+}
+
+// deferredKernel multiplies several inputs into one output at a time and
+// leaves the reduction for later: products are summed unreduced, three
+// times the size of the words they come from, and one reduction at the end
+// of a batch of inputs serves them all. Buffers keep their words as they
+// are in a file. What is left of a buffer after its last whole unit is
+// left to the kernel's mulAdd.
+type deferredKernel struct {
+	// group is how many inputs mulAdd takes.
+	group int
+	// unit is how many bytes of a buffer the kernel works on at a time,
+	// staged the bytes of a unit staged for mulAdd and sums the bytes of
+	// its unreduced sums.
+	unit, staged, sums int
+	// l1 and l2 are the bytes of first and second-level cache a goroutine
+	// may count on, from which the tile is sized.
+	l1, l2 int
+	// stage writes the units of src to dst as mulAdd reads them, stride
+	// bytes apart.
+	stage func(dst []byte, stride int, src []byte)
+	// mulAdd adds group inputs, each times a constant, to each of rows
+	// rows of sums, a row after another, each of units units. The inputs
+	// lie interleaved a unit at a time in stage, and consts holds group
+	// constants for each row.
+	mulAdd func(sums []byte, rows int, stage []byte, units int, consts []uint16)
+	// reduce adds the reduced sums to dst, a whole number of units.
+	reduce func(dst, sums []byte)
+	// prefetch asks for b to be brought into the cache.
+	prefetch func(b []byte)
 }
 
 // blockSize is the unit of the packed layout: the low bytes of 64 words
@@ -221,9 +255,28 @@ var portableKernel = &kernel{name: "portable", prepare: prepareWide, mulAdd: mul
 // one is always last.
 var kernels = append(archKernels(), portableKernel)
 
+// kernelEnv names the kernel repair uses: unset or "auto" for the fastest
+// the processor has by this package's reckoning, or a name from the list
+// bench/armcheck prints, "portable" among them. It is for a machine on
+// which the reckoning is wrong; every kernel gives the same bytes.
+const kernelEnv = "NABBED_PAR2"
+
+// selectKernel returns the kernel a value of kernelEnv names. A name the
+// processor cannot run, or nobody knows, gets the default: the variable
+// must not change what repair writes, only how fast.
+func selectKernel(name string) *kernel {
+	for _, k := range kernels {
+		if k.name == name {
+			return k
+		}
+	}
+
+	return kernels[0]
+}
+
 // active is the kernel repair uses. Tests replace it to run every kernel
 // through the same code.
-var active = kernels[0]
+var active = selectKernel(os.Getenv(kernelEnv))
 
 // mulAddRegion adds c*src to dst with k. The words are 16-bit little
 // endian; dst and src are the same even length (a trailing odd byte is left

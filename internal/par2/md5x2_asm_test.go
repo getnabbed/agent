@@ -84,3 +84,26 @@ func TestMD5Block2MatchesGenericFromAnyState(t *testing.T) {
 		}
 	}
 }
+
+// One stream alone, from an arbitrary state and at every alignment,
+// matches the reference block function. On arm64 this is its own routine.
+func TestMD5Block1MatchesGenericFromAnyState(t *testing.T) {
+	rng := rand.New(rand.NewPCG(19, 20))
+
+	for range 2000 {
+		n := 1 + rng.IntN(5)
+		data := make([]byte, 64*n+16)
+		fill(rng, data)
+		data = data[rng.IntN(16):][:64*n]
+
+		s := [4]uint32{rng.Uint32(), rng.Uint32(), rng.Uint32(), rng.Uint32()}
+		want := s
+
+		md5BlockGeneric(&want, data)
+		md5Block1(&s, data)
+
+		if s != want {
+			t.Fatalf("got state %x, want %x", s, want)
+		}
+	}
+}

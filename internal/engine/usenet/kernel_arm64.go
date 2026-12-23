@@ -30,26 +30,45 @@ var yencKept = func() (t [256]uint8) { //nolint:unused // read by kernel_arm64.s
 //go:noescape
 func yencBlocksNEON(dst, src *byte, blocks int) (done, nDst, nCR int)
 
-func decodeNEON(dst, src []byte, pos int) (nSrc, nDst, nCR int) {
-	for {
-		blocks := min((len(src)-pos-nSrc)/16, neonMaxBlocks)
-		if blocks == 0 {
-			break
+// yencFlatNEON does what yencBlocksNEON does, the same way for every
+// block: it has no branch that depends on what a block holds, short of
+// stopping. It is the kernel for cores that pay dearly for a branch
+// guessed wrong and have few vector pipelines, a Cortex-A72 among them.
+//
+//go:noescape
+func yencFlatNEON(dst, src *byte, blocks int) (done, nDst, nCR int)
+
+// neonDecoder returns the kernel's decode function over one of the two
+// block functions.
+func neonDecoder(blocksNEON func(dst, src *byte, blocks int) (done, nDst, nCR int)) func(dst, src []byte, pos int) (nSrc, nDst, nCR int) {
+	return func(dst, src []byte, pos int) (nSrc, nDst, nCR int) {
+		for {
+			blocks := min((len(src)-pos-nSrc)/16, neonMaxBlocks)
+			if blocks == 0 {
+				break
+			}
+
+			done, d, cr := blocksNEON(&dst[nDst], &src[pos+nSrc], blocks)
+			nSrc, nDst, nCR = nSrc+done*16, nDst+d, nCR+cr
+
+			if done < blocks {
+				break
+			}
 		}
 
-		done, d, cr := yencBlocksNEON(&dst[nDst], &src[pos+nSrc], blocks)
-		nSrc, nDst, nCR = nSrc+done*16, nDst+d, nCR+cr
-
-		if done < blocks {
-			break
-		}
+		return nSrc, nDst, nCR
 	}
-
-	return nSrc, nDst, nCR
 }
 
+// Both NEON kernels run on every ARMv8-A processor. The flat one is first
+// on the strength of an estimate for the Cortex-A72 and not of a
+// measurement: NABBED_YENC=neon-branch selects the other, and
+// bench/armcheck times the two.
 func init() {
 	if cpu.ARM64.HasASIMD {
-		kernels = append([]*kernel{{name: "neon", decode: decodeNEON, minLen: 16, skip: 16}}, kernels...)
+		kernels = append([]*kernel{
+			{name: "neon", decode: neonDecoder(yencFlatNEON), minLen: 16, skip: 16},
+			{name: "neon-branch", decode: neonDecoder(yencBlocksNEON), minLen: 16, skip: 16},
+		}, kernels...)
 	}
 }

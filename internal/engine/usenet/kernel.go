@@ -96,8 +96,26 @@ func swarSub42(w uint64) uint64 {
 	return ((w | swarHighs) - swarOnes*42) ^ (^w & swarHighs)
 }
 
-// decodeSWAR is the portable kernel: eight bytes at a time while none of
-// them is '=', CR or LF, and the plain cases of those three inline.
+// swarSpecialNarrow is swarSpecial on four bytes.
+func swarSpecialNarrow(w uint32) uint32 {
+	const ones, highs = swarOnes & 0xffffffff, swarHighs & 0xffffffff
+
+	a := w ^ ones*'='
+	b := w ^ ones*'\n'
+	c := w ^ ones*'\r'
+
+	return ((a-ones)&^a | (b-ones)&^b | (c-ones)&^c) & highs
+}
+
+// swarSub42Narrow is swarSub42 on four bytes.
+func swarSub42Narrow(w uint32) uint32 {
+	const ones, highs = swarOnes & 0xffffffff, swarHighs & 0xffffffff
+
+	return ((w | highs) - ones*42) ^ (^w & highs)
+}
+
+// decodeSWAR is the portable kernel: a machine word at a time while none
+// of its bytes is '=', CR or LF, and the plain cases of those three inline.
 func decodeSWAR(dst, src []byte, pos int) (nSrc, nDst, nCR int) {
 	i, j, n := pos, 0, len(src)
 	if n-i < 8 {
@@ -142,18 +160,38 @@ func decodeSWAR(dst, src []byte, pos int) (nSrc, nDst, nCR int) {
 			lineStart = false
 		}
 
-		for n-i >= 8 {
-			w := binary.LittleEndian.Uint64(src[i:])
-			binary.LittleEndian.PutUint64(dst[j:], swarSub42(w))
+		// Words of the machine's size: on a 32-bit processor a 64-bit word
+		// is two registers and every operation on it two instructions or
+		// more, with too few registers to hold them. Both loops stop at
+		// the first '=', CR or LF, or with fewer than eight bytes left.
+		if bits.UintSize == 64 {
+			for n-i >= 8 {
+				w := binary.LittleEndian.Uint64(src[i:])
+				binary.LittleEndian.PutUint64(dst[j:], swarSub42(w))
 
-			if m := swarSpecial(w); m != 0 {
-				k := bits.TrailingZeros64(m) >> 3
-				i, j = i+k, j+k
+				if m := swarSpecial(w); m != 0 {
+					k := bits.TrailingZeros64(m) >> 3
+					i, j = i+k, j+k
 
-				break
+					break
+				}
+
+				i, j = i+8, j+8
 			}
+		} else {
+			for n-i >= 8 {
+				w := word32(src, i)
+				putWord32(dst, j, swarSub42Narrow(w))
 
-			i, j = i+8, j+8
+				if m := swarSpecialNarrow(w); m != 0 {
+					k := bits.TrailingZeros32(m) >> 3
+					i, j = i+k, j+k
+
+					break
+				}
+
+				i, j = i+4, j+4
+			}
 		}
 
 		// src[i] is '=', CR or LF, unless the input ran out.

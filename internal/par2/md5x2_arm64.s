@@ -173,3 +173,105 @@ loop:
 	STPW (R12, R13), (1*8)(R2)
 
 	RET
+
+// func md5Block1Lane(s *[4]uint32, p *byte, n int)
+//
+// One stream alone: lane A of md5Block2 without lane B. A core with two
+// integer pipelines, a Cortex-A72 for one, has nothing to spare for a
+// second lane whose result nobody reads.
+TEXT ·md5Block1Lane(SB), NOSPLIT, $0-24
+	MOVD s+0(FP), R0
+	MOVD p+8(FP), R1
+	MOVD n+16(FP), R19
+
+	LDPW (0*8)(R0), (R4, R5)
+	LDPW (1*8)(R0), (R6, R7)
+
+one:
+	MOVW R4, R20
+	MOVW R5, R21
+	MOVW R6, R22
+	MOVW R7, R23
+
+
+	F1(R4, R5, R6, R7, R8, R9, R1,  0,  7, 0xd76aa478)
+	F1(R7, R4, R5, R6, R8, R9, R1,  1, 12, 0xe8c7b756)
+	F1(R6, R7, R4, R5, R8, R9, R1,  2, 17, 0x242070db)
+	F1(R5, R6, R7, R4, R8, R9, R1,  3, 22, 0xc1bdceee)
+	F1(R4, R5, R6, R7, R8, R9, R1,  4,  7, 0xf57c0faf)
+	F1(R7, R4, R5, R6, R8, R9, R1,  5, 12, 0x4787c62a)
+	F1(R6, R7, R4, R5, R8, R9, R1,  6, 17, 0xa8304613)
+	F1(R5, R6, R7, R4, R8, R9, R1,  7, 22, 0xfd469501)
+	F1(R4, R5, R6, R7, R8, R9, R1,  8,  7, 0x698098d8)
+	F1(R7, R4, R5, R6, R8, R9, R1,  9, 12, 0x8b44f7af)
+	F1(R6, R7, R4, R5, R8, R9, R1, 10, 17, 0xffff5bb1)
+	F1(R5, R6, R7, R4, R8, R9, R1, 11, 22, 0x895cd7be)
+	F1(R4, R5, R6, R7, R8, R9, R1, 12,  7, 0x6b901122)
+	F1(R7, R4, R5, R6, R8, R9, R1, 13, 12, 0xfd987193)
+	F1(R6, R7, R4, R5, R8, R9, R1, 14, 17, 0xa679438e)
+	F1(R5, R6, R7, R4, R8, R9, R1, 15, 22, 0x49b40821)
+
+	F2(R4, R5, R6, R7, R8, R9, R1,  1,  5, 0xf61e2562)
+	F2(R7, R4, R5, R6, R8, R9, R1,  6,  9, 0xc040b340)
+	F2(R6, R7, R4, R5, R8, R9, R1, 11, 14, 0x265e5a51)
+	F2(R5, R6, R7, R4, R8, R9, R1,  0, 20, 0xe9b6c7aa)
+	F2(R4, R5, R6, R7, R8, R9, R1,  5,  5, 0xd62f105d)
+	F2(R7, R4, R5, R6, R8, R9, R1, 10,  9, 0x02441453)
+	F2(R6, R7, R4, R5, R8, R9, R1, 15, 14, 0xd8a1e681)
+	F2(R5, R6, R7, R4, R8, R9, R1,  4, 20, 0xe7d3fbc8)
+	F2(R4, R5, R6, R7, R8, R9, R1,  9,  5, 0x21e1cde6)
+	F2(R7, R4, R5, R6, R8, R9, R1, 14,  9, 0xc33707d6)
+	F2(R6, R7, R4, R5, R8, R9, R1,  3, 14, 0xf4d50d87)
+	F2(R5, R6, R7, R4, R8, R9, R1,  8, 20, 0x455a14ed)
+	F2(R4, R5, R6, R7, R8, R9, R1, 13,  5, 0xa9e3e905)
+	F2(R7, R4, R5, R6, R8, R9, R1,  2,  9, 0xfcefa3f8)
+	F2(R6, R7, R4, R5, R8, R9, R1,  7, 14, 0x676f02d9)
+	F2(R5, R6, R7, R4, R8, R9, R1, 12, 20, 0x8d2a4c8a)
+
+	F3(R4, R5, R6, R7, R8, R9, R1,  5,  4, 0xfffa3942)
+	F3(R7, R4, R5, R6, R8, R9, R1,  8, 11, 0x8771f681)
+	F3(R6, R7, R4, R5, R8, R9, R1, 11, 16, 0x6d9d6122)
+	F3(R5, R6, R7, R4, R8, R9, R1, 14, 23, 0xfde5380c)
+	F3(R4, R5, R6, R7, R8, R9, R1,  1,  4, 0xa4beea44)
+	F3(R7, R4, R5, R6, R8, R9, R1,  4, 11, 0x4bdecfa9)
+	F3(R6, R7, R4, R5, R8, R9, R1,  7, 16, 0xf6bb4b60)
+	F3(R5, R6, R7, R4, R8, R9, R1, 10, 23, 0xbebfbc70)
+	F3(R4, R5, R6, R7, R8, R9, R1, 13,  4, 0x289b7ec6)
+	F3(R7, R4, R5, R6, R8, R9, R1,  0, 11, 0xeaa127fa)
+	F3(R6, R7, R4, R5, R8, R9, R1,  3, 16, 0xd4ef3085)
+	F3(R5, R6, R7, R4, R8, R9, R1,  6, 23, 0x04881d05)
+	F3(R4, R5, R6, R7, R8, R9, R1,  9,  4, 0xd9d4d039)
+	F3(R7, R4, R5, R6, R8, R9, R1, 12, 11, 0xe6db99e5)
+	F3(R6, R7, R4, R5, R8, R9, R1, 15, 16, 0x1fa27cf8)
+	F3(R5, R6, R7, R4, R8, R9, R1,  2, 23, 0xc4ac5665)
+
+	F4(R4, R5, R6, R7, R8, R9, R1,  0,  6, 0xf4292244)
+	F4(R7, R4, R5, R6, R8, R9, R1,  7, 10, 0x432aff97)
+	F4(R6, R7, R4, R5, R8, R9, R1, 14, 15, 0xab9423a7)
+	F4(R5, R6, R7, R4, R8, R9, R1,  5, 21, 0xfc93a039)
+	F4(R4, R5, R6, R7, R8, R9, R1, 12,  6, 0x655b59c3)
+	F4(R7, R4, R5, R6, R8, R9, R1,  3, 10, 0x8f0ccc92)
+	F4(R6, R7, R4, R5, R8, R9, R1, 10, 15, 0xffeff47d)
+	F4(R5, R6, R7, R4, R8, R9, R1,  1, 21, 0x85845dd1)
+	F4(R4, R5, R6, R7, R8, R9, R1,  8,  6, 0x6fa87e4f)
+	F4(R7, R4, R5, R6, R8, R9, R1, 15, 10, 0xfe2ce6e0)
+	F4(R6, R7, R4, R5, R8, R9, R1,  6, 15, 0xa3014314)
+	F4(R5, R6, R7, R4, R8, R9, R1, 13, 21, 0x4e0811a1)
+	F4(R4, R5, R6, R7, R8, R9, R1,  4,  6, 0xf7537e82)
+	F4(R7, R4, R5, R6, R8, R9, R1, 11, 10, 0xbd3af235)
+	F4(R6, R7, R4, R5, R8, R9, R1,  2, 15, 0x2ad7d2bb)
+	F4(R5, R6, R7, R4, R8, R9, R1,  9, 21, 0xeb86d391)
+
+	ADDW R20, R4
+	ADDW R21, R5
+	ADDW R22, R6
+	ADDW R23, R7
+
+	ADD  $64, R1
+	SUBS $1, R19
+	BNE  one
+
+	STPW (R4, R5), (0*8)(R0)
+	STPW (R6, R7), (1*8)(R0)
+
+	RET

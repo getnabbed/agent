@@ -1,3 +1,5 @@
+//go:build amd64 || arm64
+
 package par2
 
 import (
@@ -9,7 +11,7 @@ import (
 // different alignments, each match the reference block function.
 func TestMD5Block16MatchesGenericFromAnyState(t *testing.T) {
 	if !md5Wide {
-		t.Skip("this processor has no AVX-512")
+		t.Skip("this processor has no wide MD5 kernel")
 	}
 
 	rng := rand.New(rand.NewPCG(31, 32))

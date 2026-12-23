@@ -109,17 +109,6 @@ func (m *md5Stream) sum() (out [16]byte) {
 	return out
 }
 
-// md5Block1 hashes whole blocks of one stream, on the two-lane routine with
-// the other lane hashing the same blocks into a state nobody reads:
-// crypto/md5 cannot continue from a state.
-func md5Block1(s *[4]uint32, p []byte) {
-	var idle [4]uint32
-
-	if n := len(p) / 64; n > 0 {
-		md5Block2(s, &p[0], &idle, &p[0], n)
-	}
-}
-
 // write appends p to m alone.
 func (m *md5Stream) write(p []byte) {
 	var none md5Stream
