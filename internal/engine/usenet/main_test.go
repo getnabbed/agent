@@ -8,6 +8,7 @@ import (
 	"github.com/getnabbed/agent/internal/fast"
 	"github.com/getnabbed/agent/internal/fast/fasttest"
 	"github.com/getnabbed/agent/internal/par2"
+	"github.com/getnabbed/agent/internal/testsize"
 )
 
 // The suite runs with the fast paths NABBED_USENET_FAST names: none by
@@ -21,6 +22,8 @@ func TestMain(m *testing.M) {
 
 	// Readers the tests make outside an engine decode as an engine's do.
 	baseKernel, _ = chooseKernel(on.Has(fast.YEnc), os.Getenv(yencEnv), slog.Default())
+
+	pipeArticle = testsize.Pick(pipeArticle, pipeArticle/8)
 
 	os.Exit(m.Run())
 }
