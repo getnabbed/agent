@@ -15,6 +15,10 @@ import (
 // A context that ends between two calls leaves indexes that were never
 // reached. forEach has to say so: its callers take a nil error to mean
 // every index was done.
+//
+// Every call from the third on ends the context before it returns, so no
+// worker takes another index after one of those calls: the count stops at
+// two plus one call a worker, however the workers are scheduled.
 func TestForEachReportsAContextEndedBetweenCalls(t *testing.T) {
 	for _, workers := range []int{1, 4} {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -22,7 +26,7 @@ func TestForEachReportsAContextEndedBetweenCalls(t *testing.T) {
 		var calls atomic.Int64
 
 		err := forEach(ctx, 100, workers, func(context.Context, int) error {
-			if calls.Add(1) == 3 {
+			if calls.Add(1) >= 3 {
 				cancel()
 			}
 
@@ -33,6 +37,10 @@ func TestForEachReportsAContextEndedBetweenCalls(t *testing.T) {
 
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("%d workers: got %v after %d of 100 calls, want context.Canceled", workers, err, calls.Load())
+		}
+
+		if got := calls.Load(); got > int64(workers)+2 {
+			t.Fatalf("%d workers: got %d calls, want at most %d", workers, got, workers+2)
 		}
 	}
 }
