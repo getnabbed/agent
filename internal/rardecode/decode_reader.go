@@ -3,6 +3,7 @@ package rardecode
 import (
 	"errors"
 	"io"
+	"math"
 )
 
 const (
@@ -64,6 +65,11 @@ type decodeReader struct {
 	w    int    // index in win for writes (end)
 	off  int    // offset for copyBytes overflow
 	len  int    // length of copyBytes overflow
+
+	// taken is how much of the first queued filter's block bufBytes has
+	// moved out of the window while it fills the window for the rest.
+	// The read index is that far past the start of the block then.
+	taken int
 }
 
 func (d *decodeReader) init(f archiveFile, ver int, size int, reset, arcSolid bool, unPackedSize int64) error {
@@ -72,6 +78,7 @@ func (d *decodeReader) init(f archiveFile, ver int, size int, reset, arcSolid bo
 	d.err = nil
 	d.solid = arcSolid
 	d.len = 0
+	d.taken = 0
 	if reset {
 		d.fl = nil
 	}
@@ -160,10 +167,78 @@ func (d *decodeReader) copyBytes(length, offset int) {
 }
 
 // queueFilter adds a filterBlock to the end decodeReader's filters.
+//
+// A filter's offset says how far past the write index its block starts.
+// The list keeps the first filter's offset from the read index and every
+// other filter's from the start of the filter before it. Upstream v2.4.6
+// gets two things wrong here, and both make it fail on archives that
+// rar wrote and unrar reads (upstreamFilterPositions has the details);
+// the tests keep its way of counting to compare against it.
 func (d *decodeReader) queueFilter(f *filterBlock) error {
 	if len(d.fl) >= maxQueuedFilters {
 		return ErrTooManyFilters
 	}
+	if upstreamFilterPositions {
+		return d.queueFilterUpstream(f)
+	}
+	// offset & length must be < window size
+	f.offset %= d.size
+	if f.offset < 0 {
+		f.offset += d.size
+	}
+	f.length %= d.size
+	if f.length < 0 {
+		f.length += d.size
+	}
+	// make offset relative to the start of the first filter's block if
+	// part of that block has left the window, to the read index if not
+	// (from write index)
+	off := int64(f.offset) + int64(d.w-d.r) + int64(d.taken)
+	// make offset relative to previous filter in list
+	for _, fb := range d.fl {
+		if off < int64(fb.offset) {
+			// filter block must not start before previous filter
+			return ErrInvalidFilter
+		}
+		off -= int64(fb.offset)
+	}
+	if off > math.MaxInt {
+		// only where int has 32 bits, and the window is near 2GB
+		return ErrInvalidFilter
+	}
+	f.offset = int(off)
+	d.fl = append(d.fl, f)
+	return nil
+}
+
+// upstreamFilterPositions makes queueFilter count as upstream v2.4.6
+// does. It differs in two ways, and each is a fault that shows on
+// archives made by rar:
+//
+//   - Upstream takes the read index to be where the first queued filter's
+//     offset counts from. That is not so while bufBytes collects that
+//     filter's block and has to fill the window for the rest of it, which
+//     happens when the block lies across the end of the window: the read
+//     index is then inside the block. A filter queued during that fill
+//     gets an offset too small by the part of the block already taken,
+//     and is refused as invalid when its turn comes if the offset went
+//     below zero, or else run over the wrong bytes. Blocks lie across
+//     the end of the window in solid archives, where a file starts
+//     anywhere in the window and rar cuts filter blocks at multiples of
+//     64 KiB of the file.
+//   - Upstream reduces the offset modulo the window size after it has
+//     made it relative to the read index or the filter before. The
+//     distance from there can be more than a window: the unread data may
+//     be most of a window, and the block may start most of a window past
+//     the write index. The filter then runs a whole window early. rar
+//     3.93 announces a filter for the start of the next window from a
+//     few hundred bytes before the end of this one.
+//
+// Only tests set it.
+var upstreamFilterPositions = false
+
+// queueFilterUpstream is queueFilter as upstream v2.4.6 has it.
+func (d *decodeReader) queueFilterUpstream(f *filterBlock) error {
 	// make offset relative to read index (from write index)
 	f.offset += d.w - d.r
 	// make offset relative to previous filter in list
@@ -227,7 +302,11 @@ func (d *decodeReader) bufBytes(n int) ([]byte, error) {
 		if ns == n {
 			break
 		}
-		if err := d.fill(); err != nil {
+		// filters queued by this fill count from the start of the block
+		d.taken = ns
+		err := d.fill()
+		d.taken = 0
+		if err != nil {
 			return nil, err
 		}
 	}

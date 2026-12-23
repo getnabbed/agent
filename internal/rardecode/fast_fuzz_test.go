@@ -6,11 +6,14 @@ import (
 )
 
 // FuzzDecode gives the same bytes to upstream and to this package, fast
-// loops on and off, as an archive. All three must list the same entries,
-// write the same bytes and fail with the same errors, and none may
-// panic. The dictionary is capped at 4 MiB and the output at 1 MiB, so a
-// hostile input costs little time or memory, and the cap itself is
-// tried: an archive asking for more must be refused by all three.
+// loops on and off, as an archive. With filters placed as upstream
+// places them, all three must list the same entries, write the same
+// bytes and fail with the same errors. As shipped, where the package
+// places filters without upstream's faults, fast loops on and off must
+// do the same as each other. None may panic. The dictionary is capped at
+// 4 MiB and the output at 1 MiB, so a hostile input costs little time
+// or memory, and the cap itself is tried: an archive asking for more
+// must be refused by all.
 func FuzzDecode(f *testing.F) {
 	for name, data := range singles(f) {
 		if len(data) > 16<<10 || strings.Contains(name, "encrypted") {
@@ -43,6 +46,9 @@ func FuzzDecode(f *testing.F) {
 			mode = byRead
 		}
 
-		sameBytes(t, data, "", 4<<20, 1<<20, mode)
+		open := func(im impl) (*archive, error) { return im.read(data, "", 4<<20) }
+
+		same(t, upstreamImpls, open, 1<<20, mode)
+		same(t, ownImpls, open, 1<<20, mode)
 	})
 }
