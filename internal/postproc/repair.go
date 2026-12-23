@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/getnabbed/agent/internal/engine"
+	"github.com/getnabbed/agent/internal/fast"
 	"github.com/getnabbed/agent/internal/par2"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
@@ -30,9 +31,18 @@ type repair struct {
 	volumes []string // volumes already in the work directory
 	log     *slog.Logger
 	fetched int // recovery volumes fetched for this repair
+	// open, if set, opens the files repair reads and rebuilds.
+	open func(name string, flag int, perm os.FileMode) (par2.RepairFile, error)
 }
 
 func (r *repair) run(ctx context.Context) error {
+	// An extraction started while the download ran has read volumes that
+	// are about to change, and may still hold one open.
+	if run := r.a.takeEarly(r.job.Dir); run != nil {
+		r.job.Paths.GaveUp(fast.EarlyExtract.String(), "the release needs repair; it is extracted afterwards")
+		run.drop(r.job.Dir, r.log)
+	}
+
 	damaged, missing := 0, 0
 	for _, f := range r.rep.Files {
 		switch f.Status {
@@ -75,6 +85,7 @@ func (r *repair) run(ctx context.Context) error {
 		Target:   func(f *par2.File) string { return r.targets[f] },
 		Memory:   r.a.RepairMemory,
 		Progress: r.a.repairProgress,
+		Open:     r.open,
 	})
 	if err != nil {
 		return classifyRepair(ctx, err)
@@ -212,6 +223,11 @@ func (r *repair) candidates(tried map[string]bool) []volume {
 
 	for _, name := range r.res.Deferred {
 		n, ok := par2.VolumeBlocks(name)
+		if !ok {
+			// A volume known by its content: the download estimated it.
+			n, ok = r.res.DeferredBlocks[name]
+		}
+
 		if !ok || tried[name] || have[name] >= n {
 			continue
 		}

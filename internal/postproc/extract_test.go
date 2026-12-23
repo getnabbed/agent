@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/getnabbed/agent/internal/engine"
+	"github.com/getnabbed/agent/internal/fast/fasttest"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
 
@@ -433,7 +434,7 @@ func TestZipKeepsEntriesInsideAndApart(t *testing.T) {
 func TestDecompressionBombFailsForGood(t *testing.T) {
 	j, res := workDir(t, map[string][]byte{"rel.zip": zipOf(t, zipEntry{name: "zeros", data: make([]byte, 8<<20)})})
 
-	_, err := (&Assembler{Log: quiet, Slack: 1 << 20}).Assemble(t.Context(), j, res)
+	_, err := (&Assembler{Fast: fasttest.Set(), Log: quiet, Slack: 1 << 20}).Assemble(t.Context(), j, res)
 	wantExtractFailure(t, err, "exceeds the limit")
 
 	if exists(j, "extracted/zeros") {
@@ -451,7 +452,7 @@ func TestFailedExtractionLeavesNoOutput(t *testing.T) {
 		"rel.zip": zipOf(t, zipEntry{name: "a.srt", data: make([]byte, 4096)}, zipEntry{name: "zeros", data: make([]byte, 8<<20)}),
 	})
 
-	_, err := (&Assembler{Log: quiet, Slack: 1 << 20}).Assemble(t.Context(), j, res)
+	_, err := (&Assembler{Fast: fasttest.Set(), Log: quiet, Slack: 1 << 20}).Assemble(t.Context(), j, res)
 	wantExtractFailure(t, err, "exceeds the limit")
 
 	if exists(j, "extracted") || exists(j, "data/movie.mkv") {
@@ -467,7 +468,7 @@ func TestTooManyEntriesFailsForGood(t *testing.T) {
 	j, res := workDir(t, map[string][]byte{"rel.zip": zipOf(t,
 		zipEntry{name: "1", data: nil}, zipEntry{name: "2", data: nil}, zipEntry{name: "3", data: nil})})
 
-	_, err := (&Assembler{Log: quiet, MaxEntries: 2}).Assemble(t.Context(), j, res)
+	_, err := (&Assembler{Fast: fasttest.Set(), Log: quiet, MaxEntries: 2}).Assemble(t.Context(), j, res)
 	wantExtractFailure(t, err, "too many entries")
 }
 
@@ -481,12 +482,12 @@ func TestRAREntriesThatAreSkippedStillCount(t *testing.T) {
 	)
 	j, res := workDir(t, map[string][]byte{"rel.rar": vols[0]})
 
-	_, err := (&Assembler{Log: quiet, MaxEntries: 2}).Assemble(t.Context(), j, res)
+	_, err := (&Assembler{Fast: fasttest.Set(), Log: quiet, MaxEntries: 2}).Assemble(t.Context(), j, res)
 	wantExtractFailure(t, err, "too many entries")
 }
 
 func TestExtractionsAreBoundedAcrossJobs(t *testing.T) {
-	a := &Assembler{Extractions: 1}
+	a := &Assembler{Fast: fasttest.Set(), Extractions: 1}
 
 	release, err := a.extractSlot(t.Context(), quiet)
 	if err != nil {
