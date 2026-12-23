@@ -188,7 +188,7 @@ func TestVerifyWithHasherMatchesVerifyWithout(t *testing.T) {
 		t.Run(sc.name, func(t *testing.T) {
 			for _, sliceSize := range []int64{64, 1000, 4096} {
 				rng := rand.New(rand.NewPCG(uint64(n), uint64(sliceSize)))
-				s := newSynthetic(rng, sliceSize, 6, 40000, exponentRange(0, 2))
+				s := newSynthetic(rng, sliceSize, 6, 40000, nil)
 				set := s.write(t, t.TempDir())
 
 				dir := t.TempDir()

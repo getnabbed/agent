@@ -16,6 +16,8 @@ import (
 	"slices"
 	"testing"
 	"testing/iotest"
+
+	"github.com/getnabbed/agent/internal/testsize"
 )
 
 // synthetic is a recovery set built in the test: random files and the PAR2
@@ -242,6 +244,24 @@ func (s synthetic) intact(t *testing.T, dir string) {
 // smaller shapes, and without the detector the large ones run too.
 const heavyWork = 100 << 20
 
+// tooHeavy says whether a shape with so many bytes of multiplication is
+// left out: over heavyWork under the race detector, and over a fifth of
+// it when coverage is counted there as well (testsize), where the scalar
+// and portable kernels, which are Go, pay for every word a second time.
+// What the larger shapes do, several passes under a memory limit, slices
+// of whole blocks and not, more files than handles, the smaller ones do
+// too.
+func tooHeavy(work int) bool {
+	switch {
+	case testsize.Reduced():
+		return work > heavyWork/5
+	case raceBuild:
+		return work > heavyWork
+	}
+
+	return false
+}
+
 func exponentRange(first, n int) []uint32 {
 	out := make([]uint32, n)
 	for i := range out {
@@ -287,8 +307,18 @@ func TestRepairSyntheticSets(t *testing.T) {
 		{sliceSize: 2180, files: 30, size: 80000, recovery: 510, lose: 500, memory: 2 << 20, workers: 2, pairedHashes: true}, // batches of one
 	}
 
+	// Most of a set lost costs by the square of what is lost, not by its
+	// bytes. Under the race detector with coverage (testsize) the set is
+	// half the files with slices a fifth of the size, and loses 150 of
+	// its 240 slices, not 290 of 480.
+	for i := range shapes {
+		if sh := &shapes[i]; testsize.Reduced() && sh.lose == 290 {
+			sh.sliceSize, sh.size, sh.files, sh.recovery, sh.lose = sh.sliceSize/5, sh.size/5, 6, 160, 150
+		}
+	}
+
 	for n, sh := range shapes {
-		if raceBuild && sh.lose*sh.files*sh.size > heavyWork {
+		if tooHeavy(sh.lose * sh.files * sh.size) {
 			continue
 		}
 
@@ -441,6 +471,74 @@ func TestHashFileMatchesReference(t *testing.T) {
 	}
 }
 
+// Once a slice of a file has been found damaged, the file's own MD5 is no
+// longer wanted, and hashFile hashes the whole slices it reads after that
+// on their own: two side by side, and one alone where their number is
+// odd. It names the same damaged slices as the reference loop whichever
+// way a slice went, in the last slice too, full or short.
+//
+// TestHashFileMatchesReference reaches this only when one of its random
+// files is longer than a block, is damaged in its first block and again
+// later, which a run of few rounds may not have.
+func TestHashFileHashesWholeSlicesAfterDamage(t *testing.T) {
+	// 16 slices are read at a time, so the damage in slice 0 is known
+	// from the second read on.
+	const sliceSize = hashBlock / 16
+
+	rng := rand.New(rand.NewPCG(23, 24))
+	content := make([]byte, 19*sliceSize)
+	fill(rng, content)
+
+	for _, paired := range []bool{true, false} {
+		old := md5Paired
+		md5Paired = paired
+
+		// Two, then three, slices in the second read, the last of them
+		// full and short.
+		for _, size := range []int64{18 * sliceSize, 19 * sliceSize, 18*sliceSize + 100, 17*sliceSize + 1} {
+			data := content[:size]
+			block := make([]byte, sliceSize)
+
+			var want []Slice
+
+			for off := int64(0); off < size; off += sliceSize {
+				clear(block)
+				copy(block, data[off:])
+				want = append(want, Slice{MD5: md5.Sum(block)}) //nolint:gosec // see import
+			}
+
+			last := len(want) - 1
+
+			for _, damaged := range [][]int{{0}, {0, 16}, {0, 17}, {0, last}, {0, 16, 17, last}} {
+				// The last slice may be one of the others.
+				damaged = slices.Compact(slices.Sorted(slices.Values(damaged)))
+
+				onDisk := bytes.Clone(data)
+				for _, i := range damaged {
+					onDisk[min(int64(i)*sliceSize+7, size-1)] ^= 0x40
+				}
+
+				wantBad, wantWhole, wantOK := referenceCheck(bytes.NewReader(onDisk), size, sliceSize, want)
+				if !slices.Equal(wantBad, damaged) {
+					t.Fatalf("size %d, damage in %v: the reference names %v", size, damaged, wantBad)
+				}
+
+				bad, whole, ok, err := hashFile(context.Background(), bytes.NewReader(onDisk), size, sliceSize, want)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if !slices.Equal(bad, wantBad) || ok != wantOK || whole != wantWhole {
+					t.Fatalf("paired=%v, size %d, damage in %v: got bad %v, whole %x (%v); want %v, %x (%v)",
+						paired, size, damaged, bad, whole, ok, wantBad, wantWhole, wantOK)
+				}
+			}
+		}
+
+		md5Paired = old
+	}
+}
+
 func TestHashFileReportsReadErrors(t *testing.T) {
 	boom := errors.New("boom")
 
@@ -504,7 +602,7 @@ func TestRepairAgainstPar2cmdline(t *testing.T) {
 	}
 
 	for n, sh := range shapes {
-		if raceBuild && sh.lose*sh.files*sh.size > heavyWork {
+		if tooHeavy(sh.lose * sh.files * sh.size) {
 			continue
 		}
 

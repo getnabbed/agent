@@ -33,6 +33,10 @@ const (
 	faultGarbage
 	// faultNotFound replies 430 although the article exists.
 	faultNotFound
+	// faultSkip takes the command and never answers it: the next reply the
+	// client reads is the one to the command behind it, as from a provider
+	// that dropped a request sent ahead.
+	faultSkip
 )
 
 // Ways a fake server fails to handle pipelined commands.
@@ -96,8 +100,14 @@ type fakeNNTP struct {
 	// ahead is the most commands seen waiting behind the one being
 	// answered: a lower bound on the client's pipeline depth, less one.
 	ahead int
+	// held names an article whose BODY command stays unanswered until so
+	// many commands wait behind it: see hold.
+	held map[string]int
 	// stalled is closed to release connections held by faultStall.
 	stalled chan struct{}
+	// stalling gets a value for each request that faultStall holds, when
+	// the request arrives.
+	stalling chan struct{}
 }
 
 // wireBody caches an article in the form sent on the wire.
@@ -119,7 +129,7 @@ func newFakeNNTP(t testing.TB, user, pass string) *fakeNNTP {
 		articles: map[string][]byte{}, wire: map[string]wireBody{},
 		faults: map[string][]fault{}, requests: map[string]int{}, served: map[string]int{},
 		conns:   map[net.Conn]struct{}{},
-		stalled: make(chan struct{}),
+		stalled: make(chan struct{}), stalling: make(chan struct{}, 64),
 	}
 
 	t.Cleanup(func() {
@@ -215,6 +225,31 @@ func (s *fakeNNTP) maxAhead() int {
 	defer s.mu.Unlock()
 
 	return s.ahead
+}
+
+// hold makes the server answer the next request for article id only once
+// n more commands wait behind it, and starts the count of maxAhead afresh.
+// The client has no reply to wait for in the meantime, so the commands
+// arrive if and only if it sent them ahead: what maxAhead then says does
+// not depend on when the server happened to read. A client that sends
+// fewer never gets its reply and gives the connection up.
+func (s *fakeNNTP) hold(id string, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.held, s.ahead = map[string]int{id: n}, 0
+}
+
+// takeHold returns how many commands the request for article id is to
+// wait for. A request is held once.
+func (s *fakeNNTP) takeHold(id string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	n := s.held[id]
+	delete(s.held, id)
+
+	return n
 }
 
 // lookup records a BODY command for id and returns the article in wire
@@ -338,6 +373,12 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 			return
 		}
 
+		verb, arg, _ := strings.Cut(line, " ")
+
+		if strings.EqualFold(verb, "BODY") {
+			awaitAhead(tp, s.takeHold(strings.Trim(arg, "<>")))
+		}
+
 		// Commands already received behind this one were pipelined.
 		if ahead := bytes.Count(peekBuffered(tp), []byte("\n")); ahead > 0 {
 			s.mu.Lock()
@@ -348,8 +389,6 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 				return
 			}
 		}
-
-		verb, arg, _ := strings.Cut(line, " ")
 
 		switch strings.ToUpper(verb) {
 		case "AUTHINFO":
@@ -409,7 +448,13 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 				_ = nc.Close()
 				return
 			case faultStall:
+				select {
+				case s.stalling <- struct{}{}:
+				default:
+				}
+
 				<-s.stalled
+
 				return
 			case faultError:
 				_ = tp.PrintfLine("400 try again later")
@@ -419,6 +464,8 @@ func (s *fakeNNTP) serve(nc net.Conn) {
 				continue
 			case faultNotFound:
 				ok = false
+			case faultSkip:
+				continue
 			}
 
 			if !ok {
@@ -456,6 +503,16 @@ func peekBuffered(tp *textproto.Conn) []byte {
 	b, _ := tp.R.Peek(tp.R.Buffered())
 
 	return b
+}
+
+// awaitAhead blocks until n commands wait behind the one just read, or the
+// client ends the connection.
+func awaitAhead(tp *textproto.Conn, n int) {
+	for bytes.Count(peekBuffered(tp), []byte("\n")) < n {
+		if _, err := tp.R.Peek(tp.R.Buffered() + 1); err != nil {
+			return
+		}
+	}
 }
 
 // discardInput throws away everything the client has sent so far.
