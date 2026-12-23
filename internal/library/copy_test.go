@@ -403,8 +403,7 @@ func fakeClone(in *os.File, d *folder, name string) error {
 // nothing more is written, and it gets the library's permissions and goes
 // through the same sync and rename.
 func TestCloneUnderANewNameIsTheCopy(t *testing.T) {
-	p, media, _ := ladderSetup(t)
-	src, data := randomFile(t, filepath.Dir(media), 100_000)
+	p, media, src, data := cloneSetup(t, 100_000)
 
 	synced := 0
 
@@ -437,14 +436,15 @@ func TestCloneUnderANewNameIsTheCopy(t *testing.T) {
 		}
 	}
 
-	if left := partials(t, media); len(left) != 0 {
-		t.Fatalf("got partial copies left: %v", left)
-	}
+	wantNoPartials(t, media, src)
 
 	// The name is taken now, and a clone never replaces it.
 	if _, err := p.copyIntoBy(context.Background(), d, "ep.mkv", Placement{Src: src, Root: media, Rel: "ep.mkv"}); !errors.Is(err, ErrExists) {
 		t.Fatalf("got %v cloning onto a taken name, want ErrExists", err)
 	}
+
+	wantNoPartials(t, media, src)
+	wantFile(t, dst, data)
 }
 
 // A clone that fails, for any reason, is followed by an ordinary copy.
@@ -471,40 +471,84 @@ func TestFailedCloneFallsBackToACopy(t *testing.T) {
 // If a link stands where the clone was just made, it is not followed and
 // its target keeps its bytes and its mode. The file is copied instead.
 func TestCloneSwappedForALinkIsNotFollowed(t *testing.T) {
+	p, media, src, data := cloneSetup(t, 100_000)
+
+	// A link that stays inside the folder, which os.Root would follow, and
+	// one that leads out of it.
+	for _, target := range []string{"other.mkv", filepath.Join(media, "other.mkv")} {
+		victim := target
+		if !filepath.IsAbs(victim) {
+			victim = filepath.Join(filepath.Dir(src), target)
+		}
+
+		if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		setHooks(t, func() {
+			hooks.cloneNew = func(_ *os.File, d *folder, name string) error {
+				return os.Symlink(target, filepath.Join(d.root.Name(), name))
+			}
+		})
+
+		d := openTestFolder(t, media)
+
+		by, err := p.copyIntoBy(context.Background(), d, "ep.mkv", Placement{Src: src, Root: media, Rel: "ep.mkv"})
+		if err != nil || by == rungClone {
+			t.Fatalf("got %q, %v; want a copy", by, err)
+		}
+
+		dst := filepath.Join(media, "ep.mkv")
+		wantFile(t, dst, data)
+		wantFile(t, victim, []byte("keep"))
+		wantNoPartials(t, media, src)
+
+		if fi, _ := os.Stat(victim); fi.Mode().Perm() != 0o600 {
+			t.Fatalf("got mode %v for the link's target, want 0600", fi.Mode().Perm())
+		}
+
+		if fi, err := os.Lstat(dst); err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("got %v, %v at the final name, want a regular file", fi, err)
+		}
+
+		if err := os.Remove(dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// cloneSetup is ladderSetup with a download of size bytes in a folder that
+// is this user's alone, so that a clone of it is made beside it. It skips
+// the test where none ever is.
+func cloneSetup(t *testing.T, size int) (p *Policy, media, src string, data []byte) {
+	t.Helper()
+
 	if runtime.GOOS == "windows" {
-		t.Skip("symlinks need privileges on Windows")
+		t.Skip("Windows makes no clone: it cannot tell that the download's folder is this user's alone")
 	}
 
-	p, media, _ := ladderSetup(t)
-	src, data := randomFile(t, filepath.Dir(media), 100_000)
+	p, media, video := ladderSetup(t)
+	work := filepath.Dir(video)
 
-	victim := filepath.Join(media, "other.mkv")
-	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+	// Whatever the umask made of it.
+	if err := os.Chmod(work, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	setHooks(t, func() {
-		hooks.cloneNew = func(_ *os.File, d *folder, name string) error {
-			return os.Symlink("other.mkv", filepath.Join(d.root.Name(), name))
+	src, data = randomFile(t, work, size)
+
+	return p, media, src, data
+}
+
+// wantNoPartials fails if a partial copy is left in the library folder
+// media or beside the download src.
+func wantNoPartials(t *testing.T, media, src string) {
+	t.Helper()
+
+	for _, dir := range []string{media, filepath.Dir(src)} {
+		if left := partials(t, dir); len(left) != 0 {
+			t.Fatalf("got partial copies left in %s: %v", dir, left)
 		}
-	})
-
-	d := openTestFolder(t, media)
-
-	by, err := p.copyIntoBy(context.Background(), d, "ep.mkv", Placement{Src: src, Root: media, Rel: "ep.mkv"})
-	if err != nil || by == rungClone {
-		t.Fatalf("got %q, %v; want a copy", by, err)
-	}
-
-	wantFile(t, filepath.Join(media, "ep.mkv"), data)
-	wantFile(t, victim, []byte("keep"))
-
-	if fi, _ := os.Stat(victim); fi.Mode().Perm() != 0o600 {
-		t.Fatalf("got mode %v for the link's target, want 0600", fi.Mode().Perm())
-	}
-
-	if fi, err := os.Lstat(filepath.Join(media, "ep.mkv")); err != nil || !fi.Mode().IsRegular() {
-		t.Fatalf("got %v, %v at the final name, want a regular file", fi, err)
 	}
 }
 

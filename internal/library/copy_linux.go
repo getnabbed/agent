@@ -49,9 +49,9 @@ var sys = struct {
 	copyFileRangeOK: sync.OnceValue(func() bool { return kernelAtLeast(kernelRelease(), 5, 3) }),
 }
 
-// cloneNew is not available on Linux, where a clone is made into a file
-// that already exists (see cloneRung).
-func cloneNew(*os.File, *folder, string) error { return errors.ErrUnsupported }
+// cloneNew is nil on Linux, where a clone is made into a file that already
+// exists (see cloneRung) and never under a new name.
+var cloneNew func(in *os.File, d *folder, name string) error
 
 // touch is for clones made by cloneNew.
 func touch(*os.File) {}

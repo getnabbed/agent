@@ -59,8 +59,7 @@ func wantNothingPlaced(t *testing.T, media, src string, data []byte) {
 // A clone is one call. An import cancelled while it runs gets no file: the
 // clone is removed and the download kept, though the call succeeded.
 func TestCancelledDuringACloneLeavesNothing(t *testing.T) {
-	p, media, _ := ladderSetup(t)
-	src, data := randomFile(t, filepath.Dir(media), 100_000)
+	p, media, src, data := cloneSetup(t, 100_000)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
