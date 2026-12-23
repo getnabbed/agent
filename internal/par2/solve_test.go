@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+
+	"github.com/getnabbed/agent/internal/testsize"
 )
 
 // solveReference is the elimination the package started with, on words
@@ -80,12 +82,37 @@ func solveReference(ctx context.Context, g *field, cols []int, rows []RecoverySl
 func TestSolveMatchesReference(t *testing.T) {
 	g := gf()
 
+	// What the reference makes of the large matrix of the first round,
+	// which is the same for every kernel: the reference is slow.
+	type solved struct {
+		inv  [][]uint16
+		rows []RecoverySlice
+		err  error
+	}
+
+	var large *solved
+
 	eachKernel(t, func(t *testing.T, k *kernel) {
 		rng := rand.New(rand.NewPCG(51, 52))
 
 		for round := range rounds(40) {
 			n := 1 + rng.IntN(40)
-			if round%10 == 9 && !raceBuild {
+			workers := 1 + round%4
+
+			// solve uses its workers only for a matrix of some 256
+			// columns or more. Every tenth round has 300. Under the race
+			// detector the rounds are few and do not get that far, so
+			// there the first has 260 and four workers: goroutines
+			// sharing a matrix are what the race detector is there to
+			// see. With coverage counted as well (testsize) that is for
+			// two kernels, the first, in assembly, and the portable one,
+			// whose every access the race detector sees.
+			raceLarge := raceBuild && round == 0 && (!testsize.Reduced() || k == kernels[0] || k == portableKernel)
+
+			switch {
+			case raceLarge:
+				n, workers = 260, 4
+			case round%10 == 9 && !raceBuild:
 				n = 300
 			}
 
@@ -103,8 +130,23 @@ func TestSolveMatchesReference(t *testing.T) {
 				}
 			}
 
-			wantInv, wantRows, wantErr := solveReference(context.Background(), g, cols, rows)
-			gotInv, gotRows, gotErr := solve(context.Background(), g, k, 1+round%4, cols, rows)
+			var (
+				wantInv  [][]uint16
+				wantRows []RecoverySlice
+				wantErr  error
+			)
+
+			switch {
+			case raceLarge && large != nil:
+				wantInv, wantRows, wantErr = large.inv, large.rows, large.err
+			case raceLarge:
+				wantInv, wantRows, wantErr = solveReference(context.Background(), g, cols, rows)
+				large = &solved{wantInv, wantRows, wantErr}
+			default:
+				wantInv, wantRows, wantErr = solveReference(context.Background(), g, cols, rows)
+			}
+
+			gotInv, gotRows, gotErr := solve(context.Background(), g, k, workers, cols, rows)
 
 			if (wantErr == nil) != (gotErr == nil) || errors.Is(wantErr, ErrSingular) != errors.Is(gotErr, ErrSingular) {
 				t.Fatalf("round %d: got %v, want %v", round, gotErr, wantErr)

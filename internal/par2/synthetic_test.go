@@ -308,11 +308,14 @@ func TestRepairSyntheticSets(t *testing.T) {
 	}
 
 	// Most of a set lost costs by the square of what is lost, not by its
-	// bytes: under the race detector with coverage (testsize) the set is
-	// a quarter of the size, most of it still lost.
+	// bytes. Under the race detector with coverage (testsize) it loses as
+	// many slices of as many, and the slices are a fifth of the size: the
+	// reference encoder, which makes every recovery slice from every
+	// input slice, and the repair have a fifth of the bytes to multiply,
+	// and the equations to solve are the same.
 	for i := range shapes {
 		if sh := &shapes[i]; testsize.Reduced() && sh.lose == 290 {
-			sh.files, sh.size, sh.recovery, sh.lose = 6, 2000, 80, 75
+			sh.sliceSize, sh.size = sh.sliceSize/5, sh.size/5
 		}
 	}
 
@@ -463,6 +466,74 @@ func TestHashFileMatchesReference(t *testing.T) {
 			if !slices.Equal(bad, wantBad) || ok != wantOK || whole != wantWhole {
 				t.Fatalf("paired=%v round %d (size %d, slices of %d, %d on disk): got bad %v, whole %x (%v); want %v, %x (%v)",
 					paired, round, size, sliceSize, len(onDisk), bad, whole, ok, wantBad, wantWhole, wantOK)
+			}
+		}
+
+		md5Paired = old
+	}
+}
+
+// Once a slice of a file has been found damaged, the file's own MD5 is no
+// longer wanted, and hashFile hashes the whole slices it reads after that
+// on their own: two side by side, and one alone where their number is
+// odd. It names the same damaged slices as the reference loop whichever
+// way a slice went, in the last slice too, full or short.
+//
+// TestHashFileMatchesReference reaches this only when one of its random
+// files is longer than a block, is damaged in its first block and again
+// later, which a run of few rounds may not have.
+func TestHashFileHashesWholeSlicesAfterDamage(t *testing.T) {
+	// 16 slices are read at a time, so the damage in slice 0 is known
+	// from the second read on.
+	const sliceSize = hashBlock / 16
+
+	rng := rand.New(rand.NewPCG(23, 24))
+	content := make([]byte, 19*sliceSize)
+	fill(rng, content)
+
+	for _, paired := range []bool{true, false} {
+		old := md5Paired
+		md5Paired = paired
+
+		// Two, then three, slices in the second read, the last of them
+		// full and short.
+		for _, size := range []int64{18 * sliceSize, 19 * sliceSize, 18*sliceSize + 100, 17*sliceSize + 1} {
+			data := content[:size]
+			block := make([]byte, sliceSize)
+
+			var want []Slice
+
+			for off := int64(0); off < size; off += sliceSize {
+				clear(block)
+				copy(block, data[off:])
+				want = append(want, Slice{MD5: md5.Sum(block)}) //nolint:gosec // see import
+			}
+
+			last := len(want) - 1
+
+			for _, damaged := range [][]int{{0}, {0, 16}, {0, 17}, {0, last}, {0, 16, 17, last}} {
+				// The last slice may be one of the others.
+				damaged = slices.Compact(slices.Sorted(slices.Values(damaged)))
+
+				onDisk := bytes.Clone(data)
+				for _, i := range damaged {
+					onDisk[min(int64(i)*sliceSize+7, size-1)] ^= 0x40
+				}
+
+				wantBad, wantWhole, wantOK := referenceCheck(bytes.NewReader(onDisk), size, sliceSize, want)
+				if !slices.Equal(wantBad, damaged) {
+					t.Fatalf("size %d, damage in %v: the reference names %v", size, damaged, wantBad)
+				}
+
+				bad, whole, ok, err := hashFile(context.Background(), bytes.NewReader(onDisk), size, sliceSize, want)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if !slices.Equal(bad, wantBad) || ok != wantOK || whole != wantWhole {
+					t.Fatalf("paired=%v, size %d, damage in %v: got bad %v, whole %x (%v); want %v, %x (%v)",
+						paired, size, damaged, bad, whole, ok, wantBad, wantWhole, wantOK)
+				}
 			}
 		}
 
