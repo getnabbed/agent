@@ -309,8 +309,6 @@ func TestBenchShape(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	acc, out, comb, data = nil, nil, nil, nil
-
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"slices"
 	"sync"
@@ -244,7 +245,9 @@ func (j *repairJob) plan(recovery []RecoverySlice, memory int64) error {
 
 	j.inv, j.rows = inv, chosen
 
-	j.sizeBuffers(k, memory-matrix)
+	// The accumulators are one run of memory, which on a 32-bit platform
+	// cannot be as large as a caller may allow.
+	j.sizeBuffers(k, min(memory-matrix, math.MaxInt/2))
 
 	return nil
 }
@@ -255,13 +258,22 @@ func (j *repairJob) plan(recovery []RecoverySlice, memory int64) error {
 // batch.
 //
 // The accumulators are fetched from memory and written back once per batch,
-// so a batch is as large as fits, up to a few times k, beyond which the
+// so a batch is as large as fits, up to twice k, beyond which the
 // inputs' own traffic is what is left. Whole slices in one pass if they fit,
 // with smaller batches if need be; otherwise the fewest passes that leave
 // room for a batch of minBatch, down to the minimum chunk.
 func (j *repairJob) sizeBuffers(k int, avail int64) {
-	// What a batch costs per slice, beside two buffers.
-	table := int64(tableSize(j.kernel, 1, k))
+	// What the kernel's table costs for each input slice of a batch. It
+	// grows a group of inputs at a time, so one group is set aside for a
+	// batch whose last group is short.
+	group := int64(1)
+	if p := j.kernel.packed; p != nil {
+		group = int64(p.group)
+	}
+
+	step := int64(tableSize(j.kernel, 1, k))
+	avail -= step
+	table := step / group
 	want := int64(min(max(2*k, minBatch), maxBatch))
 
 	if fit := (avail - int64(k)*j.size) / (2*j.size + table); fit >= 1 {

@@ -247,7 +247,7 @@ func (c *combiner) packedTile(dst *grid, src source, coef []uint16, i0, i1, t in
 		out := tile[o*w+whole : o*w+w]
 
 		for i := i0; i < i1; i++ {
-			in := from
+			var in []byte
 
 			if from != nil {
 				in = from[i*w+whole : i*w+w]
