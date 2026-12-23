@@ -554,7 +554,7 @@ run_release() {
 			sync
 			sleep "$PAUSE"
 			"$BIN/benchpi" sample -before "$name $program round $round" >>"$SAMPLES"
-			"$BIN/benchrun" -release "$RELEASES/$name" -program "$program" -conns "$CONNS" \
+			"$BIN/benchrun" -release "$RELEASES/$name" -program "$program" -conns "$CONNS" -fast all \
 				-host "$HOST" -port "$PORT" -user "$USERNAME" -pass "$PASSWORD" \
 				-rivals-dir "$REPO/bench/rivals" -work "$DIR/runs" -label "$LABEL" -json "$RUNS" 2>"$DIR/last-run.log" |
 				sed -n "s/ run 1:/ round $round:/; / round $round:/p; / stages:/p; / error:/p; / expected /p" | sed 's/^/   /' || true

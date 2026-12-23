@@ -173,7 +173,7 @@ for round in $(seq 1 "$ROUNDS"); do
 			sync
 			rm -f "$WORK/one.jsonl" "$WORK/limit.json"
 			"${limit[@]}" -- env ${extra[@]+"${extra[@]}"} "$BIN/benchrun" -release "$RELEASES/$name" -program "$program" \
-				-conns "$CONNS" -port "$PORT" -agent-bin "$AGENT_BIN" -rivals-dir "$REPO/bench/rivals" \
+				-conns "$CONNS" -fast all -port "$PORT" -agent-bin "$AGENT_BIN" -rivals-dir "$REPO/bench/rivals" \
 				-work "$WORK/runs" -label "${PREFIX%-}-$program" -json "$WORK/one.jsonl" 2>"$WORK/last-run.log" | sed "s/^/round $round: /" || true
 
 			[ -s "$WORK/one.jsonl" ] || {

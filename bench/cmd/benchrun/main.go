@@ -53,6 +53,8 @@ type config struct {
 	agentLog   string
 	cpuProfile string
 	procs      int
+	// fast is the agent's fast paths, as benchagent -fast takes them.
+	fast string
 
 	rivalsDir string
 	pipeline  int
@@ -65,7 +67,14 @@ type result struct {
 	Label   string `json:"label,omitempty"`
 	Run     int    `json:"run"`
 	Conns   int    `json:"conns"`
-	TLS     bool   `json:"tls,omitempty"`
+	// Fast is the agent's fast paths that were on, and YEncKernel,
+	// PAR2Kernel and MD5Lanes what it decoded, repaired and hashed with:
+	// what benchagent reported, so a result says what it measured.
+	Fast       string `json:"fast,omitempty"`
+	YEncKernel string `json:"yenc_kernel,omitempty"`
+	PAR2Kernel string `json:"par2_kernel,omitempty"`
+	MD5Lanes   int    `json:"md5_lanes,omitempty"`
+	TLS        bool   `json:"tls,omitempty"`
 	// RTT is set when benchrun started the server itself with -serve.
 	RTT string `json:"rtt,omitempty"`
 	// WallSeconds is the time from the NZB being handed over to the
@@ -125,6 +134,7 @@ func run() int {
 	flag.StringVar(&c.agentLog, "agent-log", "warn", "agent log level: debug, info, warn or error")
 	flag.StringVar(&c.cpuProfile, "cpuprofile", "", "agent only: write a CPU profile of the run here (run number appended when -runs > 1)")
 	flag.IntVar(&c.procs, "procs", 0, "agent only: GOMAXPROCS; 0 keeps the default")
+	flag.StringVar(&c.fast, "fast", "all", "agent only: fast paths that are on, as the agent's usenet.fast takes them: all, none or names separated by commas")
 	flag.StringVar(&c.rivalsDir, "rivals-dir", os.Getenv("BENCH_RIVALS_DIR"), "directory holding run_sabnzbd.sh and run_nzbget.sh (env BENCH_RIVALS_DIR)")
 	flag.IntVar(&c.pipeline, "pipeline", 1, "raw only: commands sent before replies are read")
 	flag.Parse()
@@ -382,6 +392,10 @@ func printResult(r *result) {
 		}
 
 		fmt.Println()
+	}
+
+	if r.Program == "agent" {
+		fmt.Printf("  fast paths: %s  yenc %s  par2 %s  md5 lanes %d\n", r.Fast, r.YEncKernel, r.PAR2Kernel, r.MD5Lanes)
 	}
 
 	if r.Program != "agent" {

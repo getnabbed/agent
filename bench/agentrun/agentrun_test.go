@@ -10,12 +10,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/getnabbed/agent/bench/agentrun"
 	"github.com/getnabbed/agent/bench/gen"
 	"github.com/getnabbed/agent/bench/nntpd"
+	"github.com/getnabbed/agent/internal/fast"
 )
 
 // TestPipelineOnGeneratedReleases generates a small release of each kind
@@ -141,61 +143,74 @@ func pipelineOnGeneratedReleases(t *testing.T, tools string) {
 
 	go func() { _ = srv.Serve(ln) }()
 
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			m := manifests[c.name]
-			work := t.TempDir()
-			lib := filepath.Join(work, "library")
+	// Every release, with none of the agent's fast paths on and with all
+	// of them: the imported file is the same bytes both ways.
+	for _, on := range []fast.Set{fast.None, fast.All} {
+		for _, c := range cases {
+			t.Run(c.name+"/fast="+on.String(), func(t *testing.T) {
+				m := manifests[c.name]
+				work := t.TempDir()
+				lib := filepath.Join(work, "library")
 
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
 
-			rep, err := agentrun.Run(ctx, agentrun.Options{
-				NZB: m.Posted.NZB, Title: c.name,
-				Providers: "nntp://bench:bench@" + ln.Addr().String() + "?connections=8",
-				WorkDir:   filepath.Join(work, "agent"), LibraryDir: lib,
-			})
-			if err != nil {
-				t.Fatalf("run: %v (report %+v)", err, rep)
-			}
-
-			if rep.State != "DONE" || len(rep.Files) != 1 {
-				t.Fatalf("got state %s and %d imported files, want DONE and 1", rep.State, len(rep.Files))
-			}
-
-			if int(rep.MissingArticles) != m.Posted.Dropped {
-				t.Fatalf("got %d missing articles, want %d", rep.MissingArticles, m.Posted.Dropped)
-			}
-
-			raw, err := os.ReadFile(filepath.Join(lib, filepath.FromSlash(rep.Files[0].Path)))
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			sum := sha256.Sum256(raw)
-			if got, want := hex.EncodeToString(sum[:]), m.Expected[c.name+".mkv"]; got != want {
-				t.Fatalf("imported file has SHA-256 %s, want %s", got, want)
-			}
-
-			var names []string
-
-			total := 0.0
-
-			for _, s := range rep.Stages {
-				names = append(names, s.Name)
-				total += s.Seconds
-			}
-
-			for _, want := range c.stages {
-				if !slices.Contains(names, want) {
-					t.Fatalf("got stages %v, want %s among them", names, want)
+				rep, err := agentrun.Run(ctx, agentrun.Options{
+					NZB: m.Posted.NZB, Title: c.name,
+					Providers: "nntp://bench:bench@" + ln.Addr().String() + "?connections=8",
+					WorkDir:   filepath.Join(work, "agent"), LibraryDir: lib,
+					Fast: on,
+				})
+				if err != nil {
+					t.Fatalf("run: %v (report %+v)", err, rep)
 				}
-			}
 
-			if diff := total - rep.Seconds; diff > 0.01 || diff < -0.01 {
-				t.Fatalf("stages add up to %.3fs, the run took %.3fs", total, rep.Seconds)
-			}
-		})
+				if rep.Fast != on.String() || rep.YEncKernel == "" || rep.PAR2Kernel == "" || rep.MD5Lanes < 1 {
+					t.Fatalf("got a report of fast paths %q, yenc %q, par2 %q and %d md5 lanes; want %q and what ran", rep.Fast, rep.YEncKernel, rep.PAR2Kernel, rep.MD5Lanes, on)
+				}
+
+				if on == fast.None && (rep.PAR2Kernel != "scalar" || rep.MD5Lanes != 1 || slices.ContainsFunc(rep.Notes, func(n string) bool { return strings.Contains(strings.ToLower(n), "fast path") })) {
+					t.Fatalf("got par2 on %q with %d md5 lanes and notes %q with no fast path on; want the scalar path and no word of fast paths", rep.PAR2Kernel, rep.MD5Lanes, rep.Notes)
+				}
+
+				if rep.State != "DONE" || len(rep.Files) != 1 {
+					t.Fatalf("got state %s and %d imported files, want DONE and 1", rep.State, len(rep.Files))
+				}
+
+				if int(rep.MissingArticles) != m.Posted.Dropped {
+					t.Fatalf("got %d missing articles, want %d", rep.MissingArticles, m.Posted.Dropped)
+				}
+
+				raw, err := os.ReadFile(filepath.Join(lib, filepath.FromSlash(rep.Files[0].Path)))
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				sum := sha256.Sum256(raw)
+				if got, want := hex.EncodeToString(sum[:]), m.Expected[c.name+".mkv"]; got != want {
+					t.Fatalf("imported file has SHA-256 %s, want %s", got, want)
+				}
+
+				var names []string
+
+				total := 0.0
+
+				for _, s := range rep.Stages {
+					names = append(names, s.Name)
+					total += s.Seconds
+				}
+
+				for _, want := range c.stages {
+					if !slices.Contains(names, want) {
+						t.Fatalf("got stages %v, want %s among them", names, want)
+					}
+				}
+
+				if diff := total - rep.Seconds; diff > 0.01 || diff < -0.01 {
+					t.Fatalf("stages add up to %.3fs, the run took %.3fs", total, rep.Seconds)
+				}
+			})
+		}
 	}
 }
 
