@@ -24,21 +24,48 @@ func canCloneNew(t *testing.T, dir string) bool {
 	return unix.Clonefile(src, dst, 0) == nil
 }
 
+// cloneForTest returns the clone call tests make their clones with: the
+// real one. It skips the test where the volume of dir cannot clone.
+func cloneForTest(t *testing.T, dir string) func(in *os.File, d *folder, name string) error {
+	t.Helper()
+
+	if !canCloneNew(t, dir) {
+		t.Skipf("the volume of %s cannot clone, so clonefile cannot be tested here", dir)
+	}
+
+	return cloneNew
+}
+
 // On a volume that can clone, a copy is a clone: it holds the same bytes,
 // has the library's permissions rather than the download's, is dated now
 // rather than as the download, and never replaces a name already taken.
+// The clone is made beside the download and is in the library only once
+// it has its name.
 func TestCopyOnAPFSIsAClone(t *testing.T) {
-	p, media, _ := ladderSetup(t)
-	src, data := randomFile(t, filepath.Dir(media), 3<<20+17)
+	p, media, src, data := cloneSetup(t, 3<<20+17)
 
 	if !canCloneNew(t, media) {
-		t.Skipf("the volume of %s cannot clone", media)
+		t.Skipf("the volume of %s cannot clone, so clonefile cannot be tested here", media)
 	}
 
 	old := time.Now().Add(-48 * time.Hour)
 	if err := os.Chtimes(src, old, old); err != nil {
 		t.Fatal(err)
 	}
+
+	synced := 0
+
+	setHooks(t, func() {
+		hooks.syncFile = func(f *os.File) error {
+			synced++
+
+			if in, beside := partials(t, media), partials(t, filepath.Dir(src)); len(in) != 0 || len(beside) != 1 {
+				t.Errorf("got partial copies %v in the library and %v beside the download at the sync, want none and one", in, beside)
+			}
+
+			return f.Sync()
+		}
+	})
 
 	d := openTestFolder(t, media)
 
@@ -63,8 +90,19 @@ func TestCopyOnAPFSIsAClone(t *testing.T) {
 		t.Fatalf("got a clone dated %v ago, want now", age)
 	}
 
-	if left := partials(t, media); len(left) != 0 {
-		t.Fatalf("got partial copies left: %v", left)
+	if synced != 1 {
+		t.Fatalf("got %d syncs of the clone, want 1", synced)
+	}
+
+	wantNoPartials(t, media, src)
+
+	// A clone is a file of its own: one name, and not the download's.
+	if _, links, ok := ownerAndLinks(fi); !ok || links != 1 {
+		t.Fatalf("got %d names for the clone, want 1", links)
+	}
+
+	if sfi, err := os.Stat(src); err != nil || os.SameFile(fi, sfi) {
+		t.Fatalf("got %v, same file = %v; want the clone to be another file than the download", err, os.SameFile(fi, sfi))
 	}
 
 	// The download is untouched, and writing to it leaves the clone alone.
