@@ -208,7 +208,9 @@ file.
 
 Signed binaries for Linux (amd64, arm64, armv7), macOS and Windows are on
 each [GitHub release](https://github.com/getnabbed/agent/releases), with a
-hardened systemd unit in `contrib/systemd/`. With a Go toolchain:
+hardened systemd unit in `contrib/systemd/`. [CHANGELOG.md](CHANGELOG.md)
+says what changed in each release and what to check when upgrading. With a
+Go toolchain:
 
 ```sh
 go install github.com/getnabbed/agent/cmd/agent@latest

@@ -17,6 +17,7 @@
 | Reproducibility | `-trimpath`, commit timestamps, no build-host data | Verified: two clean builds of a commit are byte-identical. |
 | Signing | cosign keyless (GitHub OIDC) for `checksums.txt` and every image, verified against the exact `release.yml@refs/tags/vX.Y.Z` identity | No long-lived keys to leak or rotate. A repository-wide identity pattern would also accept a workflow run from an unreviewed branch. |
 | Release gate | Release job runs in the protected `release` environment and refuses tags whose commit is not on `main` | One collaborator or one leaked token must not be able to publish a signed release. |
+| Release notes | `CHANGELOG.md`, one section per release. The entries come from Conventional Commit subjects (git-cliff, `cliff.toml`) and are written in a release pull request; the release workflow passes the section for the tag to GoReleaser, and stops if there is none | The notes are reviewed before the tag exists, and the release job installs nothing to produce them. A bot that opens release pull requests and tags (release-please) was not taken: it needs a token that can push `v*` tags, which the release gate exists to rule out. |
 | Supply chain | SPDX SBOM per archive, BuildKit SBOM attestation per image, SLSA provenance for archives | Users can audit contents and verify where a binary was built. |
 | Vulnerabilities | `govulncheck` in CI | Fails only on vulnerabilities in code the agent calls, so it stays actionable. |
 | Runtime hardening | Read-only root, all capabilities dropped, `no-new-privileges`, `/tmp` tmpfs | Documented in the README and set in `contrib/docker/compose.yaml`. The agent needs none of what is removed; SQLite keeps temp data in memory. |
@@ -45,7 +46,9 @@ repository. They must be in place before the first tag:
 - **A `release` environment with required reviewers**, limited to the
   `v*` tag pattern.
 - **A tag ruleset** restricting who may create or move `v*` tags.
-- **Branch protection on `main`** requiring the CI checks.
+- **Branch protection on `main`** requiring the CI checks. `Commits`, the
+  check of commit subjects and the pull request title, is one to require
+  once open pull requests from before the convention have merged.
 - **For the Helm chart:** add `chart/v*` to the `release` environment's
   tag pattern and to the tag ruleset. Enable GitHub Pages with source
   "GitHub Actions", and allow `chart/v*` tags to deploy to the

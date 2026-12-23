@@ -8,7 +8,7 @@ LDFLAGS  := -s -w \
 	-X $(MODULE)/internal/version.Commit=$(COMMIT) \
 	-X $(MODULE)/internal/version.Date=$(DATE)
 
-.PHONY: all build install test lint fmt vet tidy clean proto proto-lint proto-breaking proto-breaking-bsr proto-push proto-push-label proto-require-main proto-require-pushed vuln docker snapshot helm
+.PHONY: all build install test lint fmt vet tidy clean proto proto-lint proto-breaking proto-breaking-bsr proto-push proto-push-label proto-require-main proto-require-pushed vuln docker snapshot helm commit-lint changelog changelog-preview release-prep release-notes
 
 all: lint test build
 
@@ -84,6 +84,47 @@ snapshot:
 # Lint the Helm chart, validate its manifests and the agent.yaml it generates.
 helm:
 	./helm/check.sh
+
+# Changelog and releases. CONTRIBUTING.md has the commit convention and
+# the release steps; the scripts say what each target does.
+#
+# git-cliff writes changelog entries from commit subjects (cliff.toml). The
+# default runs a pinned version through npx; with git-cliff installed
+# another way, run `make changelog GIT_CLIFF=git-cliff`. The release
+# workflow never runs it: it reads CHANGELOG.md.
+GIT_CLIFF ?= npx --yes git-cliff@2.14.2
+export GIT_CLIFF
+
+# These targets take the release's version, which must be given on the
+# command line: VERSION is otherwise what `git describe` says, for the build.
+require-version = @test "$(origin VERSION)" = "command line" || { echo "usage: make $@ VERSION=1.2.3 (or 1.2.3-rc.1)" >&2; exit 2; }
+
+# Commit subjects on this branch, as the Commits check reads them.
+commit-lint:
+	.github/scripts/commit-lint.sh $(or $(BASE),origin/main)..HEAD
+
+# What the commits since the last release would add to the changelog, and
+# the version they ask for. FROM=<tag or commit> starts somewhere else.
+changelog-preview:
+	@.github/scripts/changelog.sh preview $(FROM)
+	@echo
+	@echo "next version: $$(.github/scripts/changelog.sh next)"
+
+# Writes the CHANGELOG.md section for VERSION.
+changelog:
+	$(require-version)
+	.github/scripts/changelog.sh update $(VERSION)
+
+# Everything a release changes in the tree: the changelog section and, for
+# a final version, the chart's agent pin and the image tag in the examples.
+release-prep:
+	$(require-version)
+	.github/scripts/release-prep.sh $(VERSION)
+
+# The text the GitHub release for VERSION will carry.
+release-notes:
+	$(require-version)
+	@.github/scripts/changelog.sh notes $(VERSION)
 
 fmt:
 	gofmt -s -w .

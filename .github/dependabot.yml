@@ -1,9 +1,15 @@
 version: 2
+# commit-message gives each update a subject, and its pull request a title,
+# that follows the commit convention (CONTRIBUTING.md). build(deps) is
+# listed in the changelog, because it changes what the binary and the image
+# are built from. ci(deps) is not.
 updates:
   - package-ecosystem: gomod
     directory: /
     schedule:
       interval: weekly
+    commit-message:
+      prefix: "build(deps)"
     groups:
       go-minor:
         update-types: [minor, patch]
@@ -11,8 +17,12 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    commit-message:
+      prefix: "ci(deps)"
   # Bumps the digest-pinned base images in both Dockerfiles.
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    commit-message:
+      prefix: "build(deps)"
