@@ -12,15 +12,18 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/getnabbed/agent/internal/testsize"
 )
 
 // mulAddReference adds c*src to dst with the scalar code of gf16.go: the
-// log tables, field.table and the word loop the package started with.
+// log tables, field.table and the word loop the package started with, the
+// last two in the copies refTable and refMulAdd.
 func mulAddReference(dst, src []byte, c uint16) {
 	g := gf()
 
 	var tab mulTable
-	g.table(c, &tab)
+	refTable(g, c, &tab)
 
 	n := min(len(dst), len(src)) / 2
 	d, s := make([]uint16, n), make([]uint16, n)
@@ -30,26 +33,37 @@ func mulAddReference(dst, src []byte, c uint16) {
 		s[i] = binary.LittleEndian.Uint16(src[2*i:])
 	}
 
-	mulAdd(d, s, &tab)
+	refMulAdd(d, s, &tab)
 
 	for i, w := range d {
 		binary.LittleEndian.PutUint16(dst[2*i:], w)
 	}
 }
 
-// stride is the step through the multipliers: all of them, or every fifth
-// under the race detector.
+// stride is the step through the multipliers: all of them, every fifth
+// under the race detector, and every 25th when coverage is counted there
+// as well (testsize), where the same arithmetic costs several times more
+// again. 25 shares no factor with the lengths, alignments and block
+// sizes the tests derive from the multiplier, so each of those still
+// takes every value.
 func stride() int {
-	if raceBuild {
+	switch {
+	case testsize.Reduced():
+		return 25
+	case raceBuild:
 		return 5
 	}
 
 	return 1
 }
 
-// rounds is n, or a fifth of it under the race detector.
+// rounds is n, a fifth of it under the race detector, and a 25th when
+// coverage is counted there as well: see stride.
 func rounds(n int) int {
-	if raceBuild {
+	switch {
+	case testsize.Reduced():
+		return max(1, n/25)
+	case raceBuild:
 		return max(1, n/5)
 	}
 
@@ -98,7 +112,9 @@ func TestPrepareMatchesFieldTable(t *testing.T) {
 		got  tables
 	)
 
-	for c := range 1 << 16 {
+	// Every multiplier, or every fifth under the race detector with
+	// coverage (testsize): one goroutine, tables against tables.
+	for c := 0; c < 1<<16; c += testsize.Pick(1, 5) {
 		g.table(uint16(c), &want)
 
 		prepareWide(uint16(c), &got)

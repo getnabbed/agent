@@ -166,7 +166,7 @@ func TestVerifyWithSliceHasherMatchesVerifyWithout(t *testing.T) {
 			t.Run(sc.name+"/"+way, func(t *testing.T) {
 				for _, sliceSize := range []int64{64, 1000, 4096} {
 					rng := rand.New(rand.NewPCG(uint64(n), uint64(sliceSize)))
-					s := newSynthetic(rng, sliceSize, 6, 40000, exponentRange(0, 2))
+					s := newSynthetic(rng, sliceSize, 6, 40000, nil)
 
 					// One file ends in zeros, and one is all in one slice.
 					clear(s.files[s.names[0]][len(s.files[s.names[0]])/2:])

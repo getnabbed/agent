@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"strconv"
 	"testing"
+
+	"github.com/getnabbed/agent/internal/testsize"
 )
 
 // The tests here compare the article reader, with every kernel, against the
@@ -129,7 +131,15 @@ func checkStream(t testing.TB, rng *rand.Rand, stream []byte) (cases int) {
 
 	want := refOutcome(stream)
 
-	for _, k := range testKernels() {
+	// Under the race detector with coverage (testsize) a short stream is
+	// split at every fifth offset, starting at a different one for each
+	// kernel and each length of stream: over the hundreds of streams a
+	// test reads, every kernel still meets a read that ends at every
+	// offset of a block, at a fifth of the cost. One goroutine does all of
+	// this, so the race detector loses nothing.
+	step := testsize.Pick(1, 5)
+
+	for i, k := range testKernels() {
 		try := func(cuts []int) {
 			cases++
 
@@ -141,7 +151,7 @@ func checkStream(t testing.TB, rng *rand.Rand, stream []byte) (cases int) {
 		try(nil)
 
 		if len(stream) <= 96 {
-			for cut := 1; cut < len(stream); cut++ {
+			for cut := 1 + (len(stream)+i)%step; cut < len(stream); cut += step {
 				try([]int{cut})
 			}
 		}
@@ -408,7 +418,14 @@ func diffCases(t testing.TB, def int) int {
 		return def / 10
 	}
 
-	return def
+	// Each stream is checked on one goroutine against a reference: the
+	// race detector has nothing to find in the hundredth stream that it
+	// did not find in the first. With coverage on as well (testsize) the
+	// byte-wise reader, which every comparison runs, takes microseconds a
+	// byte, so a tenth of the streams are read there, as with -short:
+	// still every kind the generators make, with every kernel, whole and
+	// in pieces.
+	return testsize.Pick(def, def/10)
 }
 
 func diffSeed() uint64 {

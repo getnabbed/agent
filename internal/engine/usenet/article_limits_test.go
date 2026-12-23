@@ -8,8 +8,11 @@ import (
 	"io"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/getnabbed/agent/internal/testsize"
 )
 
 // slowEnv turns on the tests that read articles at the size limits.
@@ -242,13 +245,53 @@ func TestLineLengthLimit(t *testing.T) {
 		}
 
 		for _, k := range testKernels() {
-			for _, cuts := range allCuts {
+			for _, cuts := range lineLimitCuts(k, c.name, allCuts) {
 				if got := newOutcome(c.stream, k, cuts); !got.equal(want) {
 					t.Fatalf("%s, kernel %s, cuts %v:\n got  %v\n want %v", c.name, kernelName(k), cuts, got, want)
 				}
 			}
 		}
 	}
+}
+
+// lineLimitCuts returns the reads of all that TestLineLengthLimit checks
+// kernel k with on the named stream: all of them, unless the race detector
+// and coverage are both on (testsize).
+//
+// Every one of these streams holds a line of 64 KiB, and there each read
+// of one costs the byte-wise reader a fifth of a second. So there:
+//
+//   - The byte-wise reader reads each stream once, whole. It takes a byte
+//     at a time whatever the reads are, and the line limit that counts
+//     them is under every kernel alike.
+//   - A kernel reads only the streams whose long line is a data line. The
+//     others, with the long line before the header, in a control line (a
+//     line that starts with "=y" is read as one to its end) or after the
+//     end, never reach a kernel: they would be the byte-wise reader's run
+//     over again.
+//   - The portable kernel takes eight bytes at a time: of the 150 reads
+//     that end around the limit it keeps the 16 nearest, two for every
+//     place of the limit in a word. The vector kernels, whose blocks the
+//     150 are for, keep them all.
+func lineLimitCuts(k *kernel, name string, all [][]int) [][]int {
+	if !testsize.Reduced() {
+		return all
+	}
+
+	switch inData := strings.HasPrefix(name, "data line") || strings.HasPrefix(name, "long CR run"); {
+	case k == nil:
+		return all[:1]
+	case !inData:
+		return nil
+	case k == portableKernel:
+		return slices.DeleteFunc(slices.Clone(all), func(cuts []int) bool {
+			return len(cuts) == 1 && cuts[0] > maxLineBytes-80 && cuts[0] < maxLineBytes+70 &&
+				cuts[0] != maxLineBytes && cuts[0] != maxLineBytes+1 &&
+				(cuts[0] < maxLineBytes-8 || cuts[0] >= maxLineBytes+8)
+		})
+	}
+
+	return all
 }
 
 // TestLineLimitConnMatchesReference compares the line limit with the
