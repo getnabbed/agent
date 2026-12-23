@@ -299,6 +299,10 @@ func runRun(ctx context.Context, e *env, args []string) int {
 
 	lib.SetNotifier(notices)
 
+	// A copy into the library takes the copy ladder only with the import
+	// fast path on.
+	lib.Policy().Fast = rf.fastPaths
+
 	downloads, nntp, closeEngines, err := newDownloads(e, rf, state, api, hc, tokens, &library.Importer{Library: lib, Log: e.log})
 	if err != nil {
 		e.log.Error("download setup failed", "err", err)
