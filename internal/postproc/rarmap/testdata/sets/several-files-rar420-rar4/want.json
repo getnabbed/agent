@@ -1,0 +1,11 @@
+{
+  "program": "rar420",
+  "args": "a -m0 -v700b ",
+  "eligible": true,
+  "files": {
+    "a.mkv": "6d9890cdf5fede473010309cc13bd38392f4e6839eb6b67a64838bcf202b415e",
+    "b.mkv": "1eb453b7e648204ba3bdbc74f06055badb31b521bb13b8c19f610ea0ee633e22",
+    "c.nfo": "abe2df96313fea096f2711e021d0e44810530839611f645d5064d2e10d028bca",
+    "d.mkv": "dcb1198b75d63288a99b2326651aac22643364233b65cad41923bd457e23a9f2"
+  }
+}

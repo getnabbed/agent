@@ -1,0 +1,493 @@
+package rardecode
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+var updateFixtures = flag.Bool("update-fixtures", false, "rewrite testdata/sets with the rar programs found")
+
+// setsDirs are the directories of committed sets: this package's, made
+// to exercise the decoders, and the mapping package's, which are mostly
+// stored but come from seven rar versions.
+var setsDirs = []string{"testdata/sets", "../postproc/rarmap/testdata/sets"}
+
+// want is a set's want.json: how it was made and what it holds.
+type want struct {
+	Program string            `json:"program"`
+	Args    string            `json:"args"`
+	Files   map[string]string `json:"files,omitempty"`
+}
+
+func readWant(t *testing.T, dir string) want {
+	t.Helper()
+
+	raw, err := os.ReadFile(filepath.Join(dir, "want.json"))
+	if err != nil {
+		t.Fatalf("read want.json: %v", err)
+	}
+
+	var w want
+	if err := json.Unmarshal(raw, &w); err != nil {
+		t.Fatalf("parse want.json: %v", err)
+	}
+
+	return w
+}
+
+// unrarSums extracts the set with unrar, if it is installed, and returns
+// the sha256 of every file it wrote, by name with forward slashes. It
+// returns nil when there is no unrar or unrar fails.
+func unrarSums(t *testing.T, first, pass string) map[string]string {
+	t.Helper()
+
+	bin, err := exec.LookPath("unrar")
+	if err != nil {
+		return nil
+	}
+
+	out := t.TempDir()
+	p := "-p-"
+
+	if pass != "" {
+		p = "-p" + pass
+	}
+
+	cmd := exec.Command(bin, "x", "-o+", "-inul", p, first, out+string(filepath.Separator))
+	cmd.Env = append(os.Environ(), "LC_ALL=C.UTF-8")
+
+	if err := cmd.Run(); err != nil {
+		return nil
+	}
+
+	sums := map[string]string{}
+
+	err = filepath.Walk(out, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return err
+		}
+
+		// unrar makes a link of a link entry.
+		if !info.Mode().IsRegular() {
+			rel, _ := filepath.Rel(out, path)
+			sums[filepath.ToSlash(rel)] = ""
+
+			return nil
+		}
+
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+
+		rel, _ := filepath.Rel(out, path)
+		sum := sha256.Sum256(data)
+		sums[filepath.ToSlash(rel)] = hex.EncodeToString(sum[:])
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("read what unrar wrote: %v", err)
+	}
+
+	return sums
+}
+
+// checkSet proves one set on disk: every decoder agrees, the output is
+// what wantSums says (if given), and what unrar writes (if installed).
+func checkSet(t *testing.T, dir string, pass string, wantSums map[string]string) {
+	t.Helper()
+
+	first := firstVolume(t, dir)
+	got := same(t, allImpls, func(im impl) (*archive, error) { return im.open(first, pass) }, 1<<40)
+
+	sums := map[string]string{}
+
+	for _, e := range got.Entries {
+		if e.Err != "" {
+			// A set upstream cannot read is not read here either: that
+			// the decoders agree is all there is to prove.
+			t.Logf("no decoder reads %s: %s", e.Name, e.Err)
+			return
+		}
+
+		if !e.Dir {
+			sums[e.Name] = e.Sum
+		}
+	}
+
+	if got.Err != "" {
+		t.Logf("no decoder reads the set to its end: %s", got.Err)
+		return
+	}
+
+	for name, sum := range wantSums {
+		if sums[name] != sum {
+			t.Fatalf("%s: sha256 %q, want %s\n%v", name, sums[name], sum, got)
+		}
+	}
+
+	ref := unrarSums(t, first, pass)
+	if ref == nil {
+		return
+	}
+
+	for name, sum := range ref {
+		if sum != "" && sums[name] != sum {
+			t.Fatalf("%s: sha256 %q, unrar wrote %s\n%v", name, sums[name], sum, got)
+		}
+	}
+
+	for _, e := range got.Entries {
+		if _, ok := ref[e.Name]; !ok && e.Size > 0 {
+			t.Fatalf("%s: decoded here, but unrar wrote no such file", e.Name)
+		}
+	}
+}
+
+// TestFixtures decodes every committed set with upstream and with this
+// package, fast loops on and off, and compares all three with each
+// other, with the checksums recorded when the set was made, and with
+// unrar when it is installed. It needs no rar program.
+func TestFixtures(t *testing.T) {
+	count := 0
+
+	for _, sets := range setsDirs {
+		dirs, err := filepath.Glob(filepath.Join(sets, "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, dir := range dirs {
+			if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+				continue
+			}
+
+			count++
+
+			t.Run(filepath.Base(dir), func(t *testing.T) {
+				w := readWant(t, dir)
+				checkSet(t, dir, password(w.Args), w.Files)
+			})
+		}
+	}
+
+	if count < 50 {
+		t.Fatalf("found %d sets, want the mapping package's 50 and this package's own", count)
+	}
+}
+
+// setFile is one input file of a set to build.
+type setFile struct {
+	name string
+	kind string
+	size int
+}
+
+// setCase is one set to build with a rar program.
+type setCase struct {
+	name  string
+	files []setFile
+	args  []string
+	// rar4 asks for the RAR 4 format, which needs a rar older than 7.
+	rar4 bool
+	// program names one old rar (as rar420) instead of the newest found.
+	program string
+	// fixture marks a case small enough to commit under testdata/sets.
+	fixture bool
+}
+
+func one(kind string, size int) []setFile { return []setFile{{"movie.mkv", kind, size}} }
+
+var solidFiles = []setFile{{"a.bin", "mixed", 70 << 10}, {"sub/b.txt", "text", 50 << 10}, {"c.bin", "mixed", 60 << 10}}
+
+// nestedFiles are archived by name, so the set holds no entry for any
+// of their directories.
+var nestedFiles = []setFile{{"top.txt", "text", 2 << 10}, {"deep/a/one.txt", "text", 3 << 10}, {"deep/b/two.txt", "mixed", 3 << 10},
+	{"deep/c.txt", "text", 2 << 10}, {"deep/d.txt", "text", 2 << 10}, {"deep/e.txt", "text", 2 << 10}}
+
+// setCases are the sets TestGenerated builds. Those marked fixture are
+// the ones committed; the rest are too large to commit and run only
+// where a rar program is installed.
+var setCases = []setCase{
+	// RAR 5 format, every method, dictionaries smaller and larger than
+	// the file. The window is never smaller than 256 KiB.
+	{name: "r5-m1", files: one("mixed", 300<<10), args: []string{"-m1", "-md128k"}, fixture: true},
+	{name: "r5-m2", files: one("mixed", 150<<10), args: []string{"-m2", "-md256k"}, fixture: true},
+	{name: "r5-m3", files: one("mixed", 300<<10), args: []string{"-m3", "-md128k"}, fixture: true},
+	{name: "r5-m4", files: one("mixed", 150<<10), args: []string{"-m4", "-md1m"}, fixture: true},
+	{name: "r5-m5", files: one("mixed", 300<<10), args: []string{"-m5", "-md128k"}, fixture: true},
+	{name: "r5-solid", files: solidFiles, args: []string{"-m3", "-s", "-md128k"}, fixture: true},
+	// Directories the file system has to make up (fs_test.go). Files of a
+	// solid set cannot be opened by name, so this one is not solid.
+	{name: "r5-nested", files: nestedFiles, args: []string{"-m3"}, fixture: true},
+	{name: "r5-volumes", files: one("mixed", 200<<10), args: []string{"-m3", "-md128k", "-v20k"}, fixture: true},
+	{name: "r5-x86", files: one("x86", 120<<10), args: []string{"-m3", "-mcE+"}, fixture: true},
+	{name: "r5-delta", files: one("wav", 120<<10), args: []string{"-m3", "-mcD+"}, fixture: true},
+	{name: "r5-table", files: one("table", 120<<10), args: []string{"-m3"}, fixture: true},
+	// rar 5.50 is the last here to use the ARM filter.
+	{name: "r5-arm", files: one("arm", 120<<10), args: []string{"-m5"}, program: "rar550", fixture: true},
+	{name: "r5-rar550", files: one("mixed", 150<<10), args: []string{"-m3"}, program: "rar550", fixture: true},
+	{name: "r5-runs", files: one("runs", 300<<10), args: []string{"-m3", "-md128k"}, fixture: true},
+	{name: "r5-text", files: one("text", 150<<10), args: []string{"-m5"}, fixture: true},
+	{name: "r5-blake2", files: one("mixed", 60<<10), args: []string{"-m3", "-htb"}, fixture: true},
+	{name: "r5-encrypted", files: one("mixed", 60<<10), args: []string{"-m3", "-psecret"}, fixture: true},
+	{name: "r5-encrypted-headers", files: one("mixed", 60<<10), args: []string{"-m3", "-hpsecret", "-v20k"}, fixture: true},
+	{name: "r5-tiny", files: one("text", 6<<10), args: []string{"-m3"}, fixture: true},
+	{name: "r5-tiny-x86", files: one("x86", 6<<10), args: []string{"-m3", "-mcE+"}, fixture: true},
+	{name: "r5-tiny-delta", files: one("table", 6<<10), args: []string{"-m3", "-mcD+"}, fixture: true},
+
+	// RAR 4 format: the RAR 3 algorithm, with its PPM text model and the
+	// filters it runs as programs for its virtual machine.
+	{name: "r4-m1", files: one("mixed", 300<<10), args: []string{"-m1", "-md64k"}, rar4: true, fixture: true},
+	{name: "r4-m2", files: one("mixed", 150<<10), args: []string{"-m2", "-md256k"}, rar4: true, fixture: true},
+	{name: "r4-m3", files: one("mixed", 300<<10), args: []string{"-m3", "-md128k"}, rar4: true, fixture: true},
+	{name: "r4-m4", files: one("mixed", 150<<10), args: []string{"-m4", "-md1024k"}, rar4: true, fixture: true},
+	{name: "r4-m5", files: one("mixed", 300<<10), args: []string{"-m5", "-md64k"}, rar4: true, fixture: true},
+	{name: "r4-solid", files: solidFiles, args: []string{"-m5", "-s", "-md64k"}, rar4: true, fixture: true},
+	{name: "r4-volumes", files: one("mixed", 200<<10), args: []string{"-m5", "-md64k", "-v20k"}, rar4: true, fixture: true},
+	{name: "r4-ppm", files: one("text", 150<<10), args: []string{"-m5", "-mct+"}, rar4: true, fixture: true},
+	{name: "r4-ppm-mixed", files: one("mixed", 100<<10), args: []string{"-m3", "-mct+"}, rar4: true, fixture: true},
+	{name: "r4-x86", files: one("x86", 120<<10), args: []string{"-m3", "-mcE+"}, rar4: true, fixture: true},
+	{name: "r4-delta", files: one("table", 120<<10), args: []string{"-m3", "-mcD+"}, rar4: true, fixture: true},
+	{name: "r4-audio", files: one("wav", 120<<10), args: []string{"-m3", "-mcA+"}, rar4: true, fixture: true},
+	{name: "r4-rgb", files: one("rgb", 120<<10), args: []string{"-m3", "-mcC+"}, rar4: true, fixture: true},
+	{name: "r4-auto", files: []setFile{{"a.wav", "wav", 60 << 10}, {"b.bmp", "rgb", 60 << 10}, {"c.exe", "x86", 60 << 10},
+		{"d.txt", "text", 60 << 10}}, args: []string{"-m5"}, rar4: true, fixture: true},
+	{name: "r4-runs", files: one("runs", 300<<10), args: []string{"-m3", "-md64k"}, rar4: true, fixture: true},
+	{name: "r4-encrypted", files: one("mixed", 60<<10), args: []string{"-m3", "-psecret"}, rar4: true, fixture: true},
+	{name: "r4-encrypted-headers", files: one("mixed", 60<<10), args: []string{"-m3", "-hpsecret", "-v20k"}, rar4: true, fixture: true},
+	{name: "r4-tiny", files: one("text", 6<<10), args: []string{"-m3", "-mct-"}, rar4: true, fixture: true},
+	{name: "r4-tiny-ppm", files: one("text", 6<<10), args: []string{"-m5", "-mct+"}, rar4: true, fixture: true},
+	{name: "r4-tiny-x86", files: one("x86", 6<<10), args: []string{"-m3", "-mcE+"}, rar4: true, fixture: true},
+	// Only rar older than 5 takes -mcI+, the Itanium filter.
+	{name: "r4-itanium", files: one("mixed", 100<<10), args: []string{"-m3", "-mcI+"}, rar4: true, program: "rar420", fixture: true},
+	{name: "r4-rar420", files: one("mixed", 150<<10), args: []string{"-m3"}, rar4: true, program: "rar420", fixture: true},
+	{name: "r4-rar393", files: one("mixed", 150<<10), args: []string{"-m5"}, rar4: true, program: "rar393", fixture: true},
+
+	// Too large to commit: files several times the dictionary, so that
+	// matches reach back across the end of the window many times over.
+	{name: "big-r5-m1", files: one("mixed", 12<<20), args: []string{"-m1", "-md1m"}},
+	{name: "big-r5-m3", files: one("mixed", 24<<20), args: []string{"-m3", "-md4m"}},
+	{name: "big-r5-m5", files: one("mixed", 12<<20), args: []string{"-m5", "-md128k"}},
+	{name: "big-r5-m3-32m", files: one("mixed", 40<<20), args: []string{"-m3", "-md32m", "-v7m"}},
+	{name: "big-r5-solid", files: []setFile{{"a.bin", "mixed", 5 << 20}, {"b.exe", "x86", 3 << 20}, {"c.wav", "wav", 3 << 20},
+		{"d.bin", "mixed", 5 << 20}, {"e.arm", "arm", 2 << 20}}, args: []string{"-m4", "-s", "-md2m"}},
+	{name: "big-r5-blake2", files: one("mixed", 12<<20), args: []string{"-m2", "-md2m", "-htb"}},
+	{name: "big-r4-m1", files: one("mixed", 12<<20), args: []string{"-m1", "-md1024k"}, rar4: true},
+	{name: "big-r4-m3", files: one("mixed", 24<<20), args: []string{"-m3", "-md4096k"}, rar4: true},
+	{name: "big-r4-m5", files: one("mixed", 24<<20), args: []string{"-m5", "-md4096k", "-v5m"}, rar4: true},
+	{name: "big-r4-m5-64k", files: one("mixed", 12<<20), args: []string{"-m5", "-md64k"}, rar4: true},
+	{name: "big-r4-solid", files: []setFile{{"a.bin", "mixed", 5 << 20}, {"b.exe", "x86", 3 << 20}, {"c.wav", "wav", 3 << 20},
+		{"d.txt", "text", 3 << 20}, {"e.bmp", "rgb", 3 << 20}, {"f.bin", "mixed", 5 << 20}}, args: []string{"-m5", "-s", "-md512k"},
+		rar4: true},
+	{name: "big-r4-ppm", files: one("text", 8<<20), args: []string{"-m5", "-mct+"}, rar4: true},
+}
+
+// rarProgram is a rar program.
+type rarProgram struct {
+	label string
+	path  string
+	major int
+}
+
+// formatArgs returns the switch that makes the program write the RAR 4
+// or the RAR 5 format, and false if it cannot write it.
+func (p *rarProgram) formatArgs(rar4 bool) ([]string, bool) {
+	switch {
+	case p.major < 5:
+		return nil, rar4
+	case rar4:
+		return []string{"-ma4"}, p.major < 7
+	default:
+		return []string{"-ma5"}, true
+	}
+}
+
+// rarPrograms finds the rar programs by label, such as rar624: rar on
+// the PATH, and the ones called rar<version> in the directory
+// RARMAP_RAR_DIR names, which the mapping package's tests use too (see
+// testdata/README.md). It also returns the newest that writes each format.
+func rarPrograms() (all map[string]*rarProgram, rar5, rar4 *rarProgram) {
+	all = map[string]*rarProgram{}
+
+	var paths []string
+
+	if dir := os.Getenv("RARMAP_RAR_DIR"); dir != "" {
+		paths, _ = filepath.Glob(filepath.Join(dir, "rar[0-9]*"))
+		sort.Strings(paths)
+	}
+
+	if p, err := exec.LookPath("rar"); err == nil {
+		paths = append(paths, p)
+	}
+
+	for _, p := range paths {
+		out, _ := exec.Command(p).CombinedOutput()
+
+		m := reVersion.FindSubmatch(out)
+		if m == nil {
+			continue
+		}
+
+		major, _ := strconv.Atoi(string(m[1]))
+		prog := &rarProgram{label: "rar" + string(m[1]) + string(m[2]), path: p, major: major}
+		all[prog.label] = prog
+
+		if _, ok := prog.formatArgs(false); ok && (rar5 == nil || major >= rar5.major) {
+			rar5 = prog
+		}
+
+		if _, ok := prog.formatArgs(true); ok && (rar4 == nil || major >= rar4.major) {
+			rar4 = prog
+		}
+	}
+
+	return all, rar5, rar4
+}
+
+// build makes the case's set in dir and returns its input files by name
+// and what to record of it.
+func (c setCase) build(t *testing.T, prog *rarProgram, dir string) (map[string][]byte, want) {
+	t.Helper()
+
+	format, ok := prog.formatArgs(c.rar4)
+	if !ok {
+		t.Fatalf("%s cannot write the format of %s", prog.label, c.name)
+	}
+
+	src := t.TempDir()
+	inputs := map[string][]byte{}
+
+	var names []string
+
+	for i, f := range c.files {
+		data := payload(f.kind, f.size, uint64(len(c.name))*1000+uint64(i))
+		inputs[f.name] = data
+		names = append(names, f.name)
+
+		p := filepath.Join(src, filepath.FromSlash(f.name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	args := slices.Concat([]string{"a", "-idq", "-r"}, format, c.args)
+	cmd := exec.Command(prog.path, slices.Concat(args, []string{filepath.Join(abs, "set.rar")}, names)...)
+	cmd.Dir = src
+
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%s %s: %v\n%s", prog.label, strings.Join(args, " "), err, out)
+	}
+
+	w := want{Program: prog.label, Args: strings.Join(slices.Concat(format, c.args), " "), Files: map[string]string{}}
+
+	for name, data := range inputs {
+		sum := sha256.Sum256(data)
+		w.Files[name] = hex.EncodeToString(sum[:])
+	}
+
+	return inputs, w
+}
+
+// TestGenerated builds sets with the rar programs it finds and proves
+// each against its input files, upstream and unrar. With -update-fixtures
+// it also rewrites the committed sets (see testdata/README.md). It skips
+// without a rar program, and skips the RAR 4 format cases without an old
+// one.
+func TestGenerated(t *testing.T) {
+	all, rar5, rar4 := rarPrograms()
+	if len(all) == 0 {
+		t.Skip("no rar program found")
+	}
+
+	if *updateFixtures {
+		for _, label := range []string{"rar393", "rar420", "rar550", "rar624", "rar700"} {
+			if all[label] == nil {
+				t.Fatalf("-update-fixtures needs rar 7.00 on the PATH and rar393, rar420, rar550 and rar624 in RARMAP_RAR_DIR; no %s", label)
+			}
+		}
+
+		rar5, rar4 = all["rar700"], all["rar624"]
+
+		if err := os.RemoveAll("testdata/sets"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, c := range setCases {
+		prog := rar5
+
+		switch {
+		case c.program != "":
+			prog = all[c.program]
+		case c.rar4:
+			prog = rar4
+		}
+
+		t.Run(c.name, func(t *testing.T) {
+			if prog == nil {
+				t.Skip("no rar program that writes this set")
+			}
+
+			if !c.fixture && (testing.Short() || raceEnabled) {
+				t.Skip("large set")
+			}
+
+			dir := t.TempDir()
+			if c.fixture && *updateFixtures {
+				dir = filepath.Join("testdata", "sets", c.name)
+				if err := os.MkdirAll(dir, 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			inputs, w := c.build(t, prog, dir)
+			checkSet(t, dir, password(w.Args), w.Files)
+
+			// The decoders agree with each other and with unrar; that the
+			// set holds what went in is rar's part, checked all the same.
+			got := run(implFast, func() (*archive, error) { return implFast.open(firstVolume(t, dir), password(w.Args)) },
+				byWriteTo, 1<<40, func(name string, data []byte) {
+					if sha256.Sum256(data) != sha256.Sum256(inputs[name]) {
+						t.Fatalf("%s: differs from the file that was archived", name)
+					}
+
+					delete(inputs, name)
+				})
+			if got.Err != "" || len(inputs) != 0 {
+				t.Fatalf("decoded with %d files left over:\n%v", len(inputs), got)
+			}
+
+			if c.fixture && *updateFixtures {
+				raw, err := json.MarshalIndent(w, "", "  ")
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if err := os.WriteFile(filepath.Join(dir, "want.json"), append(raw, '\n'), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
