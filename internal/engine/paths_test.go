@@ -50,7 +50,7 @@ func TestPathsNoteNamesWhatWasUsedAndGivenUp(t *testing.T) {
 		t.Fatalf("got attrs %v", a)
 	}
 
-	if got[0].GetMessage() != "fast paths used: yenc (avx2), pipelining (depth 8)" {
+	if got[0].GetMessage() != "Fast paths used: yenc (avx2), pipelining (depth 8)" {
 		t.Fatalf("got message %q", got[0].GetMessage())
 	}
 

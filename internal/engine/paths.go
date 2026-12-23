@@ -108,9 +108,9 @@ func (p *Paths) Note(n *Notes, log *slog.Logger) {
 		parts = append(parts, name)
 	}
 
-	msg := "fast paths used: " + strings.Join(parts, ", ")
+	msg := "Fast paths used: " + strings.Join(parts, ", ")
 	if len(p.used) == 0 {
-		msg = "no fast path used"
+		msg = "No fast path used"
 	}
 
 	attrs := []any{"used", strings.Join(p.used, ",")}
