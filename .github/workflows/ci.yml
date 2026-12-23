@@ -292,6 +292,10 @@ jobs:
         with:
           version: v2.19.0
           args: check
+      # The release workflow reads its notes from CHANGELOG.md. A heading it
+      # could not read back should fail here, not on a tag.
+      - name: Check CHANGELOG.md reads back
+        run: .github/scripts/changelog.sh verify
 
   helm:
     name: Helm chart

@@ -1,0 +1,46 @@
+name: Commits
+
+# Checks that the pull request title and the subject of every commit it adds
+# follow the commit convention in CONTRIBUTING.md. The changelog and the
+# next version are worked out from those subjects, and pull requests merge
+# with merge commits, so every commit lands on main as it is.
+#
+# Its own workflow, not a job in ci.yml: it also runs when the title is
+# edited, and that must not start the whole of CI again.
+#
+# Uses no actions but GitHub's checkout; the check is a script,
+# .github/scripts/commit-lint.sh (`make commit-lint` locally).
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+# A newer title or push replaces the run before it.
+concurrency:
+  group: commits-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  commits:
+    # The name the main ruleset would require.
+    name: Commits
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # every commit of the pull request
+          persist-credentials: false
+      - name: Check the title and the commit subjects
+        # Through the environment: a title is text someone else wrote, and
+        # must never be pasted into the script.
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        # The checkout is GitHub's trial merge of the pull request: its
+        # first parent is the base branch, its second the pull request. So
+        # this is exactly what merging would add, also for a stacked pull
+        # request whose base is another branch.
+        run: .github/scripts/commit-lint.sh --title "$TITLE" 'HEAD^1..HEAD^2'
