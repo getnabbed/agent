@@ -44,10 +44,16 @@
 // over the hash, so it checks nothing; here ErrBadFileChecksum is
 // returned at the end of the file (parseFileHashRecord, blake2sp.go).
 //
-// Files named fast_*.go, blake2sp.go and this file are new; the rest is
-// upstream's with the changes above. Three package variables let the
-// tests compare with the upstream module on the same input: fastDecode
-// turns the new loops off, upstreamFilterPositions places filters as
-// upstream does, faults included, and upstreamSkipsHash passes over the
-// BLAKE2sp hash.
+// Names differ from upstream's in one case: a name that rar on Unix
+// could not convert to Unicode, because it ran without a UTF-8 locale,
+// is stored with its bytes as private use characters. Upstream returns
+// it so, and in a RAR 4 header without its last character; here the
+// bytes are put back when they are UTF-8, as unrar does (names.go).
+//
+// Files named fast_*.go, blake2sp.go, names.go and this file are new;
+// the rest is upstream's with the changes above. Four package variables
+// let the tests compare with the upstream module on the same input:
+// fastDecode turns the new loops off, upstreamFilterPositions places
+// filters as upstream does, faults included, upstreamSkipsHash passes
+// over the BLAKE2sp hash, and upstreamNames leaves names as stored.
 package rardecode

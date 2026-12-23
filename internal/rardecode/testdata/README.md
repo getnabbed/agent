@@ -56,6 +56,13 @@ The four `r5-blake2*` sets have a BLAKE2sp hash for each file and no
 CRC32. `TestBlake2Checked` changes a byte of file data in copies of them
 and requires the error unrar gives; upstream does not check the hash.
 
+`names/posix-r5.rar` (rar 7.00) and `names/posix-r4.rar` (rar 6.24,
+`-ma4`) hold three small files whose names are UTF-8 on disk, archived
+with `LC_ALL=POSIX`. rar then stores each byte over 0x7f as a private use
+character. `TestNamesFromPOSIXLocale` requires the names unrar writes;
+upstream returns them as stored, and cut short in the RAR 4 archive.
+`gen.sh` writes both when it is run without arguments.
+
 `TestCorpus` (`corpus_test.go`) decodes sets made outside the tests, any
 number of them, and is how the faults above were found: a directory of
 sets in this layout that unrar tests without complaint, named by
