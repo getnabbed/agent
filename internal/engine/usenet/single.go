@@ -156,7 +156,7 @@ func (d *download) gap(i, number int, bytes int64) {
 	// Where the article would have been is a guess from its number: right
 	// when every article but the last is as long as the first, as posts
 	// are made, and harmless when not (see par2.FileHasher.Gap).
-	if fh := d.feeds[i]; fh != nil {
+	if fh := d.feeds[i]; fh != nil && d.partLen[i] > 0 {
 		fh.Gap(int64(number-1) * d.partLen[i])
 	}
 }
@@ -673,9 +673,9 @@ func (p *probe) resolvePartial() (*rarmap.Mapping, []int, error) {
 	return m, unread, nil
 }
 
-// startHasher starts hashing the files as they are written. The probed
-// articles are already in the files: each is read back and hashed when
-// its turn comes in file order.
+// startHasher starts hashing the files as they are written, slice by
+// slice. The probed articles are already in the files: each is read back
+// when the slice it lies in is hashed.
 func (p *probe) startHasher(sliceSize int64) {
 	d := p.d
 
@@ -683,10 +683,9 @@ func (p *probe) startHasher(sliceSize int64) {
 		return
 	}
 
-	// The goroutines that write are the ones that read the connections:
-	// they must not stop to hash a file's backlog.
-	d.hasher = par2.NewHasher(sliceSize, 0)
-	d.hasher.Detach()
+	// The goroutines that write are the ones that read the connections.
+	// They hand each article over and go on; the hasher's goroutines hash.
+	d.hasher = par2.NewSliceHasher(sliceSize, 0)
 	d.feeds = make([]*par2.FileHasher, len(d.nzb.Files))
 	d.partLen = make([]int64, len(d.nzb.Files))
 
@@ -695,26 +694,17 @@ func (p *probe) startHasher(sliceSize int64) {
 			continue
 		}
 
-		spans := d.spansOf(i)
+		fh := d.hasher.File(path.Join(dataDir, d.nzb.Files[i].Name))
+		fh.ReadBack(d.readBack(i))
+		d.feeds[i] = fh
 
-		// A file whose first article is missing is read by verification
-		// from its start; nothing can be hashed ahead of that.
-		if len(spans) == 0 || spans[0].off != 0 {
-			continue
-		}
+		for _, s := range d.spansOf(i) {
+			// The first article's length says where the others begin.
+			if s.off == 0 {
+				d.partLen[i] = s.n
+			}
 
-		name := d.nzb.Files[i].Name
-		src := d.readBack(i)
-
-		fh := d.hasher.File(path.Join(dataDir, name))
-		fh.ReadBack(src)
-		d.feeds[i], d.partLen[i] = fh, spans[0].n
-
-		for _, s := range spans {
-			fh.Stored(s.off, s.n, func(p []byte) error {
-				_, err := src.ReadAt(p, s.off)
-				return err
-			})
+			fh.Stored(s.off, s.n, nil)
 		}
 	}
 }

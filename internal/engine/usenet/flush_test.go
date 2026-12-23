@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 // flushDownload returns a download of two files of four 1 kB parts each,
@@ -311,5 +312,70 @@ func TestFlushWhileWriting(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Fatalf("got different content in file %d", i)
 		}
+	}
+}
+
+// Writing behind asks for a file to be written out once enough has been
+// written to it, holds the file like a writer while it does, and changes
+// nothing a flush relies on: the file is still dirty until a flush syncs
+// it, and a file that is not held is closed by that flush as before.
+func TestWriteBehindLeavesFlushItsWork(t *testing.T) {
+	d, items, articles := flushDownload(t)
+	d.behind = make(chan struct{}, 1)
+
+	stop := make(chan struct{})
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() { d.writeBehind(stop) })
+
+	for p := range 4 {
+		if err := d.write(decoded(t, articles[0][p]), items[0][p]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	o := d.files[0]
+
+	// Less than the threshold: nobody was woken.
+	if got := o.unsent.Load(); got != 4_000 || len(d.behind) != 0 {
+		t.Fatalf("got %d bytes unsent and %d wake-ups after 4000 bytes, want 4000 and none", got, len(d.behind))
+	}
+
+	// Past it, the next write wakes the goroutine, which starts over.
+	o.unsent.Store(writeBehindBytes)
+	o.users.Add(1)
+
+	if _, err := o.WriteAt([]byte{1}, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2000 {
+		if o.unsent.Load() == 0 {
+			break
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+
+	close(stop)
+	wg.Wait()
+
+	if o.unsent.Load() != 0 {
+		t.Fatalf("got %d bytes unsent after the wake-up, want the count started over", o.unsent.Load())
+	}
+
+	if o.users.Load() != 0 || !o.dirty.Load() {
+		t.Fatalf("got %d users and dirty %v, want the file given back and still dirty", o.users.Load(), o.dirty.Load())
+	}
+
+	d.fileDone(0)
+
+	if err := d.flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, open := d.files[0]; open {
+		t.Fatal("got the finished file still open after the flush")
 	}
 }

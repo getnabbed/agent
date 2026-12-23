@@ -60,15 +60,12 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
      one core by a two-lane MD5 in assembly (amd64, arm64; elsewhere on
      two goroutines with the standard library's), and files are hashed in
      parallel.
-   - **Hashing while writing (in `par2`, not yet used by the engine).**
-     `par2.Hasher` takes each piece the downloader writes, in any order,
-     and hashes the file in file order, holding pieces that arrive early
-     (32 MiB across files by default). `Verify` then continues from it: a
-     file whose pieces all arrived is not read back, a file with a gap is
-     read from the gap on, and a file with any byte written twice is read
-     in full. This proves the same MD5s as reading back, of the bytes
-     handed to the file system rather than the bytes later read from it,
-     so damage on the way to or on the disk is not seen. PAR2's per-slice
+   - **Hashing while writing.** `par2.Hasher` takes each piece the
+     downloader writes, in any order, so that `Verify` need not read back
+     what it saw; "The single pass" below says how the engine uses it and
+     what it proves. It hashes either in file order (`NewHasher`), holding
+     pieces that arrive early, or slice by slice on its own goroutines
+     (`NewSliceHasher`), which is what the engine uses. PAR2's per-slice
      CRC32 could be combined from pieces in any order without holding
      them, but 32 bits against accidents is weaker than what verification
      gives today, so it is not used as proof.
@@ -213,16 +210,68 @@ Probed articles are written to their files like any other, so the probe
 holds nothing in memory beyond the few articles it is parsing.
 
 **Hashing while writing.** The index gives the slice size, so every other
-file is fed to a `par2.Hasher` as its articles are written. MD5 runs in
-file order: an article ahead of its turn is copied into a 32 MiB buffer
-shared by all files, and beyond that it is read back from the file when
-its turn comes, so memory stays bounded however far hashing falls behind.
-Hashing a file's backlog runs on a goroutine of its own, never on one
-that reads a connection. Verification then continues from where the
-hashing got to: a complete file is not read at all, a file with a missing
-article is read from the gap on. What that proves is what reading proves,
-about the bytes handed to the file system rather than the bytes read back
-from it (see `par2.Hasher`).
+file is handed to a `par2.Hasher` as its articles are written, and hashed
+slice by slice (`par2.NewSliceHasher`). A file's own MD5 can only be
+computed in file order by one core; its slices' MD5s have no order among
+them. So an article is cut where slices end, a slice is queued once its
+bytes are all there, and goroutines of the hasher take queued slices a
+batch at a time and hash a batch side by side (two lanes today;
+`md5WriteEach` is the one call to point at a wider kernel). A goroutine
+that reads a connection only hands its article over: it does not hash,
+copy, or wait. The article's buffer stays out of the article pool until
+the slices it reaches into are hashed (`Part.retain`).
+
+Memory is bounded by the hasher's 32 MiB of articles held, the same
+figure as before. An article beyond that is not held: its bytes are read
+back from the file when its slice is hashed, a quarter megabyte per lane
+at a time, so hashing that cannot keep up degrades to reading back and
+never to holding more or to stalling the download. Batches wait to be
+full, so that the kernel runs at its width, unless the download is over
+or half the room is taken. The probed articles, written before there was
+a hasher, are read back the same way. A slice a missing article reaches
+into is given up at once, and whatever is still incomplete when the last
+article is in is let go.
+
+Verification then takes the slices the download hashed and reads only the
+others: the slices around a missing article, and each file's last slice,
+which is hashed with its zero padding and which the download cannot tell
+is the last. What that proves about a slice is what reading proves, about
+the bytes handed to the file system rather than the bytes read back from
+it (see `par2.Hasher`).
+
+*The file's own MD5 is not computed* when the slices prove the file
+(`sliced.check` in `par2`). The argument: the recovery set gives an MD5
+for every slice of the file; each of them matched; and the file is
+exactly as long as the set says. A file is its slices end to end, so two
+files of that length with the same slice MD5s differ only if two
+different slices have the same MD5, and the file's own MD5 rests on
+nothing stronger than that. Where the argument does not hold, the file
+is hashed whole as before, MD5 of its own included:
+
+- the file's length is not the set's. The last slice is hashed padded
+  with zeros, so slices alone cannot tell a file from one that is longer
+  or shorter by zeros at the end; only the length can;
+- the file is no longer than one slice, where its single padded slice
+  says less than the two hashes together;
+- the set has no slice checksums for the file, or not one for each slice;
+- the download handed over bytes past the file's end, or any byte twice.
+
+One thing is accepted this way that hashing the whole file refuses: a
+recovery set that contradicts itself, with a file MD5 that is not the MD5
+of the bytes its own slice checksums describe. Verification without the
+download's hashing (a resume, a repaired file, `NABBED_USENET_WRITE_ONCE=0`)
+still computes both. The RAR checksum of each file written once is an
+end-to-end check that does not depend on any of this.
+
+**Writing behind.** On Linux the download asks the kernel to start
+writing a file out every 8 MiB written to it (`sync_file_range`, without
+waiting). Nothing is promised by it: the fsync before each checkpoint is
+what makes data durable, as before. But on a fast connection that fsync
+used to find most of the release still in memory after the last article
+had arrived, and wait for all of it; on the test rig that was 0.4 s of a
+1.05 s download of 1 GiB. Now the disk works while the network does, and
+the final fsync, which still runs exactly once for a download shorter
+than the checkpoint interval, has little left to do.
 
 **Writing a stored RAR set once.** A stored file inside a RAR set is the
 volumes' payload laid end to end. When every volume's headers parse and

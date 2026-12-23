@@ -689,7 +689,7 @@ func (d *download) createStore(key int, size int64) error {
 		return err
 	}
 
-	o := &outFile{f: f}
+	o := &outFile{f: f, behind: d.behind}
 	o.dirty.Store(true)
 
 	d.filesMu.Lock()

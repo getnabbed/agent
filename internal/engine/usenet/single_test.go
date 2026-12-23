@@ -194,9 +194,10 @@ func verify(t *testing.T, job engine.Job, index string, names []string, h *par2.
 	return rep, counted.read.Load()
 }
 
-// A download hashes its files while it writes them: verification afterwards
-// reads only the 16 KiB that identify each file, and for a file with a
-// missing article only from the gap on. It finds exactly what a
+// A download hashes its files slice by slice while it writes them:
+// verification afterwards reads only the 16 KiB that identify each file,
+// each file's last slice, which is hashed with its padding, and the
+// slices a missing article reaches into. It finds exactly what a
 // verification that reads everything finds.
 func TestSinglePassHashesWhileWriting(t *testing.T) {
 	a, b := random(2, 300_000), random(3, 123_457)
@@ -214,9 +215,10 @@ func TestSinglePassHashesWhileWriting(t *testing.T) {
 		needed   int
 		wantRead int64
 	}{
-		{name: "clean", wantRead: 2 * 16384},
+		// The last slices hold 300000 and 123457 bytes modulo 4096.
+		{name: "clean", wantRead: 2*16384 + 992 + 577},
 		// Part 12 of b.bin holds bytes 110000-119999: slices 26 to 29.
-		{name: "missing article", drop: map[string]bool{"b.bin-12@test": true}, needed: 4, wantRead: 2*16384 + 123_457 - 110_000},
+		{name: "missing article", drop: map[string]bool{"b.bin-12@test": true}, needed: 4, wantRead: 2*16384 + 992 + 577 + 4*4096},
 	} {
 		srv := usenet.NewTestServer(t)
 		job := srv.Post(t, files, 10_000, c.drop)

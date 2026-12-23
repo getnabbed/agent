@@ -486,6 +486,9 @@ type download struct {
 	gaps map[int]span
 	// hasher hashes the files as they are written; feeds holds each NZB
 	// file's part in it, nil for a file that is not hashed.
+	// behind wakes writeBehind; nil where the system cannot write behind.
+	behind chan struct{}
+
 	hasher *par2.Hasher
 	feeds  []*par2.FileHasher
 	// partLen is the length of each hashed file's first article.
@@ -551,6 +554,12 @@ func (d *download) run(ctx context.Context, progress func(engine.Progress)) (*en
 		defer bg.Done()
 		d.background(stop, progress)
 	}()
+
+	if canWriteBehind {
+		d.behind = make(chan struct{}, 1)
+
+		bg.Go(func() { d.writeBehind(stop) })
+	}
 
 	// A run that starts from nothing learns what the files are from their
 	// first articles before it fetches the rest. A resumed one carries on
@@ -794,11 +803,12 @@ func (d *download) write(part *Part, it workItem) error {
 		d.noteSpan(it, off, int64(len(part.Data)))
 	}
 
-	// Hashed from the bytes that were written, before their buffer goes
-	// back to its pool.
+	// Hashed from the bytes that were written, by the hasher's own
+	// goroutines: the part's memory is theirs too until they are done.
 	if d.feeds != nil {
 		if fh := d.feeds[it.file]; fh != nil {
-			fh.Wrote(off, part.Data)
+			part.retain()
+			fh.WroteOwned(off, part.Data, part.Release)
 		}
 	}
 
@@ -821,6 +831,11 @@ type outFile struct {
 	// done is set, under filesMu, once every article of the file is
 	// finished: flush closes the file after syncing it.
 	done bool
+	// unsent counts the bytes written since the kernel was last asked to
+	// start writing the file out, and behind is who to tell when they are
+	// many; see writeBehind.
+	unsent atomic.Int64
+	behind chan<- struct{}
 }
 
 // WriteAt writes b at off and gives the file back.
@@ -830,9 +845,60 @@ func (o *outFile) WriteAt(b []byte, off int64) (int, error) {
 	// Dirty only once the data is written, so that the flush clearing the
 	// mark syncs after the write. See flush.
 	o.dirty.Store(true)
+
+	if o.behind != nil && o.unsent.Add(int64(n)) >= writeBehindBytes {
+		select {
+		case o.behind <- struct{}{}:
+		default:
+		}
+	}
+
 	o.users.Add(-1)
 
 	return n, err
+}
+
+// writeBehindBytes is how much is written to a file before the kernel is
+// asked to start writing it out.
+const writeBehindBytes = 8 << 20
+
+// writeBehind has the kernel start writing out what the download has
+// written, a few megabytes at a time, instead of leaving it all to the
+// fsync at the end: on a fast connection that fsync would otherwise find
+// most of the release still in memory and wait for all of it, after the
+// last article has arrived. Nothing is promised by it. The fsync before
+// each checkpoint is what makes data durable, as before; it has less left
+// to do.
+func (d *download) writeBehind(stop <-chan struct{}) {
+	var files []*outFile
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-d.behind:
+		}
+
+		// The files are held like a writer holds them, so that none is
+		// closed under the call.
+		d.filesMu.Lock()
+		for _, o := range d.files {
+			if o.unsent.Load() >= writeBehindBytes {
+				o.users.Add(1)
+				files = append(files, o)
+			}
+		}
+		d.filesMu.Unlock()
+
+		for _, o := range files {
+			o.unsent.Store(0)
+			startWriteback(o.f)
+			o.users.Add(-1)
+		}
+
+		clear(files)
+		files = files[:0]
+	}
 }
 
 // Truncate sets the file's size and gives the file back.
@@ -871,7 +937,7 @@ func (d *download) file(i int) (*outFile, error) {
 		return nil, err
 	}
 
-	o := &outFile{f: f}
+	o := &outFile{f: f, behind: d.behind}
 	o.users.Add(1)
 	d.files[i] = o
 
