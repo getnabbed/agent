@@ -11,7 +11,7 @@
 //	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o armcheck ./bench/armcheck
 //	./armcheck
 //
-// It takes under a minute, uses one core at a time, about 40 MiB of
+// It takes under a minute, uses one core at a time, about 80 MiB of
 // memory, and reads only /proc and /sys. Close other programs first: the
 // numbers are only as quiet as the machine.
 package main

@@ -30,6 +30,7 @@ else
 	packages="./internal/par2 ./internal/engine/usenet ./internal/postproc"
 fi
 
+failed=
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
@@ -40,10 +41,18 @@ for pkg in $packages; do
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go test -c -o "$bin" "$pkg"
 
 	echo "== $pkg on $qemu -cpu $model"
-	(cd "$pkg" && GODEBUG=$mask NABBED_EXPECT_CPU=pi4 "$qemu" -cpu "$model" "$bin" -test.timeout 2h "$@")
+	(cd "$pkg" && GODEBUG=$mask NABBED_EXPECT_CPU=pi4 "$qemu" -cpu "$model" "$bin" -test.timeout 2h "$@") || failed="$failed $pkg"
 done
 
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o "$out/armcheck" ./bench/armcheck
 
 echo "== armcheck on $qemu -cpu $model (emulated: the speeds mean nothing)"
 GODEBUG=$mask "$qemu" -cpu "$model" "$out/armcheck" -t 20ms | grep -v '^ARMCHECK'
+
+# Tests that count connections or articles against a clock can fail on an
+# emulator many times slower than any board: run a failure again, alone,
+# before taking it for one.
+if [ -n "$failed" ]; then
+	echo "FAILED:$failed"
+	exit 1
+fi

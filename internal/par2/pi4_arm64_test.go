@@ -18,11 +18,11 @@ func TestKernelsOnARaspberryPi4(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got, want := active.name, "neon-clmul"; got != want {
+	if got, want := kernels[0].name, "neon-clmul"; got != want {
 		t.Fatalf("got kernel %s, want %s", got, want)
 	}
 
-	if active.deferred == nil {
+	if kernels[0].deferred == nil {
 		t.Fatal("got no deferred kernel, want one")
 	}
 
