@@ -25,7 +25,20 @@ if ! apt-cache policy unrar | grep -q 'Candidate: [0-9]'; then
 	apt update -q
 fi
 
-apt install -y -q --no-install-recommends par2 unrar "$@"
+# Ubuntu 25.04 folded qemu-user-static into qemu-user, whose programs are
+# now the static ones; the old name is left as a virtual package that apt
+# will not install.
+extra=()
+
+for pkg in "$@"; do
+	if [[ "$pkg" == qemu-user-static ]] && ! apt-cache policy "$pkg" | grep -q 'Candidate: [0-9]'; then
+		pkg=qemu-user
+	fi
+
+	extra+=("$pkg")
+done
+
+apt install -y -q --no-install-recommends par2 unrar "${extra[@]}"
 
 par2 -V | head -n 1
 unrar | sed -n 2p
