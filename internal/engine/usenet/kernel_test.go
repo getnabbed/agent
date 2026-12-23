@@ -1,6 +1,7 @@
 package usenet
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"log/slog"
@@ -382,12 +383,29 @@ func TestSelfTestStepsDownFromABrokenKernel(t *testing.T) {
 	}
 }
 
-// The check itself is quick: it runs whenever an engine is made.
+// The check itself is quick: it runs whenever an engine is made. Its cost is
+// a fixed amount of decoding, so the bound is counted in byte-wise decodes of
+// the same payload on this machine, not in milliseconds: an emulated or busy
+// machine is slow at both, and one that is slow at the self-test alone fails.
 func TestSelfTestIsQuick(t *testing.T) {
-	best := time.Hour
+	// The self-test costs 4 to 12 decodes wherever it was measured (amd64,
+	// 386, with the race detector and with coverage).
+	const limit = 50
+
+	payload := selfTestPayload()
+	wire := append(stuffDots(EncodeYEnc("selftest.bin", int64(len(payload)), 1, payload, 1, 1)), ".\r\n"...)
+	br := bufio.NewReaderSize(nil, readBufBytes)
+	one, best := time.Hour, time.Hour
 
 	for range 5 {
 		start := time.Now()
+
+		if _, err := decodeWith(nil, br, wire, len(wire)); err != nil {
+			t.Fatal(err)
+		}
+
+		one = min(one, time.Since(start))
+		start = time.Now()
 
 		for _, k := range kernels[:1] {
 			if err := selfTestKernel(k); err != nil {
@@ -398,10 +416,10 @@ func TestSelfTestIsQuick(t *testing.T) {
 		best = min(best, time.Since(start))
 	}
 
-	t.Logf("self-test of %s: %v (best of 5)", kernels[0].name, best)
+	t.Logf("self-test of %s: %v, one byte-wise decode of its payload: %v (each the best of 5)", kernels[0].name, best, one)
 
-	if !raceEnabled && best > 10*time.Millisecond {
-		t.Fatalf("self-test took %v, want a few milliseconds at most", best)
+	if best > limit*one {
+		t.Fatalf("self-test took %v, want at most %d byte-wise decodes of its payload (%v each)", best, limit, one)
 	}
 }
 
