@@ -143,7 +143,12 @@ and a real fault such as a full disk is reported by the last one.
 
 - **Cancelling:** kernel copies run 4 MiB per call and the import's
   cancellation is checked between calls, as it is between buffers. A
-  clone is one call; cancellation is checked before it.
+  clone is one call; cancellation is checked before it. Whatever made the
+  copy, cancellation is checked again once the bytes are there and once
+  more after the sync, just before the rename. Up to the rename a
+  cancelled import leaves nothing in the library and keeps the download;
+  from the rename on it finishes. A link or a rename of the download
+  itself is not started for a cancelled import.
 - **What stays the same:** every method writes into the same exclusively
   created partial file (on macOS the clone call creates it, and fails if
   the name exists), through the open folder. The permissions, the sync,

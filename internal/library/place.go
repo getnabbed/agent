@@ -65,6 +65,11 @@ type Placement struct {
 // p.Replace the last step fails rather than overwrite a file that appeared
 // meanwhile, and that failure is ErrExists.
 //
+// Cancelling ctx stops a placement that has not yet given the file its
+// name: nothing is left in the library, the download stays, and the error
+// is ctx's. Once the file has its name the placement finishes, and a move
+// still takes the download away.
+//
 // It is safe to call again after a crash: a finished placement is detected
 // and kept.
 func (pol *Policy) Place(ctx context.Context, p Placement) (string, error) {
@@ -131,6 +136,12 @@ func (pol *Policy) place(ctx context.Context, p Placement, by *string) (string, 
 	mode := p.Mode
 	if mode == pb.ImportMode_IMPORT_MODE_AUTO || mode == pb.ImportMode_IMPORT_MODE_UNSPECIFIED {
 		mode = autoMode(p.Torrent, sameDevice(p.Src, d))
+	}
+
+	// A link or a rename is one call that nothing interrupts, and from here
+	// on the download itself is changed. A cancelled import stops before.
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	switch mode {
@@ -324,6 +335,12 @@ func (pol *Policy) copyIntoBy(ctx context.Context, d *folder, name string, p Pla
 		by, err = copyFile(ctx, out, in)
 	}
 
+	// A rung asks about cancellation between its calls, so the last call,
+	// or a clone, may have finished the file after the import was cancelled.
+	if err == nil {
+		err = ctx.Err()
+	}
+
 	if err == nil {
 		// Through the open file, not a path; the umask may have narrowed it.
 		err = out.Chmod(pol.FileMode)
@@ -335,6 +352,13 @@ func (pol *Policy) copyIntoBy(ctx context.Context, d *folder, name string, p Pla
 
 	if cerr := out.Close(); err == nil {
 		err = cerr
+	}
+
+	// The rename below is where the import happens: before it nothing is in
+	// the library and the download is whole, after it the file is placed
+	// whatever comes. The sync may have taken long, so ask once more.
+	if err == nil {
+		err = ctx.Err()
 	}
 
 	if err != nil {
