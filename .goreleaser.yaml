@@ -38,6 +38,7 @@ archives:
       - LICENSE
       - NOTICE
       - README.md
+      - CHANGELOG.md
       - contrib/agent.example.yaml
       - contrib/systemd/nabbed-agent.service
 
@@ -92,14 +93,21 @@ docker_signs:
   - cmd: cosign
     args: ["sign", "${artifact}@${digest}", "--yes"]
 
+# Release notes are the section of CHANGELOG.md for the tag. The release
+# workflow writes it to a file (.github/scripts/changelog.sh notes) and
+# passes it with --release-notes, and GoReleaser then generates nothing.
+#
+# What follows is only the fallback for a release run without that flag: a
+# list of the commits a user would care about. Do not set `disable: true`
+# here; GoReleaser then ignores --release-notes as well and the release is
+# published with no notes.
 changelog:
   use: github
   sort: asc
   filters:
     exclude:
-      - "^docs:"
-      - "^chore:"
-      - "^ci:"
+      - "^Merge "
+      - "^(docs|test|ci|chore|refactor)(\\(.+\\))?!?:"
 
 release:
   github:
