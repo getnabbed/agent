@@ -49,7 +49,7 @@ func (f *fakeNotifier) snapshot() []noticeCall {
 func notifyingEngine(t *testing.T, n Notifier) *Engine {
 	t.Helper()
 
-	e := New(slog.New(slog.DiscardHandler))
+	e := New(slog.New(slog.DiscardHandler), SuiteOptions()...)
 	t.Cleanup(func() { _ = e.Close() })
 	e.SetNotifier(n)
 

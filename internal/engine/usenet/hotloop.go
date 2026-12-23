@@ -3,6 +3,7 @@ package usenet
 import (
 	"bufio"
 	"bytes"
+	"log/slog"
 
 	"github.com/getnabbed/agent/internal/hotloop"
 )
@@ -58,13 +59,12 @@ func Probes() []hotloop.Probe {
 
 	var decode, read []hotloop.Probe
 
-	for _, k := range append([]*kernel{nil}, kernels...) {
-		name := "scalar"
-		if k != nil {
-			name = k.name
-		}
+	// The one marked is what the yenc fast path decodes with.
+	fastest, _ := chooseKernel(true, "", slog.Default())
 
-		selected := k == activeKernel()
+	for _, k := range append([]*kernel{nil}, kernels...) {
+		name := kernelName(k)
+		selected := k == fastest
 
 		a := &articleReader{kern: k}
 		a.reset()

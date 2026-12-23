@@ -100,7 +100,7 @@ func benchDownload(b *testing.B, rtt time.Duration, conns, depth int) {
 			b.Fatal(err)
 		}
 
-		e := New(slog.New(slog.DiscardHandler))
+		e := New(slog.New(slog.DiscardHandler), SuiteOptions()...)
 		p := s.provider("", "", conns)
 		p.Pipeline = depth
 		e.SetProvider("p0", p)

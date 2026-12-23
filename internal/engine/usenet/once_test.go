@@ -349,6 +349,11 @@ func run(t *testing.T, rel release, drop map[string]bool, corrupt map[string]int
 	out.Tree = workTree(t, job.Dir)
 
 	for _, n := range job.Notes.Drain() {
+		// Which fast paths a run took is what the two ways differ in.
+		if n.Code == engine.CodeFastPaths {
+			continue
+		}
+
 		keys := make([]string, 0, len(n.Attrs))
 		for k, v := range n.Attrs {
 			keys = append(keys, k+"="+v)
@@ -1382,6 +1387,8 @@ func TestWriteOnceCrashStates(t *testing.T) {
 				full.Dir = job.Dir
 
 				e := srv.Engine(t, 2)
+				e.SetSinglePass(true)
+
 				if _, err := e.Download(context.Background(), full, nil); err != nil {
 					t.Fatal(err)
 				}

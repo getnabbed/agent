@@ -36,7 +36,7 @@ func flushDownload(t *testing.T) (*download, [][]workItem, [][][]byte) {
 
 	t.Cleanup(func() { _ = data.Close() })
 
-	e := New(slog.New(slog.DiscardHandler))
+	e := New(slog.New(slog.DiscardHandler), SuiteOptions()...)
 	t.Cleanup(func() { _ = e.Close() })
 
 	d := &download{

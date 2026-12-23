@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/getnabbed/agent/internal/engine"
+	"github.com/getnabbed/agent/internal/fast"
 	"github.com/getnabbed/agent/internal/par2"
 	pb "github.com/getnabbed/agent/pkg/proto/nabbed/agent/v2"
 )
@@ -52,13 +53,18 @@ type Engine struct {
 	// transfers holds a token for each article in flight; see maxTransfers.
 	transfers chan struct{}
 
-	// singlePass makes a release download hash its files while it writes
-	// them and write stored RAR sets straight into the files they hold;
-	// see single.go. NABBED_USENET_WRITE_ONCE=0 turns it off.
-	singlePass bool
-	// writeOnce lets the single pass write a stored RAR set straight into
-	// the files it holds; see direct.go.
-	writeOnce bool
+	// fast names the fast paths that are on; see Option. With none, a
+	// download runs as it did in v0.2.2: no probe, the articles in the
+	// NZB's order, one request at a time on a connection.
+	fast fast.Set
+	// kern is the yEnc kernel every connection decodes with, nil for the
+	// byte-wise reader alone, and kernFailed names the kernels that failed
+	// their check when it was chosen.
+	kern       *kernel
+	kernFailed []string
+	// noHasher is set when the MD5 routine that hashes files while they
+	// are written failed its check: see WithoutHashing.
+	noHasher bool
 
 	proofMu sync.Mutex
 	proofs  []*Proof
@@ -78,27 +84,90 @@ type registered struct {
 	pool *pool
 }
 
+// Option changes how an Engine made by New works.
+type Option func(*options)
+
+type options struct {
+	fast     fast.Set
+	kernel   string
+	noHasher bool
+}
+
+// WithFast turns the given fast paths on. The engine goes by yenc,
+// pipelining, hash-while-writing, write-once and stop-early; without the
+// option all are off.
+func WithFast(on fast.Set) Option {
+	return func(o *options) { o.fast, _ = on.Resolve() }
+}
+
+// WithYEncKernel names the yEnc kernel to decode with, whether the yenc
+// fast path is on or off: one of KernelNames. Empty and "auto" leave the
+// choice to the fast path. It is for diagnosis.
+func WithYEncKernel(name string) Option {
+	return func(o *options) { o.kernel = name }
+}
+
+// WithoutHashing keeps files from being hashed while they are written
+// even when the fast paths ask for it, because the MD5 routine that does
+// it failed its check (par2.Selection.HasherOK). Writing a RAR set once
+// depends on that hashing and is given up with it.
+func WithoutHashing() Option {
+	return func(o *options) { o.noHasher = true }
+}
+
 // New returns an Engine with no providers. Call Close to release
 // connections.
-func New(log *slog.Logger) *Engine {
+func New(log *slog.Logger, opts ...Option) *Engine {
 	if log == nil {
 		log = slog.Default()
 	}
 
-	e := &Engine{
-		timeout:    60 * time.Second,
-		backoff:    dialBackoff,
-		log:        log.With("engine", "usenet"),
-		transfers:  make(chan struct{}, maxTransfers),
-		singlePass: os.Getenv(writeOnceEnv) != "0",
-		writeOnce:  os.Getenv(writeOnceEnv) != "0",
-		stop:       make(chan struct{}),
-		stopped:    make(chan struct{}),
+	var o options
+	for _, opt := range opts {
+		opt(&o)
 	}
+
+	e := &Engine{
+		timeout:   60 * time.Second,
+		backoff:   dialBackoff,
+		log:       log.With("engine", "usenet"),
+		transfers: make(chan struct{}, maxTransfers),
+		fast:      o.fast,
+		noHasher:  o.noHasher,
+		stop:      make(chan struct{}),
+		stopped:   make(chan struct{}),
+	}
+
+	e.kern, e.kernFailed = chooseKernel(o.fast.Has(fast.YEnc), o.kernel, e.log)
 
 	go e.janitor()
 
 	return e
+}
+
+// Fast returns the fast paths the engine was made with.
+func (e *Engine) Fast() fast.Set { return e.fast }
+
+// YEncKernel returns the name of the kernel articles are decoded with,
+// and the names of the faster ones that failed their check.
+func (e *Engine) YEncKernel() (name string, failed []string) {
+	return kernelName(e.kern), slices.Clone(e.kernFailed)
+}
+
+// on reports whether fast path p is on for this engine.
+func (e *Engine) on(p fast.Set) bool {
+	if e.noHasher && p&(fast.HashWhileWriting|fast.WriteOnce) != 0 {
+		return false
+	}
+
+	return e.fast.Has(p)
+}
+
+// probes reports whether a release download that starts from nothing
+// first fetches the ends of every file (single.go): when any of the fast
+// paths that go by what those articles hold is on.
+func (e *Engine) probes() bool {
+	return e.on(fast.HashWhileWriting) || e.on(fast.WriteOnce) || e.on(fast.StopEarly)
 }
 
 // transferSlot waits for one of the maxTransfers slots and returns the func
@@ -158,6 +227,22 @@ func (e *Engine) pool(id string) *pool {
 func (e *Engine) SetProvider(id string, p Provider) {
 	pl := newPool(p, e.timeout, e.log)
 	pl.backoff = e.backoff
+
+	// With pipelining off a connection carries one request at a time, as
+	// it always did. A depth the provider's own settings name stands.
+	if p.Pipeline == 0 && !e.on(fast.Pipelining) {
+		pl.pipe = pipeState{depth: 1}
+	}
+
+	dial := pl.dial
+	pl.dial = func(ctx context.Context) (*conn, error) {
+		c, err := dial(ctx)
+		if c != nil {
+			c.articles.kern = e.kern
+		}
+
+		return c, err
+	}
 	pl.onChange = func() {
 		if fn := e.hook.Load(); fn != nil {
 			(*fn)(id)
@@ -365,6 +450,7 @@ func (e *Engine) start(ctx context.Context, job engine.Job, ckptName string, wan
 		ids:    e.sourceIDs(route),
 		served: map[*pool]*atomic.Int64{},
 		notes:  job.Notes,
+		paths:  &engine.Paths{},
 		main:   main,
 	}
 
@@ -471,6 +557,9 @@ type download struct {
 	ids    map[*pool]string
 	served map[*pool]*atomic.Int64
 	notes  *engine.Notes
+	// paths collects the fast paths the run took and gave up; see
+	// notePaths.
+	paths *engine.Paths
 	// main is set for a release download, not a fetch of recovery volumes.
 	main bool
 
@@ -577,7 +666,7 @@ func (d *download) run(ctx context.Context, progress func(engine.Progress)) (*en
 	// A run that starts from nothing learns what the files are from their
 	// first articles before it fetches the rest. A resumed one carries on
 	// the way it began.
-	if d.main && d.e.singlePass && !resumed && d.direct == nil {
+	if d.main && d.e.probes() && !resumed && d.direct == nil {
 		var put []deferred
 
 		work, included, put = d.single(ctx, cancel, included)
@@ -655,6 +744,7 @@ func (d *download) run(ctx context.Context, progress func(engine.Progress)) (*en
 
 	if d.main {
 		d.noteRun(result.MissingArticles)
+		d.notePaths(resumed)
 	}
 
 	if err := d.closeFiles(); err != nil {

@@ -17,6 +17,7 @@ import (
 
 	"github.com/getnabbed/agent/internal/engine"
 	"github.com/getnabbed/agent/internal/engine/usenet"
+	"github.com/getnabbed/agent/internal/fast"
 	"github.com/getnabbed/agent/internal/par2"
 	"github.com/getnabbed/agent/internal/par2/par2test"
 	"github.com/getnabbed/agent/internal/postproc"
@@ -224,7 +225,7 @@ func TestSinglePassHashesWhileWriting(t *testing.T) {
 	} {
 		srv := usenet.NewTestServer(t)
 		job := srv.Post(t, files, 10_000, c.drop)
-		e := srv.Engine(t, 6)
+		e := srv.EngineWith(t, 6, fast.HashWhileWriting)
 
 		res, err := e.Download(context.Background(), job, nil)
 		if err != nil {
@@ -310,7 +311,7 @@ func TestSinglePassSliceSizes(t *testing.T) {
 
 				srv := usenet.NewTestServer(t)
 				job := srv.Post(t, files, article, drop)
-				e := srv.Engine(t, 6)
+				e := srv.EngineWith(t, 6, fast.HashWhileWriting)
 
 				if _, err := e.Download(context.Background(), job, nil); err != nil {
 					t.Fatal(err)
@@ -338,7 +339,7 @@ func TestSinglePassSliceSizes(t *testing.T) {
 				// hashing: the file is repaired.
 				srv = usenet.NewTestServer(t)
 				job = srv.Post(t, files, article, drop)
-				e = srv.Engine(t, 6)
+				e = srv.EngineWith(t, 6, fast.HashWhileWriting)
 
 				res, err := e.Download(context.Background(), job, nil)
 				if err != nil {

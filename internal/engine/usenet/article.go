@@ -122,7 +122,7 @@ type articleReader struct {
 	err error
 }
 
-func newArticleReader() *articleReader { return &articleReader{kern: activeKernel()} }
+func newArticleReader() *articleReader { return &articleReader{kern: baseKernel} }
 
 var partPool = sync.Pool{New: func() any { return &Part{Data: make([]byte, 0, partBufBytes), pooled: true} }}
 
