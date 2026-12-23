@@ -179,6 +179,10 @@ func TestPlaceCancelLatency(t *testing.T) {
 		if ents, _ := os.ReadDir(media); len(ents) != 0 {
 			t.Fatalf("cancelled after %v: got %d files left in the library", after, len(ents))
 		}
+
+		if left := partials(t, srcDir); len(left) != 0 {
+			t.Fatalf("cancelled after %v: got partial copies left beside the download: %v", after, left)
+		}
 	}
 
 	if worst > time.Second {

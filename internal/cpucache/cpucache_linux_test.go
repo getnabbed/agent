@@ -28,7 +28,12 @@ func tree(t *testing.T, caches [][4]string, midrReg, cpuinfo string) {
 		idx := filepath.Join(dir, "cache", "index"+strconv.Itoa(i))
 		write(filepath.Join(idx, "level"), c[0])
 		write(filepath.Join(idx, "type"), c[1])
-		write(filepath.Join(idx, "shared_cpu_list"), c[3])
+
+		// "absent" leaves the file out, as a kernel that does not know the
+		// sharing may.
+		if c[3] != "absent" {
+			write(filepath.Join(idx, "shared_cpu_list"), c[3])
+		}
 
 		if c[2] != "" {
 			write(filepath.Join(idx, "size"), c[2])
@@ -71,6 +76,26 @@ func TestDetect(t *testing.T) {
 			midr:    "0x00000000410fd083",
 			cpuinfo: pi4CPUInfo,
 			want:    Sizes{L1D: 32 << 10, L2: 1 << 20, L2Shared: 4, Source: "midr", Core: "cortex-a72"},
+		},
+		{
+			name:    "a Raspberry Pi 4 whose kernel knows the sizes and gives an empty sharing list",
+			caches:  [][4]string{{"1", "Data", "32K", "0"}, {"1", "Instruction", "48K", "0"}, {"2", "Unified", "1024K", ""}},
+			midr:    "0x00000000410fd083",
+			cpuinfo: pi4CPUInfo,
+			want:    Sizes{L1D: 32 << 10, L2: 1 << 20, L2Shared: 4, Source: "midr", Core: "cortex-a72"},
+		},
+		{
+			name:    "a Raspberry Pi 4 whose kernel knows the sizes and has no sharing list",
+			caches:  [][4]string{{"1", "Data", "32K", "0"}, {"1", "Instruction", "48K", "0"}, {"2", "Unified", "1024K", "absent"}},
+			midr:    "0x00000000410fd083",
+			cpuinfo: pi4CPUInfo,
+			want:    Sizes{L1D: 32 << 10, L2: 1 << 20, L2Shared: 4, Source: "midr", Core: "cortex-a72"},
+		},
+		{
+			name:    "an unknown core whose kernel does not say who shares the second level",
+			caches:  [][4]string{{"1", "Data", "48K", "0"}, {"2", "Unified", "2048K", "absent"}},
+			cpuinfo: "processor\t: 0\n",
+			want:    fallback,
 		},
 		{
 			name:    "a Raspberry Pi 4 with nothing but /proc/cpuinfo",

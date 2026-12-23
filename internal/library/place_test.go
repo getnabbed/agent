@@ -81,6 +81,11 @@ func TestPlaceModes(t *testing.T) {
 		if left := partials(t, filepath.Dir(dst)); len(left) != 0 {
 			t.Fatalf("%v: got partial files left behind: %v", tc.mode, left)
 		}
+
+		// A clone is made beside the download, not in the library.
+		if left := partials(t, filepath.Dir(src)); len(left) != 0 {
+			t.Fatalf("%v: got partial files left beside the download: %v", tc.mode, left)
+		}
 	}
 }
 
@@ -173,6 +178,8 @@ func TestCancelledCopyLeavesNothing(t *testing.T) {
 	if ents, _ := os.ReadDir(media); len(ents) != 0 {
 		t.Fatalf("got %d files after a cancelled copy", len(ents))
 	}
+
+	wantNoPartials(t, media, src)
 }
 
 // partials lists the partial copies in dir.
@@ -317,7 +324,7 @@ func TestFolderNeverReplacesWithoutAsking(t *testing.T) {
 	}{
 		{"link", func() error { return d.link(src, "ep.mkv", false) }},
 		{"move", func() error { return d.move(src, "ep.mkv", false) }},
-		{"commit", func() error { return d.commit(tmp, "ep.mkv", false) }},
+		{"commit", func() error { return d.commit(&partial{dir: d, name: tmp}, "ep.mkv", false) }},
 	} {
 		if err := step.run(); !errors.Is(err, fs.ErrExist) {
 			t.Errorf("%s: got %v, want fs.ErrExist", step.name, err)
@@ -333,11 +340,62 @@ func TestFolderNeverReplacesWithoutAsking(t *testing.T) {
 	}
 
 	// Asked to replace, the commit does.
-	if err := d.commit(tmp, "ep.mkv", true); err != nil {
+	if err := d.commit(&partial{dir: d, name: tmp}, "ep.mkv", true); err != nil {
 		t.Fatal(err)
 	}
 
 	if got, _ := os.ReadFile(taken); string(got) != "new" {
 		t.Fatalf("got %q after replacing", got)
 	}
+}
+
+// A copy made in another folder, as a clone is made beside its download,
+// is committed by one rename from there, with the same refusal to replace.
+func TestCommitFromAnotherFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows commits only from the destination folder")
+	}
+
+	_, media, src := placeSetup(t)
+	d, beside := openTestFolder(t, media), openTestFolder(t, filepath.Dir(src))
+
+	taken := filepath.Join(media, "ep.mkv")
+	if err := os.WriteFile(taken, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	part := &partial{dir: beside, name: partialName("video.mkv")}
+	made := filepath.Join(filepath.Dir(src), part.name)
+
+	if err := os.WriteFile(made, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := d.commit(part, "ep.mkv", false); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("got %v, want fs.ErrExist", err)
+	}
+
+	wantFile(t, taken, []byte("old"))
+	wantFile(t, made, []byte("new"))
+
+	if err := d.commit(part, "free.mkv", false); err != nil {
+		t.Fatal(err)
+	}
+
+	wantFile(t, filepath.Join(media, "free.mkv"), []byte("new"))
+
+	if exists(made) {
+		t.Fatal("got the copy still beside the download after the commit")
+	}
+
+	// Asked to replace, the commit does.
+	if err := os.WriteFile(made, []byte("newer"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := d.commit(part, "ep.mkv", true); err != nil {
+		t.Fatal(err)
+	}
+
+	wantFile(t, taken, []byte("newer"))
 }

@@ -2,10 +2,7 @@
 
 package library
 
-import (
-	"errors"
-	"os"
-)
+import "os"
 
 // kernelRungs is empty here: the read and write loop does every copy.
 //
@@ -14,8 +11,8 @@ import (
 // The loop writes through the open folder instead (see place_windows.go).
 var kernelRungs []rung
 
-// cloneNew is not available here.
-func cloneNew(*os.File, *folder, string) error { return errors.ErrUnsupported }
+// cloneNew is nil here: no clone is made under a new name.
+var cloneNew func(in *os.File, d *folder, name string) error
 
 // touch is for clones made by cloneNew.
 func touch(*os.File) {}
