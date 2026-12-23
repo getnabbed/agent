@@ -34,12 +34,14 @@ import (
 	"github.com/getnabbed/agent/internal/par2"
 )
 
-// result is one timed implementation.
+// result is one timed implementation. Bytes is what one run of it handles:
+// with -runs, an emulator's count of instructions divides by it.
 type result struct {
 	Loop     string  `json:"loop"`
 	Kernel   string  `json:"kernel"`
 	Selected bool    `json:"selected,omitempty"`
 	MBps     float64 `json:"mbps"`
+	Bytes    int64   `json:"bytes"`
 	Note     string  `json:"note,omitempty"`
 }
 
@@ -107,7 +109,7 @@ func run(w io.Writer, only string, window time.Duration, runs int, jsonOnly, lis
 			continue
 		}
 
-		res := result{Loop: p.Loop, Kernel: p.Kernel, Selected: p.Selected, Note: p.Note}
+		res := result{Loop: p.Loop, Kernel: p.Kernel, Selected: p.Selected, Bytes: p.Bytes, Note: p.Note}
 
 		switch {
 		case list:
