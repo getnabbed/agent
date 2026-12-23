@@ -535,7 +535,8 @@ func TestWriteOnceStagesVolumesWhoseHeadersAreMissing(t *testing.T) {
 // Several volumes cannot be read: next to each other, apart with a
 // readable one between them whose place then hangs on both, at both ends
 // of the set, and all but one. Payload is missing as well, in a volume
-// that cannot be read and in one that is written once.
+// that cannot be read and in one that is written once, and a volume is
+// missing altogether, so that repair makes its file from nothing.
 func TestWriteOnceStagesSeveralVolumes(t *testing.T) {
 	for _, name := range damageSets {
 		f := loadFixture(t, name)
@@ -567,6 +568,13 @@ func TestWriteOnceStagesSeveralVolumes(t *testing.T) {
 				return out
 			}()},
 			{"headers and payload of one", []lost{{1, 1}, {1, 2}, {1, 3}}},
+			{"every article of one", func() (out []lost) {
+				for p := 1; p <= f.parts(1); p++ {
+					out = append(out, lost{1, p})
+				}
+
+				return out
+			}()},
 			{"headers of one, payload of others", []lost{{2, 1}, {0, 2}, {1, 3}, {last - 1, 2}}},
 		} {
 			t.Run(name+"/"+c.name, func(t *testing.T) {
