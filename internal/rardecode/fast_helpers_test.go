@@ -303,8 +303,10 @@ func run(im impl, open func() (*archive, error), mode readMode, limit int64, kee
 	return walk(a, mode, limit, keep)
 }
 
-// sameCalls counts the calls of sampled.
-var sameCalls atomic.Int64
+// sameCalls counts the calls of sampled, apart for each number of
+// decoders compared: each list of decoders takes its own turns, whatever
+// is compared in between.
+var sameCalls [8]atomic.Int64
 
 // sampled returns the decoders and the ways of reading that one comparison
 // uses: all of them, unless the race detector and coverage are both on
@@ -313,22 +315,28 @@ var sameCalls atomic.Int64
 // Every test here decodes on one goroutine, so the race detector has
 // nothing to find in it; what it does is make coverage, which counts
 // every block of this package's decoding loops, cost a synchronised atomic
-// for each count. Six decodings of one archive, upstream's and this
-// package's two each read two ways, took five minutes for the suite
-// there. So there a comparison is upstream against one of this package's
-// decoders, read one way, and each call takes the next of the four
-// pairings: over the hundreds of archives the suite decodes, both
-// decoders and both ways of reading still meet every kind of archive. A
-// plain run, and one under the race detector alone, compares all six
-// every time.
+// for each count. Decoding every archive with every decoder, read both
+// ways, took five minutes for the suite there. So there a comparison is
+// the first decoder of the list, which is the reference, against one of
+// the others, read one way; each call takes the next pairing, so the
+// decoders and the ways of reading all take part, each with a share of
+// the archives. Two decoders are both kept. Which archive meets which
+// pairing follows from the order of the calls and is the same in every
+// run: this is a sample, not the proof. The proof is a plain run, or one
+// under the race detector alone, which compare everything every time.
 func sampled(impls []impl, modes []readMode) ([]impl, []readMode) {
-	if !testsize.Reduced() || len(impls) != 3 {
+	if !testsize.Reduced() {
 		return impls, modes
 	}
 
-	k := int(sameCalls.Add(1) - 1)
+	k := int(sameCalls[min(len(impls), len(sameCalls)-1)].Add(1) - 1)
+	mode := modes[k%len(modes)]
 
-	return []impl{impls[0], impls[1+k%2]}, []readMode{modes[k/2%len(modes)]}
+	if others := impls[1:]; len(others) > 1 {
+		impls = []impl{impls[0], others[k/len(modes)%len(others)]}
+	}
+
+	return impls, []readMode{mode}
 }
 
 // same fails the test unless every implementation gives the same trace
