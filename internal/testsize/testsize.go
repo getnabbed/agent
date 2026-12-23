@@ -23,11 +23,24 @@
 // test-kernels.sh).
 package testsize
 
-import "testing"
+import (
+	"flag"
+	"testing"
+)
 
 // Reduced reports whether tests are to do less work: the race detector and
 // atomic coverage counters are both on in this test binary.
+//
+// A test binary learns its coverage mode when it starts, after every
+// package has initialised its variables. Asked before that, Reduced could
+// only say no, and the test would run in full where it must not: it
+// panics instead. Ask from a test or from TestMain, not from the
+// initialiser of a package-level variable.
 func Reduced() bool {
+	if flag.Lookup("test.run") == nil {
+		panic("testsize: asked before the tests started; call it from a test or from TestMain, not from a package-level initialiser")
+	}
+
 	return raceEnabled && testing.CoverMode() == "atomic"
 }
 
