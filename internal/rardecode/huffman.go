@@ -6,9 +6,10 @@ import (
 )
 
 const (
-	maxCodeLength = 15 // maximum code length in bits
-	maxQuickBits  = 10
-	maxQuickSize  = 1 << maxQuickBits
+	maxCodeLength  = 15 // maximum code length in bits
+	maxQuickBits   = 10
+	smallQuickBits = maxQuickBits - 3 // for tables of fewer than 298 symbols
+	maxQuickSize   = 1 << maxQuickBits
 )
 
 var (
@@ -24,6 +25,7 @@ type huffmanDecoder struct {
 	quickbits uint8
 	quicklen  [maxQuickSize]uint8
 	quicksym  [maxQuickSize]uint16
+	quick     [maxQuickSize]uint16 // quicksym<<4 | quicklen where readSym takes its quick path, else 0
 }
 
 func (h *huffmanDecoder) init(codeLengths []byte) {
@@ -65,7 +67,7 @@ func (h *huffmanDecoder) init(codeLengths []byte) {
 	if len(codeLengths) >= 298 {
 		h.quickbits = maxQuickBits
 	} else {
-		h.quickbits = maxQuickBits - 3
+		h.quickbits = smallQuickBits
 	}
 
 	bits := uint8(1)
@@ -85,6 +87,12 @@ func (h *huffmanDecoder) init(codeLengths []byte) {
 			h.quicksym[i] = h.symbol[pos]
 		} else {
 			h.quicksym[i] = 0
+		}
+
+		if v < h.limit[h.quickbits] {
+			h.quick[i] = h.quicksym[i]<<4 | uint16(bits)
+		} else {
+			h.quick[i] = 0
 		}
 	}
 }

@@ -23,7 +23,7 @@ func (d *decoder20) version() int { return decode20Ver }
 // init intializes the decoder for decoding a new file.
 func (d *decoder20) init(f archiveFile, reset bool, size int64, ver int) {
 	if d.br == nil {
-		d.br = newRarBitReader(f)
+		d.br = newBufferedRarBitReader(f)
 	} else {
 		d.br.reset(f)
 	}

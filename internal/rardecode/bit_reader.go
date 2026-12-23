@@ -12,10 +12,11 @@ type bitReader interface {
 
 // rar5BitReader is a bitReader that reads bytes from a byteReader and stops with io.EOF after l bits.
 type rar5BitReader struct {
-	r byteReader
-	v int   // cache of bits read from r
-	l int   // number of bits (not cached) that can be read from r
-	n uint8 // number of unread bits in v
+	r  byteReader
+	in input // packed data read ahead from r
+	v  int   // cache of bits read from r
+	l  int   // number of bits (not cached) that can be read from r
+	n  uint8 // number of unread bits in v
 }
 
 func (r *rar5BitReader) unreadBits(n uint8) { r.n += n }
@@ -23,7 +24,7 @@ func (r *rar5BitReader) unreadBits(n uint8) { r.n += n }
 // ReadByte reads and returns a single byte. If no byte is available, returns an error.
 func (r *rar5BitReader) ReadByte() (byte, error) {
 	if r.n == 0 {
-		return r.r.ReadByte()
+		return r.in.ReadByte()
 	}
 	b, err := r.readBits(8)
 	return byte(b), err
@@ -31,6 +32,7 @@ func (r *rar5BitReader) ReadByte() (byte, error) {
 
 func (r *rar5BitReader) reset(br byteReader) {
 	r.r = br
+	r.in.reset(br)
 }
 
 // setLimit sets the maximum bit count that can be read.
@@ -47,7 +49,7 @@ func (r *rar5BitReader) readBits(n uint8) (int, error) {
 			// reached bits limit
 			return 0, io.EOF
 		}
-		c, err := r.r.ReadByte()
+		c, err := r.in.ReadByte()
 		if err != nil {
 			if err == io.EOF {
 				// io.EOF before we reached bit limit
@@ -73,13 +75,18 @@ func (r *rar5BitReader) readBits(n uint8) (int, error) {
 // rarBitReader wraps an io.ByteReader to perform various bit and byte
 // reading utility functions used in RAR file processing.
 type rarBitReader struct {
-	r byteReader
-	v int
-	n uint8
+	r  byteReader
+	in *input // packed data read ahead from r, if set
+	v  int
+	n  uint8
 }
 
 func (r *rarBitReader) reset(br byteReader) {
 	r.r = br
+	if r.in != nil {
+		r.in.reset(br)
+		r.r = r.in
+	}
 	r.n = 0
 	r.v = 0
 }
@@ -170,4 +177,12 @@ func (r *rarBitReader) Read(p []byte) (int, error) {
 
 func newRarBitReader(r byteReader) *rarBitReader {
 	return &rarBitReader{r: r}
+}
+
+// newBufferedRarBitReader returns a rarBitReader that reads r in large
+// pieces. Nothing else may read from r while it is in use.
+func newBufferedRarBitReader(r byteReader) *rarBitReader {
+	br := &rarBitReader{in: new(input)}
+	br.reset(r)
+	return br
 }

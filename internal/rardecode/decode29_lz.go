@@ -231,6 +231,12 @@ func (d *lz29Decoder) decodeOffset(i int) error {
 // fill window until full, error, filter found or end of block.
 func (d *lz29Decoder) fill(dr *decodeReader) ([]byte, error) {
 	for dr.notFull() {
+		if fastDecode {
+			d.fillFast(dr)
+			if !dr.notFull() {
+				break
+			}
+		}
 		sym, err := d.mainDecoder.readSym(d.br)
 		if err != nil {
 			return nil, err

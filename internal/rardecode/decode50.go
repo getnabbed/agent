@@ -277,6 +277,12 @@ func (d *decoder50) decodeOffset(dr *decodeReader, i int) error {
 
 func (d *decoder50) fill(dr *decodeReader) error {
 	for dr.notFull() {
+		if fastDecode {
+			d.fillFast(dr)
+			if !dr.notFull() {
+				break
+			}
+		}
 		sym, err := d.mainDecoder.readSym(&d.br)
 		if err == nil {
 			switch {
