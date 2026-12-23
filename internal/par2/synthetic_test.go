@@ -236,6 +236,12 @@ func (s synthetic) intact(t *testing.T, dir string) {
 	}
 }
 
+// heavyWork is how many bytes of multiplication (lost slices times the
+// set) make a shape too slow for the race detector, which multiplies the
+// cost of the scalar reference these tests lean on. The same code runs on
+// smaller shapes, and without the detector the large ones run too.
+const heavyWork = 100 << 20
+
 func exponentRange(first, n int) []uint32 {
 	out := make([]uint32, n)
 	for i := range out {
@@ -270,27 +276,50 @@ func TestRepairSyntheticSets(t *testing.T) {
 		{sliceSize: 16384, files: 3, size: 400000, recovery: 12, lose: 12, memory: 400000, workers: 4, pairedHashes: true},
 		{sliceSize: 70000, files: 2, size: 500000, recovery: 5, lose: 3, workers: 5, firstExp: 65000},
 		{sliceSize: 100, files: 12, size: 4000, recovery: 300, lose: 290, workers: 4, pairedHashes: true}, // most of the set
+		// One, two, 31, 120 and 500 lost slices, in slices of whole blocks
+		// of the packed kernels and not, some with every recovery slice
+		// needed. 500 accumulators take the smallest tiles.
+		{sliceSize: 2048, files: 4, size: 100000, recovery: 3, lose: 1, workers: 4},
+		{sliceSize: 716, files: 5, size: 30000, recovery: 2, lose: 2, workers: 3, pairedHashes: true},
+		{sliceSize: 1280, files: 8, size: 60000, recovery: 40, lose: 31, workers: 4},
+		{sliceSize: 4228, files: 10, size: 200000, recovery: 120, lose: 120, workers: 4, pairedHashes: true},
+		{sliceSize: 2176, files: 30, size: 80000, recovery: 500, lose: 500, workers: 4},
+		{sliceSize: 2180, files: 30, size: 80000, recovery: 510, lose: 500, memory: 2 << 20, workers: 2, pairedHashes: true}, // batches of one
 	}
 
 	for n, sh := range shapes {
+		if raceBuild && sh.lose*sh.files*sh.size > heavyWork {
+			continue
+		}
+
+		// The reference encoder is slow; its recovery slices are made once
+		// for a shape and every kernel repairs a copy.
+		s := newSynthetic(rand.New(rand.NewPCG(uint64(n), 99)), sh.sliceSize, sh.files, sh.size, exponentRange(sh.firstExp, sh.recovery))
+		pristine := t.TempDir()
+		set := s.write(t, pristine)
+
 		eachKernel(t, func(t *testing.T, k *kernel) {
 			useKernel(t, k)
 
-			old := md5Paired
+			old, wide := md5Paired, md5Wide
 			md5Paired = sh.pairedHashes
 
-			t.Cleanup(func() { md5Paired = old })
+			// Repaired files are proven in step where the processor can,
+			// and two at a time or singly in every third shape.
+			md5Wide = wide && n%3 != 0
 
-			rng := rand.New(rand.NewPCG(uint64(n), 99))
-			s := newSynthetic(rng, sh.sliceSize, sh.files, sh.size, exponentRange(sh.firstExp, sh.recovery))
+			t.Cleanup(func() { md5Paired, md5Wide = old, wide })
+
 			dir := t.TempDir()
-			set := s.write(t, dir)
+			if err := os.CopyFS(dir, os.DirFS(pristine)); err != nil {
+				t.Fatal(err)
+			}
 
 			if rep := verify(t, dir, set, s.names...); !rep.Complete() {
 				t.Fatalf("shape %d: got an undamaged set verifying as %+v", n, rep.Files)
 			}
 
-			lost := s.hurt(t, rng, dir, sh.lose)
+			lost := s.hurt(t, rand.New(rand.NewPCG(uint64(n), 98)), dir, sh.lose)
 
 			rep, err := repairDir(t, dir, set, s.names, RepairOptions{Memory: sh.memory, Workers: sh.workers})
 			if err != nil {
@@ -466,9 +495,19 @@ func TestRepairAgainstPar2cmdline(t *testing.T) {
 		{sliceSize: 4096, files: 3, size: 300000, recovery: 25, lose: 20},
 		{sliceSize: 32768, files: 5, size: 900000, recovery: 20, lose: 20, memory: 300000},
 		{sliceSize: 262144, files: 2, size: 3 << 20, recovery: 6, lose: 4},
+		{sliceSize: 8192, files: 3, size: 500000, recovery: 1, lose: 1},
+		{sliceSize: 1028, files: 4, size: 90000, recovery: 3, lose: 2},
+		{sliceSize: 3072, files: 9, size: 150000, recovery: 31, lose: 31},
+		{sliceSize: 4100, files: 12, size: 250000, recovery: 130, lose: 120},
+		{sliceSize: 2048, files: 30, size: 120000, recovery: 500, lose: 500},
+		{sliceSize: 8192, files: 30, size: 300000, recovery: 500, lose: 500, memory: 3500000}, // two passes
 	}
 
 	for n, sh := range shapes {
+		if raceBuild && sh.lose*sh.files*sh.size > heavyWork {
+			continue
+		}
+
 		rng := rand.New(rand.NewPCG(uint64(n), 7))
 		s := newSynthetic(rng, sh.sliceSize, sh.files, sh.size, nil)
 		pristine := t.TempDir()

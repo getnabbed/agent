@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"slices"
 	"sync"
@@ -16,12 +17,20 @@ import (
 const (
 	// defaultMemory bounds repair buffers when RepairOptions.Memory is 0.
 	defaultMemory = 256 << 20
+	// minBatch is the batch repair makes room for before it takes more of
+	// each slice in a pass, and maxBatch the most it reads at a time.
+	minBatch = 16
+	maxBatch = 256
 	// minChunk is the smallest part of a slice processed per pass.
 	minChunk = 4 << 10
 	// spareRows are recovery slices offered beyond the minimum, so a
 	// combination that happens to be singular can be swapped out.
 	spareRows = 32
 )
+
+// repairKernelHook, when set, is told which kernel a repair runs on. Tests
+// use it to see what the exported entry point really does.
+var repairKernelHook func(*kernel)
 
 var (
 	// ErrNotEnoughRecovery means the damage needs more recovery slices than
@@ -96,8 +105,16 @@ type repairJob struct {
 	batch   int
 	workers int
 	kernel  *kernel
-	acc     [][]byte    // one accumulator per equation, chunk bytes each
-	spare   [2][][]byte // two sets of batch buffers, chunk bytes each
+	comb    *combiner
+	// tile is the tile size of every grid of the job.
+	tile int
+	// acc is the accumulators: a grid of one row per equation, chunk bytes
+	// each.
+	acc []byte
+	// spare is two sets of batch buffers of chunk bytes, each set one run
+	// of memory, which rows cuts into buffers.
+	spare [2][]byte
+	bufs  [2][][]byte
 }
 
 // Repair rebuilds the damaged and missing files in rep, which Verify
@@ -125,6 +142,10 @@ func Repair(ctx context.Context, root *os.Root, set *Set, rep *Report, o RepairO
 		j.open = func(name string, flag int, perm os.FileMode) (RepairFile, error) {
 			return root.OpenFile(name, flag, perm)
 		}
+	}
+
+	if repairKernelHook != nil {
+		repairKernelHook(j.kernel)
 	}
 
 	var fix []FileResult // files to rewrite, with the path to use
@@ -252,41 +273,86 @@ func (j *repairJob) plan(recovery []RecoverySlice, memory int64) error {
 
 	j.inv, j.rows = inv, chosen
 
-	// k accumulators and two batches of buffers: one being read while the
-	// other is used, and later the rebuilt slices. Whole slices in one pass
-	// if they fit, with smaller batches if need be; otherwise full batches
-	// of as much of each slice as fits, down to the minimum.
-	avail := memory - matrix
-	j.batch = maxBatch
-
-	if fit := avail/j.size - int64(k); fit >= 2 {
-		j.batch = int(min(fit/2, maxBatch))
-		j.chunk = j.size
-
-		return nil
-	}
-
-	chunk := (avail / int64(k+2*j.batch)) &^ 3
-	if chunk < minChunk {
-		chunk, j.batch = minChunk, 1
-	}
-
-	j.chunk = min(chunk, j.size)
+	// The accumulators are one run of memory, which on a 32-bit platform
+	// cannot be as large as a caller may allow.
+	j.sizeBuffers(k, min(memory-matrix, math.MaxInt/2))
 
 	return nil
 }
 
-// allocate makes the buffers plan sized.
-func (j *repairJob) allocate() {
-	j.acc = buffers(len(j.rows), j.chunk)
-	j.spare[0] = buffers(j.batch, j.chunk)
-	j.spare[1] = buffers(j.batch, j.chunk)
+// sizeBuffers sizes the buffers for k lost slices within avail bytes: k
+// accumulators and two batches of buffers, one being read while the other
+// is used, and later the rebuilt slices, with the kernel's table for a
+// batch.
+//
+// The accumulators are fetched from memory and written back once per batch,
+// so a batch is as large as fits, up to half of k. Adding 500 slices of
+// 716,800 bytes to 120 accumulators on four cores took 195 ms in batches of
+// 16, 142 ms in batches of 30, 125 ms in batches of 60 and 113 ms in batches
+// of 125: beyond half of k a tenth of the time is left to gain, for half as
+// much memory again. Whole slices in one pass if they fit,
+// with smaller batches if need be; otherwise the fewest passes that leave
+// room for a batch of minBatch, down to the minimum chunk.
+func (j *repairJob) sizeBuffers(k int, avail int64) {
+	// What the kernel's table costs for each input slice of a batch. It
+	// grows a group of inputs at a time, so one group is set aside for a
+	// batch whose last group is short.
+	group := int64(1)
+	if p := j.kernel.packed; p != nil {
+		group = int64(p.group)
+	}
+
+	step := int64(tableSize(j.kernel, 1, k))
+	avail -= step
+	table := step / group
+	want := int64(min(max(k/2, minBatch), maxBatch))
+
+	if fit := (avail - int64(k)*j.size) / (2*j.size + table); fit >= 1 {
+		j.batch, j.chunk = int(min(fit, want)), j.size
+
+		return
+	}
+
+	chunk := ((avail - minBatch*table) / int64(k+2*minBatch)) &^ 3
+	if chunk < minChunk {
+		j.batch, j.chunk = 1, min(minChunk, j.size)
+
+		return
+	}
+
+	// The same number of passes with chunks of whole blocks, if that is
+	// no more memory, and then the batch that the chunk leaves room for.
+	passes := (j.size + chunk - 1) / chunk
+	if even := ((j.size+passes-1)/passes + blockSize - 1) &^ (blockSize - 1); even <= chunk {
+		chunk = even
+	}
+
+	j.batch = int(min(max((avail-int64(k)*chunk)/(2*chunk+table), minBatch), want))
+	j.chunk = min(chunk, j.size)
 }
 
-func buffers(n int, size int64) [][]byte {
-	out := make([][]byte, n)
-	for i := range out {
-		out[i] = make([]byte, size)
+// allocate makes the buffers plan sized.
+func (j *repairJob) allocate() {
+	k := len(j.rows)
+	j.tile = tileSize(j.kernel, k)
+	j.comb = &combiner{k: j.kernel, workers: j.workers, table: tableSize(j.kernel, j.batch, k)}
+	j.acc = make([]byte, int64(k)*j.chunk)
+
+	for i := range j.spare {
+		j.spare[i] = make([]byte, int64(j.batch)*j.chunk)
+		j.bufs[i] = make([][]byte, j.batch)
+
+		for b := range j.bufs[i] {
+			j.bufs[i][b] = j.spare[i][int64(b)*j.chunk:][:j.chunk]
+		}
+	}
+}
+
+// cut returns the first n bytes of each of bufs.
+func cut(bufs [][]byte, n int64) [][]byte {
+	out := make([][]byte, len(bufs))
+	for i, b := range bufs {
+		out[i] = b[:n]
 	}
 
 	return out
@@ -417,11 +483,7 @@ func solve(ctx context.Context, g *field, k *kernel, workers int, cols []int, ro
 // sum_m A[p][m] D_m = R_p + sum_present c_i^e_p D_i, so D = inv · that.
 func (j *repairJob) pass(off int64) error {
 	n := min(j.chunk, j.size-off)
-
-	acc := make([][]byte, len(j.acc))
-	for p := range acc {
-		acc[p] = j.acc[p][:n]
-	}
+	acc := &grid{data: j.acc[:int64(len(j.rows))*n], rows: len(j.rows), width: int(n), tile: j.tile}
 
 	files := &handles{open: j.open, flag: os.O_RDONLY}
 	defer func() { _ = files.close() }()
@@ -523,9 +585,9 @@ func readRegion(f RepairFile, r region, buf []byte) error {
 }
 
 // readRecovery reads this pass's part of every chosen recovery slice into
-// the accumulators.
-func (j *repairJob) readRecovery(files *handles, off int64, acc [][]byte) error {
-	n := int64(len(acc[0]))
+// the accumulators, a batch at a time.
+func (j *repairJob) readRecovery(files *handles, off int64, acc *grid) error {
+	n := int64(acc.width)
 
 	// A recovery slice cut short since it was parsed is an error, not
 	// zeros.
@@ -534,10 +596,13 @@ func (j *repairJob) readRecovery(files *handles, off int64, acc [][]byte) error 
 		regs[p] = region{path: r.Source, off: r.Offset + off, valid: n, strict: true}
 	}
 
-	for start := 0; start < len(regs); start += maxHandles / 2 {
-		end := min(start+maxHandles/2, len(regs))
+	step := min(j.batch, maxHandles/2)
 
-		if i, err := j.readRegions(files, regs[start:end], acc[start:end]); err != nil {
+	for start := 0; start < len(regs); start += step {
+		end := min(start+step, len(regs))
+		bufs := cut(j.bufs[0][:end-start], n)
+
+		if i, err := j.readRegions(files, regs[start:end], bufs); err != nil {
 			if j.ctx.Err() != nil {
 				return j.ctx.Err()
 			}
@@ -545,6 +610,10 @@ func (j *repairJob) readRecovery(files *handles, off int64, acc [][]byte) error 
 			r := j.rows[start+i]
 
 			return fmt.Errorf("read recovery slice %d from %s: %w", r.Exponent, r.Source, err)
+		}
+
+		if err := j.comb.load(j.ctx, acc, start, bufs); err != nil {
+			return err
 		}
 	}
 
@@ -560,7 +629,7 @@ type loaded struct {
 
 // accumulate adds every present slice's part of every equation to acc. One
 // goroutine reads the slices a batch ahead of the arithmetic.
-func (j *repairJob) accumulate(files *handles, off, n int64, acc [][]byte) error {
+func (j *repairJob) accumulate(files *handles, off, n int64, acc *grid) error {
 	// A slice whose part in this pass is all padding adds nothing.
 	var have []slot
 
@@ -574,9 +643,9 @@ func (j *repairJob) accumulate(files *handles, off, n int64, acc [][]byte) error
 	defer cancel()
 
 	ready := make(chan loaded)
-	free := make(chan [][]byte, len(j.spare))
+	free := make(chan [][]byte, len(j.bufs))
 
-	for _, bufs := range j.spare {
+	for _, bufs := range j.bufs {
 		free <- bufs
 	}
 
@@ -623,11 +692,6 @@ func (j *repairJob) accumulate(files *handles, off, n int64, acc [][]byte) error
 			return stop(b.err)
 		}
 
-		ins := make([][]byte, len(b.slots))
-		for i := range ins {
-			ins[i] = b.bufs[i][:n]
-		}
-
 		coef = coef[:0]
 		for _, r := range j.rows {
 			for _, s := range b.slots {
@@ -635,7 +699,9 @@ func (j *repairJob) accumulate(files *handles, off, n int64, acc [][]byte) error
 			}
 		}
 
-		if err := combine(ctx, j.kernel, acc, ins, coef, j.workers); err != nil {
+		ins := source{bufs: cut(b.bufs[:len(b.slots)], n)}
+
+		if err := j.comb.combine(ctx, acc, ins, coef, false); err != nil {
 			return stop(err)
 		}
 
@@ -655,12 +721,17 @@ func (j *repairJob) readSlots(files *handles, off, n int64, b loaded) error {
 		bufs[i] = b.bufs[i][:n]
 	}
 
-	if i, err := j.readRegions(files, regs, bufs); err != nil {
-		if j.ctx.Err() != nil {
-			return j.ctx.Err()
-		}
+	// No more regions at a time than handles keeps files open for.
+	for start := 0; start < len(regs); start += maxHandles / 2 {
+		end := min(start+maxHandles/2, len(regs))
 
-		return fmt.Errorf("read %s: %w", b.slots[i].path, err)
+		if i, err := j.readRegions(files, regs[start:end], bufs[start:end]); err != nil {
+			if j.ctx.Err() != nil {
+				return j.ctx.Err()
+			}
+
+			return fmt.Errorf("read %s: %w", b.slots[start+i].path, err)
+		}
 	}
 
 	return nil
@@ -668,7 +739,7 @@ func (j *repairJob) readSlots(files *handles, off, n int64, b loaded) error {
 
 // rebuild turns the accumulators into this pass's part of the lost slices,
 // a batch at a time, and writes them.
-func (j *repairJob) rebuild(off, n int64, acc [][]byte) error {
+func (j *repairJob) rebuild(off, n int64, acc *grid) error {
 	// A lost slice whose part in this pass is all padding is not written.
 	var lost []int
 
@@ -685,17 +756,22 @@ func (j *repairJob) rebuild(off, n int64, acc [][]byte) error {
 
 	for start := 0; start < len(lost); start += j.batch {
 		group := lost[start:min(start+j.batch, len(lost))]
-		outs := make([][]byte, len(group))
 		coef = coef[:0]
 
-		for i, m := range group {
-			outs[i] = j.spare[0][i][:n]
-			clear(outs[i])
-
+		for _, m := range group {
 			coef = append(coef, j.inv[m]...)
 		}
 
-		if err := combine(j.ctx, j.kernel, outs, acc, coef, j.workers); err != nil {
+		// One set of buffers is the grid the slices are computed in, the
+		// other is where they are put back in order to be written.
+		grid := &grid{data: j.spare[0][:int64(len(group))*n], rows: len(group), width: int(n), tile: j.tile}
+		outs := cut(j.bufs[1][:len(group)], n)
+
+		if err := j.comb.combine(j.ctx, grid, source{grid: acc}, coef, true); err != nil {
+			return err
+		}
+
+		if err := j.comb.unload(j.ctx, grid, outs); err != nil {
 			return err
 		}
 
@@ -726,14 +802,22 @@ func (j *repairJob) valid(s slot, off, n int64) int64 {
 
 // finishAll truncates each repaired file to its declared size, syncs it and
 // checks its MD5. A file's MD5 is one stream, so files are hashed several
-// at a time, and two to a goroutine where md5Write2 pairs them.
+// at a time: two to a goroutine where md5Write2 pairs them, and as many as
+// keeps every goroutine busy, up to md5Lanes, where md5WriteMany hashes
+// them in step.
 func finishAll(ctx context.Context, open opener, fix []FileResult, workers int) error {
 	per := 1
-	if md5Paired {
-		per = 2
 
-		// Pair files of like size: the longer of a pair is hashed alone
-		// once the shorter ends.
+	switch {
+	case md5Wide:
+		per = min(max((len(fix)+workers-1)/max(workers, 1), 2), md5Lanes)
+	case md5Paired:
+		per = 2
+	}
+
+	if per > 1 {
+		// Group files of like size: the longer of a group are hashed
+		// without the shorter once those end.
 		fix = slices.Clone(fix)
 		slices.SortStableFunc(fix, func(a, b FileResult) int { return cmp.Compare(b.File.Size, a.File.Size) })
 	}
@@ -743,7 +827,7 @@ func finishAll(ctx context.Context, open opener, fix []FileResult, workers int) 
 	})
 }
 
-// finish is finishAll for one or two files.
+// finish is finishAll for one goroutine's files.
 func finish(ctx context.Context, open opener, fix []FileResult) error {
 	files := make([]RepairFile, len(fix))
 	readers := make([]io.Reader, len(fix))
@@ -769,15 +853,26 @@ func finish(ctx context.Context, open opener, fix []FileResult) error {
 	}
 
 	var (
-		sums   [2][16]byte
+		sums   = make([][16]byte, len(fix))
 		failed int
 		err    error
 	)
 
-	if len(fix) == 2 {
-		sums, failed, err = md5Two(ctx, readers[0], fix[0].File.Size, readers[1], fix[1].File.Size)
-	} else {
+	switch len(fix) {
+	case 1:
 		_, sums[0], _, err = hashFile(ctx, readers[0], fix[0].File.Size, hashBlock, nil)
+	case 2:
+		var two [2][16]byte
+
+		two, failed, err = md5Two(ctx, readers[0], fix[0].File.Size, readers[1], fix[1].File.Size)
+		sums = two[:]
+	default:
+		sizes := make([]int64, len(fix))
+		for i, r := range fix {
+			sizes[i] = r.File.Size
+		}
+
+		sums, failed, err = md5Many(ctx, readers, sizes)
 	}
 
 	if err != nil {

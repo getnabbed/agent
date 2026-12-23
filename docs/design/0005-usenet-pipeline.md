@@ -96,15 +96,31 @@ out the fastest usenet libraries. Each stage was checked in October 2026.
      repair takes more passes rather than more memory. A test-only
      encoder reproduces par2cmdline's recovery slices byte for byte, and
      par2cmdline verifies our repaired fixtures.
-   - **Speed.** Multiplying a slice by a constant uses split 4-bit
-     tables in vector registers, chosen at run time: NEON on arm64;
-     GFNI, AVX2 or SSSE3 on amd64; a portable table kernel elsewhere
-     (32-bit ARM included). The scalar code remains as the reference
-     every kernel is tested against. Present slices are read sixteen at
-     a time, a batch ahead of the arithmetic, and combined with the
-     accumulators in 8 KiB stripes on every core, so each accumulator
-     passes through the cache once per batch rather than once per slice.
-     Repaired files are then hashed in parallel.
+   - **Speed.** Multiplying a slice by a constant uses vector registers,
+     chosen at run time: split 4-bit tables on NEON (arm64), AVX2 or
+     SSSE3 (amd64); GFNI's bit-matrix multiply where the processor has
+     it, on 512-bit registers or 256-bit ones; a portable table kernel
+     elsewhere (32-bit ARM included). The scalar code remains as the
+     reference every kernel is tested against.
+     - The accumulators, one per lost slice, are far larger than a cache,
+       and every present slice is added to all of them. They are kept a
+       tile at a time (2 KiB of each for the GFNI kernels, 8 to 32 KiB
+       otherwise). Cores share the tiles out, so no two write the same
+       memory, and a tile stays in its core's cache while a whole batch
+       of present slices passes.
+     - Present slices are read once, in order, a batch ahead of the
+       arithmetic. A batch is as large as the memory bound allows, up to
+       half the number of lost slices (16 at least, 256 at most). Larger
+       ones gain a tenth of the arithmetic's time at most, for half as
+       much memory again.
+     - The GFNI kernels keep the low and the high bytes of the words
+       apart in the accumulators (64 of each). A multiplication is then
+       four bit-matrix products with no shuffling around them, and six
+       slices are added to an accumulator for each load and store of it.
+       Per core that is three times the rate of separating the bytes on
+       every call.
+     - Repaired files are then hashed in parallel: two side by side on a
+       core, or sixteen with AVX-512. Each is still read back in full.
    - **Writing.** Only rebuilt slices are written, in place, through
      `os.Root`. Missing files are created under their recovery-set names
      and never over a file that appeared since verification. Each file is

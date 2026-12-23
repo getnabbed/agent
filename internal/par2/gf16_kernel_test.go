@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"math/bits"
 	"math/rand/v2"
+	"os"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -323,50 +326,182 @@ func BenchmarkPrepare(b *testing.B) {
 	}
 }
 
-// BenchmarkCombine is repair's inner work: 16 input slices of 768,000 bytes
-// combined into 28 accumulators, as for a 1 GiB set with 2% of its slices
-// lost. The rate counts every multiplication's bytes. "flat" is the same
-// work done a whole slice at a time, the way repair started out.
+// buffers makes n buffers of size bytes.
+func buffers(n int, size int64) [][]byte {
+	out := make([][]byte, n)
+	for i := range out {
+		out[i] = make([]byte, size)
+	}
+
+	return out
+}
+
+// BenchmarkCombine is repair's inner work at two shapes: 16 input slices of
+// 768,000 bytes combined into 28 accumulators, as for a 1 GiB set with 2%
+// of its slices lost, and one batch of a 4 GiB release in 100 MiB volumes
+// that lost 120 articles. The rate counts every multiplication's bytes.
+// "flat" is the same work done a whole slice at a time, the way repair
+// started out.
 func BenchmarkCombine(b *testing.B) {
-	const size, nin, nout = 768000, 16, 28
-
-	rng := rand.New(rand.NewPCG(9, 10))
-	ins, outs := buffers(nin, size), buffers(nout, size)
-
-	for _, in := range ins {
-		fill(rng, in)
+	shapes := []struct {
+		name            string
+		size, nin, nout int
+	}{
+		{"28x16", 768000, 16, 28},
+		{"120x125", 716800, 125, 120},
 	}
 
-	coef := make([]uint16, nin*nout)
-	for i := range coef {
-		coef[i] = uint16(2 + rng.IntN(65000))
-	}
+	for _, sh := range shapes {
+		rng := rand.New(rand.NewPCG(9, 10))
+		ins := buffers(sh.nin, int64(sh.size))
 
-	for _, k := range kernels {
-		for _, workers := range []int{1, defaultWorkers()} {
-			b.Run(fmt.Sprintf("%s/workers=%d", k.name, workers), func(b *testing.B) {
-				b.SetBytes(size * nin * nout)
+		for _, in := range ins {
+			fill(rng, in[:4096])
+
+			for done := 4096; done < len(in); done *= 2 {
+				copy(in[done:], in[:done])
+			}
+		}
+
+		coef := make([]uint16, sh.nin*sh.nout)
+		for i := range coef {
+			coef[i] = uint16(2 + rng.IntN(65000))
+		}
+
+		work := int64(sh.size) * int64(sh.nin) * int64(sh.nout)
+
+		for _, k := range kernels {
+			for _, workers := range []int{1, defaultWorkers()} {
+				b.Run(fmt.Sprintf("%s/%s/workers=%d", sh.name, k.name, workers), func(b *testing.B) {
+					b.SetBytes(work)
+
+					c := &combiner{k: k, workers: workers, table: tableSize(k, sh.nin, sh.nout)}
+					dst := &grid{data: make([]byte, sh.nout*sh.size), rows: sh.nout, width: sh.size, tile: tileSize(k, sh.nout)}
+
+					for b.Loop() {
+						if err := c.combine(context.Background(), dst, source{bufs: ins}, coef, false); err != nil {
+							b.Fatal(err)
+						}
+					}
+				})
+			}
+
+			if sh.nout > 28 {
+				continue
+			}
+
+			b.Run(sh.name+"/"+k.name+"/flat", func(b *testing.B) {
+				b.SetBytes(work)
+
+				outs := buffers(sh.nout, int64(sh.size))
+
+				var t tables
 
 				for b.Loop() {
-					if err := combine(context.Background(), k, outs, ins, coef, workers); err != nil {
-						b.Fatal(err)
+					for i, in := range ins {
+						for o, out := range outs {
+							mulAddRegion(k, out, in, coef[o*sh.nin+i], &t)
+						}
 					}
 				}
 			})
 		}
+	}
+}
 
-		b.Run(k.name+"/flat", func(b *testing.B) {
-			b.SetBytes(size * nin * nout)
+// cpuFlags returns the flags line of /proc/cpuinfo as a set, or nil where
+// there is none.
+func cpuFlags() map[string]bool {
+	raw, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		return nil
+	}
 
-			var t tables
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		name, list, ok := strings.Cut(line, ":")
+		if !ok || (strings.TrimSpace(name) != "flags" && strings.TrimSpace(name) != "Features") {
+			continue
+		}
 
-			for b.Loop() {
-				for i, in := range ins {
-					for o, out := range outs {
-						mulAddRegion(k, out, in, coef[o*nin+i], &t)
-					}
-				}
+		flags := map[string]bool{}
+		for f := range strings.FieldsSeq(list) {
+			flags[f] = true
+		}
+
+		return flags
+	}
+
+	return nil
+}
+
+// Repair, entered the way the agent enters it, runs on the fastest kernel
+// this processor has. What the processor has is read from the operating
+// system rather than from the detection under test, so a kernel that is
+// never registered, or registered after the choice is made, fails here.
+func TestRepairUsesTheFastestKernel(t *testing.T) {
+	var used []*kernel
+
+	repairKernelHook = func(k *kernel) { used = append(used, k) }
+
+	t.Cleanup(func() { repairKernelHook = nil })
+
+	fx := smallSet()
+	dir := fx.layout(t)
+	set := fx.load(t, dir)
+	damage(t, dir, "movie.mkv", 4096, 2)
+
+	if _, err := repairDir(t, dir, set, fx.names(), RepairOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(used) != 1 {
+		t.Fatalf("got %d repairs reporting a kernel, want 1", len(used))
+	}
+
+	if used[0] != kernels[0] {
+		t.Fatalf("got repair on kernel %q, want the first of the list, %q", used[0].name, kernels[0].name)
+	}
+
+	flags := cpuFlags()
+	if flags == nil {
+		t.Skip("no /proc/cpuinfo to check the list of kernels against")
+	}
+
+	has := func(names ...string) bool {
+		for _, n := range names {
+			if !flags[n] {
+				return false
 			}
-		})
+		}
+
+		return true
+	}
+
+	want := "portable"
+
+	switch runtime.GOARCH {
+	case "amd64":
+		switch {
+		case has("gfni", "avx2", "avx512f", "avx512bw", "avx512vbmi"):
+			want = "gfni512"
+		case has("gfni", "avx2"):
+			want = "gfni"
+		case has("avx2"):
+			want = "avx2"
+		case has("ssse3"):
+			want = "ssse3"
+		}
+	case "arm64":
+		if has("asimd") {
+			want = "neon"
+		}
+	}
+
+	if used[0].name != want {
+		t.Fatalf("got repair on kernel %q, want %q for a processor with these features", used[0].name, want)
+	}
+
+	if want == "gfni512" && used[0].packed == nil {
+		t.Fatal("got the gfni512 kernel without its packed form")
 	}
 }
