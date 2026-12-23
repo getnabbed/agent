@@ -1,0 +1,56 @@
+Nabbed agent
+Copyright (c) 2026 getnabbed
+
+The agent is released under the MIT License; see the LICENSE file.
+
+Parts of it come from other projects and stay under their own licences.
+This file reproduces the notices those licences ask to be kept with
+source and binary copies.
+
+------------------------------------------------------------------------
+rardecode - https://github.com/nwaples/rardecode
+------------------------------------------------------------------------
+
+The directory internal/rardecode is a copy of the Go package
+github.com/nwaples/rardecode/v2 at version v2.4.6, changed to decode
+compressed files faster. These files in it are upstream's, some of them
+modified:
+
+    README.md archive.go archive15.go archive50.go bit_reader.go
+    bufio.go copybytes_offset_test.go decode20.go decode20_audio.go
+    decode20_lz.go decode29.go decode29_lz.go decode29_ppm.go
+    decode50.go decode_reader.go decrypt_reader.go filters.go fs.go
+    huffman.go ppm_model.go reader.go vm.go volume.go
+
+The files doc.go and fast_*.go and the directory testdata there were
+made for the agent and are under the agent's own licence. doc.go lists
+what was changed in upstream's files.
+
+The agent's binaries also contain the unmodified package
+github.com/nwaples/rardecode/v2 v2.4.6, under the same licence.
+
+The licence of rardecode, kept as well in internal/rardecode/LICENSE:
+
+Copyright (c) 2015, Nicholas Waples
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

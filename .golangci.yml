@@ -15,6 +15,20 @@ linters:
         - fmt.Fprint
         - fmt.Fprintf
         - fmt.Fprintln
+  exclusions:
+    rules:
+      # internal/rardecode is a copy of github.com/nwaples/rardecode/v2 and
+      # keeps upstream's style, so that it can be compared with upstream.
+      # The files added here (fast_*.go, doc.go, tests) are linted.
+      - path: internal/rardecode/(archive(15|50)?|bit_reader|bufio|copybytes_offset_test|decode(20|20_audio|20_lz|29|29_lz|29_ppm|50|_reader)|decrypt_reader|filters|fs|huffman|ppm_model|reader|vm|volume)\.go
+        linters:
+          - errcheck
+          - errorlint
+          - gocritic
+          - revive
+          - staticcheck
+          - unconvert
+          - unparam
 
 formatters:
   enable:

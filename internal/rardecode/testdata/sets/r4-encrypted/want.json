@@ -1,0 +1,7 @@
+{
+  "program": "rar624",
+  "args": "-ma4 -m3 -psecret",
+  "files": {
+    "movie.mkv": "b93a7ae3c440f295daf0f9a2b31d1c0a9e0fa400caaa26c67064085d1e361bfa"
+  }
+}

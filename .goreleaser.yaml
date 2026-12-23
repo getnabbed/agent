@@ -36,6 +36,7 @@ archives:
         formats: [zip]
     files:
       - LICENSE
+      - NOTICE
       - README.md
       - contrib/agent.example.yaml
       - contrib/systemd/nabbed-agent.service

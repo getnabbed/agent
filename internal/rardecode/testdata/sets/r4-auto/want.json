@@ -1,0 +1,10 @@
+{
+  "program": "rar624",
+  "args": "-ma4 -m5",
+  "files": {
+    "a.wav": "ca572b6b363fb8c5ded9ca43eceaa6a0c29baa6f36a98ad78e0e0b6575dbd471",
+    "b.bmp": "45f46612191b107fa098f1032035c230c3493a0339b8e488cff0909d5611af35",
+    "c.exe": "84f886732ba6e7c9fa4cd7a2dd9f67ab2dd60446cdcc0b09e9263e330677185c",
+    "d.txt": "a2c4051b6ea6e62b86f26674c9e1b0317beb1dbdc168d58cdfb9a50624092188"
+  }
+}
