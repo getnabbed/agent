@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/getnabbed/agent/internal/testsize"
 )
 
 var updateFixtures = flag.Bool("update-fixtures", false, "rewrite testdata/sets with the rar programs found")
@@ -27,9 +29,13 @@ type want struct {
 	Program string            `json:"program"`
 	Args    string            `json:"args"`
 	Files   map[string]string `json:"files,omitempty"`
+	// Upstream is the error upstream rardecode v2.4.6 ends with on a
+	// set that unrar and this package read: one of the faults in how it
+	// places filters (upstreamFilterPositions).
+	Upstream string `json:"upstream,omitempty"`
 }
 
-func readWant(t *testing.T, dir string) want {
+func readWant(t testing.TB, dir string) want {
 	t.Helper()
 
 	raw, err := os.ReadFile(filepath.Join(dir, "want.json"))
@@ -43,6 +49,18 @@ func readWant(t *testing.T, dir string) want {
 	}
 
 	return w
+}
+
+// differsFromUpstream tells whether damaged copies of a committed set
+// of this package may be read differently by upstream: a set upstream
+// fails on as it is, or one with BLAKE2sp hashes, which upstream does
+// not check.
+func differsFromUpstream(t testing.TB, name string) bool {
+	t.Helper()
+
+	w := readWant(t, filepath.Join("testdata", "sets", name))
+
+	return w.Upstream != "" || strings.Contains(w.Args, "-htb")
 }
 
 // unrarSums extracts the set with unrar, if it is installed, and returns
@@ -103,13 +121,67 @@ func unrarSums(t *testing.T, first, pass string) map[string]string {
 	return sums
 }
 
+// largeSet is the unpacked size from which a set that upstream fails on
+// is decoded less often where coverage is counted under the race
+// detector (testsize): a decoder of this package takes seven seconds
+// there for 36 MiB that take it a tenth of a second in a plain run.
+const largeSet = 16 << 20
+
+// unpackedSize adds up the sizes the headers of a set give its files. A
+// set that cannot be listed counts as empty.
+func unpackedSize(first, pass string) int64 {
+	files, err := List(first, forkOptions(pass, 0)...)
+	if err != nil {
+		return 0
+	}
+
+	var total int64
+	for _, f := range files {
+		total += f.UnPackedSize
+	}
+
+	return total
+}
+
 // checkSet proves one set on disk: every decoder agrees, the output is
-// what wantSums says (if given), and what unrar writes (if installed).
-func checkSet(t *testing.T, dir string, pass string, wantSums map[string]string) {
+// what w says (if it says), and what unrar writes (if installed). A set
+// that w says upstream fails on must fail so, with upstream and with
+// this package placing filters as upstream does, and be read by this
+// package as shipped.
+func checkSet(t *testing.T, dir string, w want) {
 	t.Helper()
 
 	first := firstVolume(t, dir)
-	got := same(t, allImpls, func(im impl) (*archive, error) { return im.open(first, pass) }, 1<<40)
+	pass := password(w.Args)
+	open := func(im impl) (*archive, error) { return im.open(first, pass) }
+
+	var got trace
+
+	if w.Upstream == "" {
+		got = same(t, allImpls, open, 1<<40)
+	} else {
+		// A large set, where coverage is counted under the race detector
+		// (see sampled and largeSet), is decoded twice and not four
+		// times: by upstream, which has to fail as w says, and by this
+		// package as shipped, whose output the checksums and unrar have
+		// to agree with. That this package fails as upstream does when
+		// it is told to, and that it reads the set with its fast loops
+		// off, is left to the other runs.
+		theirImpls, own := upstreamImpls, ownImpls
+		if testsize.Reduced() && unpackedSize(first, pass) > largeSet {
+			theirImpls, own = []impl{implUpstream}, []impl{implFast}
+		}
+
+		theirs := same(t, theirImpls, open, 1<<40)
+		if !theirs.failsWith(w.Upstream) {
+			t.Fatalf("upstream is to fail with %q, and does this:\n%v", w.Upstream, theirs)
+		}
+
+		got = same(t, own, open, 1<<40)
+		if got.failed() {
+			t.Fatalf("a set that unrar reads is not read here:\n%v", got)
+		}
+	}
 
 	sums := map[string]string{}
 
@@ -131,7 +203,7 @@ func checkSet(t *testing.T, dir string, pass string, wantSums map[string]string)
 		return
 	}
 
-	for name, sum := range wantSums {
+	for name, sum := range w.Files {
 		if sums[name] != sum {
 			t.Fatalf("%s: sha256 %q, want %s\n%v", name, sums[name], sum, got)
 		}
@@ -176,8 +248,7 @@ func TestFixtures(t *testing.T) {
 			count++
 
 			t.Run(filepath.Base(dir), func(t *testing.T) {
-				w := readWant(t, dir)
-				checkSet(t, dir, password(w.Args), w.Files)
+				checkSet(t, dir, readWant(t, dir))
 			})
 		}
 	}
@@ -205,6 +276,8 @@ type setCase struct {
 	program string
 	// fixture marks a case small enough to commit under testdata/sets.
 	fixture bool
+	// upstream is the error upstream ends with on the set, if it fails.
+	upstream string
 }
 
 func one(kind string, size int) []setFile { return []setFile{{"movie.mkv", kind, size}} }
@@ -241,6 +314,12 @@ var setCases = []setCase{
 	{name: "r5-runs", files: one("runs", 300<<10), args: []string{"-m3", "-md128k"}, fixture: true},
 	{name: "r5-text", files: one("text", 150<<10), args: []string{"-m5"}, fixture: true},
 	{name: "r5-blake2", files: one("mixed", 60<<10), args: []string{"-m3", "-htb"}, fixture: true},
+	// BLAKE2sp over stored data, where nothing else can tell a changed
+	// byte; of a file in several volumes, whose last part holds the hash;
+	// and of an encrypted file, whose hash is stored keyed.
+	{name: "r5-blake2-stored", files: one("text", 6<<10), args: []string{"-m0", "-htb"}, fixture: true},
+	{name: "r5-blake2-volumes", files: one("mixed", 40<<10), args: []string{"-m0", "-htb", "-v20k"}, fixture: true},
+	{name: "r5-blake2-encrypted", files: one("text", 6<<10), args: []string{"-m3", "-htb", "-psecret"}, fixture: true},
 	{name: "r5-encrypted", files: one("mixed", 60<<10), args: []string{"-m3", "-psecret"}, fixture: true},
 	{name: "r5-encrypted-headers", files: one("mixed", 60<<10), args: []string{"-m3", "-hpsecret", "-v20k"}, fixture: true},
 	{name: "r5-tiny", files: one("text", 6<<10), args: []string{"-m3"}, fixture: true},
@@ -274,6 +353,30 @@ var setCases = []setCase{
 	{name: "r4-itanium", files: one("mixed", 100<<10), args: []string{"-m3", "-mcI+"}, rar4: true, program: "rar420", fixture: true},
 	{name: "r4-rar420", files: one("mixed", 150<<10), args: []string{"-m3"}, rar4: true, program: "rar420", fixture: true},
 	{name: "r4-rar393", files: one("mixed", 150<<10), args: []string{"-m5"}, rar4: true, program: "rar393", fixture: true},
+
+	// Sets rar wrote, unrar reads and upstream fails on, one for each way
+	// it misplaces a filter (upstreamFilterPositions).
+	//
+	// A filter block across the end of the window, and the next filter
+	// queued while the window is filled for the rest of it. In a solid
+	// archive the second file starts anywhere in the window, and rar
+	// cuts its filter blocks at multiples of 64 KiB of the file. rar 7.00
+	// names each filter where its block starts; rar 6.24 writing the RAR
+	// 4 format names those of 256 KiB at once.
+	{name: "r5-filter-across-window", files: []setFile{{"a.dbf", "table", 150000}, {"b.dbf", "table", 200001}},
+		args: []string{"-m3", "-s", "-md256k"}, fixture: true, upstream: "rardecode: invalid filter"},
+	{name: "r4-filter-across-window", files: []setFile{{"a.dbf", "table", 70000}, {"b.dbf", "table", 267144}},
+		args: []string{"-m3", "-s", "-md256k", "-v20k"}, rar4: true, fixture: true, upstream: "rardecode: invalid filter"},
+	// A filter queued a few hundred bytes before the end of one window
+	// for a block in the next, after a window without filters. rar 3.00
+	// to 4.11 name a filter that far before the 32 KiB it is for; upstream
+	// runs it a window early and the checksum fails.
+	// More filters in one window than upstream will queue: 36 MiB that
+	// change kind every 2 KiB, with a dictionary that holds all of it.
+	{name: "r5-many-filters", files: one("tiles", 36<<20), args: []string{"-m3", "-md64m"}, fixture: true,
+		upstream: "rardecode: too many filters"},
+	{name: "r4-filter-window-ahead", files: one("runs+table@262200", 290000), args: []string{"-m3", "-md64"}, rar4: true,
+		program: "rar393", fixture: true, upstream: "rardecode: bad file checksum"},
 
 	// Too large to commit: files several times the dictionary, so that
 	// matches reach back across the end of the window many times over.
@@ -399,7 +502,7 @@ func (c setCase) build(t *testing.T, prog *rarProgram, dir string) (map[string][
 		t.Fatalf("%s %s: %v\n%s", prog.label, strings.Join(args, " "), err, out)
 	}
 
-	w := want{Program: prog.label, Args: strings.Join(slices.Concat(format, c.args), " "), Files: map[string]string{}}
+	w := want{Program: prog.label, Args: strings.Join(slices.Concat(format, c.args), " "), Files: map[string]string{}, Upstream: c.upstream}
 
 	for name, data := range inputs {
 		sum := sha256.Sum256(data)
@@ -428,10 +531,6 @@ func TestGenerated(t *testing.T) {
 		}
 
 		rar5, rar4 = all["rar700"], all["rar624"]
-
-		if err := os.RemoveAll("testdata/sets"); err != nil {
-			t.Fatal(err)
-		}
 	}
 
 	for _, c := range setCases {
@@ -453,16 +552,28 @@ func TestGenerated(t *testing.T) {
 				t.Skip("large set")
 			}
 
+			// What is left here is a committed set made again. Where
+			// coverage is counted under the race detector (testsize) the
+			// committed one, which TestFixtures decodes, is enough.
+			if testsize.Reduced() && !*updateFixtures {
+				t.Skip("TestFixtures decodes the committed set")
+			}
+
 			dir := t.TempDir()
 			if c.fixture && *updateFixtures {
+				// Only the sets that -run selects are written again.
 				dir = filepath.Join("testdata", "sets", c.name)
+				if err := os.RemoveAll(dir); err != nil {
+					t.Fatal(err)
+				}
+
 				if err := os.MkdirAll(dir, 0o750); err != nil {
 					t.Fatal(err)
 				}
 			}
 
 			inputs, w := c.build(t, prog, dir)
-			checkSet(t, dir, password(w.Args), w.Files)
+			checkSet(t, dir, w)
 
 			// The decoders agree with each other and with unrar; that the
 			// set holds what went in is rar's part, checked all the same.

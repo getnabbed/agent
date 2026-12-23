@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
 	"math/rand/v2"
@@ -16,7 +17,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	upstream "github.com/nwaples/rardecode/v2"
@@ -24,10 +24,19 @@ import (
 	"github.com/getnabbed/agent/internal/testsize"
 )
 
-// The tests in the fast_*_test.go files compare three decoders on the
-// same archives: the upstream module, this package with its fast loops
-// on, and this package with them off. They must agree on every entry's
+// The tests in the fast_*_test.go files compare decoders on the same
+// archives: the upstream module, this package with its fast loops on,
+// and this package with them off. They must agree on every entry's
 // name, every byte of output and the text of every error.
+//
+// This package places filters differently from upstream where upstream
+// is at fault (upstreamFilterPositions), and checks the BLAKE2sp hash
+// of a file, which upstream passes over (upstreamSkipsHash). So it runs
+// twice more, doing both as upstream does. Those two must agree with
+// upstream on any input at all, which is what proves the fast loops.
+// The two that run as the package is shipped must agree with each other
+// on any input, and with upstream on every archive that does not meet
+// upstream's faults and is not a damaged one with BLAKE2sp hashes.
 
 // archive is what the tests need of either package's reader.
 type archive struct {
@@ -42,8 +51,11 @@ type impl struct {
 	name string
 	// fast is the value of fastDecode while it runs; upstream ignores it.
 	fast bool
-	open func(name, pass string) (*archive, error)
-	read func(data []byte, pass string, maxDict int64) (*archive, error)
+	// asUpstream is the value of upstreamFilterPositions, of
+	// upstreamSkipsHash and of upstreamNames while it runs.
+	asUpstream bool
+	open       func(name, pass string) (*archive, error)
+	read       func(data []byte, pass string, maxDict int64) (*archive, error)
 }
 
 func forkOptions(pass string, maxDict int64) []Option {
@@ -107,10 +119,11 @@ func upstreamArchive(r *upstream.Reader, closer func()) *archive {
 // readerOnly hides WriteTo, so that a copy goes through Read.
 type readerOnly struct{ io.Reader }
 
-func forkImpl(name string, fast bool) impl {
+func forkImpl(name string, fast, asUpstream bool) impl {
 	return impl{
-		name: name,
-		fast: fast,
+		name:       name,
+		fast:       fast,
+		asUpstream: asUpstream,
 		open: func(name, pass string) (*archive, error) {
 			rc, err := OpenReader(name, forkOptions(pass, 0)...)
 			if err != nil {
@@ -151,9 +164,18 @@ var (
 			return upstreamArchive(r, func() {}), nil
 		},
 	}
-	implFast = forkImpl("fast", true)
-	implSlow = forkImpl("slow", false)
-	allImpls = []impl{implUpstream, implFast, implSlow}
+	implFast   = forkImpl("fast", true, false)
+	implSlow   = forkImpl("slow", false, false)
+	implFastUp = forkImpl("fast, as upstream", true, true)
+	implSlowUp = forkImpl("slow, as upstream", false, true)
+
+	// upstreamImpls agree on any input.
+	upstreamImpls = []impl{implUpstream, implFastUp, implSlowUp}
+	// ownImpls are the package as shipped; they agree on any input.
+	ownImpls = []impl{implFast, implSlow}
+	// allImpls agree on input that does not meet upstream's faults and
+	// has no BLAKE2sp hash that does not fit.
+	allImpls = []impl{implUpstream, implFastUp, implSlowUp, implFast, implSlow}
 )
 
 // readMode is how an entry's bytes are taken from the reader.
@@ -200,6 +222,27 @@ func (t trace) String() string {
 	fmt.Fprintf(&b, "  end: %q", t.Err)
 
 	return b.String()
+}
+
+// failed tells whether anything went wrong in the walk.
+func (t trace) failed() bool {
+	for _, e := range t.Entries {
+		if e.Err != "" {
+			return true
+		}
+	}
+
+	return t.Err != ""
+}
+
+// failsWith tells whether the walk ended in the given error, on an
+// entry or between entries.
+func (t trace) failsWith(text string) bool {
+	if n := len(t.Entries); n > 0 && t.Entries[n-1].Err == text {
+		return true
+	}
+
+	return t.Err == text
 }
 
 var errOutputLimit = errors.New("test: output limit reached")
@@ -286,12 +329,15 @@ func walk(a *archive, mode readMode, limit int64, keep func(name string, data []
 	}
 }
 
-// run decodes with one implementation, with fastDecode set as it asks.
+// run decodes with one implementation, with fastDecode and the three
+// variables that make the package do as upstream does set as it asks.
 func run(im impl, open func() (*archive, error), mode readMode, limit int64, keep func(string, []byte)) trace {
-	old := fastDecode
-	fastDecode = im.fast
+	old, oldPositions, oldHash, oldNames := fastDecode, upstreamFilterPositions, upstreamSkipsHash, upstreamNames
+	fastDecode, upstreamFilterPositions, upstreamSkipsHash, upstreamNames = im.fast, im.asUpstream, im.asUpstream, im.asUpstream
 
-	defer func() { fastDecode = old }()
+	defer func() {
+		fastDecode, upstreamFilterPositions, upstreamSkipsHash, upstreamNames = old, oldPositions, oldHash, oldNames
+	}()
 
 	a, err := open()
 	if err != nil {
@@ -303,10 +349,9 @@ func run(im impl, open func() (*archive, error), mode readMode, limit int64, kee
 	return walk(a, mode, limit, keep)
 }
 
-// sameCalls counts the calls of sampled, apart for each number of
-// decoders compared: each list of decoders takes its own turns, whatever
-// is compared in between.
-var sameCalls [8]atomic.Int64
+// sameCalls counts the calls of sampled for each test and each number of
+// decoders compared.
+var sameCalls = map[string]int{}
 
 // sampled returns the decoders and the ways of reading that one comparison
 // uses: all of them, unless the race detector and coverage are both on
@@ -318,18 +363,26 @@ var sameCalls [8]atomic.Int64
 // for each count. Decoding every archive with every decoder, read both
 // ways, took five minutes for the suite there. So there a comparison is
 // the first decoder of the list, which is the reference, against one of
-// the others, read one way; each call takes the next pairing, so the
-// decoders and the ways of reading all take part, each with a share of
-// the archives. Two decoders are both kept. Which archive meets which
-// pairing follows from the order of the calls and is the same in every
-// run: this is a sample, not the proof. The proof is a plain run, or one
-// under the race detector alone, which compare everything every time.
-func sampled(impls []impl, modes []readMode) ([]impl, []readMode) {
+// the others, read one way. Two decoders are both kept.
+//
+// Which pairing a comparison gets follows from the name of the test that
+// makes it, subtest included, and from how many it has made: a test that
+// compares one archive several times goes through the pairings in turn,
+// starting where its name puts it, and tests that compare once are spread
+// over them. Nothing else has a say, so a run compares the same things as
+// the run before it, in whatever order its tests go.
+//
+// This is a sample, not the proof. The proof is a plain run, or one under
+// the race detector alone, which compare everything every time.
+func sampled(t testing.TB, impls []impl, modes []readMode) ([]impl, []readMode) {
 	if !testsize.Reduced() {
 		return impls, modes
 	}
 
-	k := int(sameCalls[min(len(impls), len(sameCalls)-1)].Add(1) - 1)
+	key := t.Name() + "#" + strconv.Itoa(len(impls))
+	k := int(crc32.ChecksumIEEE([]byte(key))%64) + sameCalls[key]
+	sameCalls[key]++
+
 	mode := modes[k%len(modes)]
 
 	if others := impls[1:]; len(others) > 1 {
@@ -350,7 +403,7 @@ func same(t *testing.T, impls []impl, open func(im impl) (*archive, error), limi
 		modes = []readMode{byRead, byWriteTo}
 	}
 
-	impls, modes = sampled(impls, modes)
+	impls, modes = sampled(t, impls, modes)
 
 	return compare(t, impls, open, limit, modes...)
 }
@@ -433,6 +486,18 @@ func password(args string) string {
 // arguments. The kinds are made to pack: each gives the compressor, and
 // so the decoder, something different to do.
 func payload(kind string, size int, seed uint64) []byte {
+	// "runs+wav@4000" is runs for 4000 bytes and a WAV file after them.
+	if first, rest, ok := strings.Cut(kind, "+"); ok {
+		second, at, _ := strings.Cut(rest, "@")
+
+		n, err := strconv.Atoi(at)
+		if err != nil || n > size {
+			panic("bad payload kind " + kind)
+		}
+
+		return append(payload(first, n, seed), payload(second, size-n, seed+1)...)
+	}
+
 	rng := rand.New(rand.NewPCG(seed, uint64(len(kind))))
 
 	switch kind {
@@ -454,6 +519,8 @@ func payload(kind string, size int, seed uint64) []byte {
 		return runBytes(rng, size)
 	case "mixed":
 		return mixedBytes(rng, size)
+	case "tiles":
+		return tileBytes(rng, size)
 	}
 
 	panic("unknown payload kind " + kind)
@@ -526,6 +593,26 @@ func tableBytes(rng *rand.Rand, size int) []byte {
 	}
 
 	return out
+}
+
+// tileBytes is one tile over and over: 64 KiB of tables and sound in
+// pieces of 2 KiB. rar sets a filter for every piece or so, and the
+// repeats cost it next to nothing, so a small archive has a great many
+// filters.
+func tileBytes(rng *rand.Rand, size int) []byte {
+	const piece = 2 << 10
+
+	tile := make([]byte, 0, 64<<10)
+
+	for i := 0; len(tile) < cap(tile); i++ {
+		if i%2 == 0 {
+			tile = append(tile, tableBytes(rng, piece)...)
+		} else {
+			tile = append(tile, wavBytes(rng, piece+44)[44:]...)
+		}
+	}
+
+	return bytes.Repeat(tile, size/len(tile)+1)[:size]
 }
 
 // rgbBytes is a 24-bit picture as a BMP file holds it: a smooth gradient

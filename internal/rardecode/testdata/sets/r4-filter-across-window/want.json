@@ -1,0 +1,9 @@
+{
+  "program": "rar624",
+  "args": "-ma4 -m3 -s -md256k -v20k",
+  "files": {
+    "a.dbf": "6cef65fc44d41add27e1f1dda9d526269a3c29b311bb501579dda15ba82c8282",
+    "b.dbf": "74591f6f45e12a3f2cef18281200ae15a7b71dedcd88c7ff0b60079c6987c42c"
+  },
+  "upstream": "rardecode: invalid filter"
+}

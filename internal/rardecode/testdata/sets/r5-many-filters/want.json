@@ -1,0 +1,8 @@
+{
+  "program": "rar700",
+  "args": "-ma5 -m3 -md64m",
+  "files": {
+    "movie.mkv": "54436451002f45729067a1ae6cf0c72e8719503cc4dace8966951acd90e47ee8"
+  },
+  "upstream": "rardecode: too many filters"
+}
