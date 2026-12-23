@@ -57,6 +57,10 @@ sets, large ones included, and skips what it has no rar program for:
 
     RARMAP_RAR_DIR=/path/to/old/rars go test ./internal/rardecode/ -run TestGenerated
 
+The four `r5-blake2*` sets have a BLAKE2sp hash for each file and no
+CRC32. `TestBlake2Checked` changes a byte of file data in copies of them
+and requires the error unrar gives; upstream does not check the hash.
+
 `TestCorpus` (`corpus_test.go`) decodes sets made outside the tests, any
 number of them, and is how the faults above were found: a directory of
 sets in this layout that unrar tests without complaint, named by

@@ -1,0 +1,7 @@
+{
+  "program": "rar700",
+  "args": "-ma5 -m3 -htb -psecret",
+  "files": {
+    "movie.mkv": "8fea72abe8a3b85a9db829fb0300a50992008d9c3b99269a1b9be9c140d8eb9f"
+  }
+}

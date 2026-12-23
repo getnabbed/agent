@@ -56,10 +56,11 @@ func sameBytes(t *testing.T, data []byte, pass string, maxDict, limit int64, mod
 	return same(t, allImpls, func(im impl) (*archive, error) { return im.read(data, pass, maxDict) }, limit, modes...)
 }
 
-// sameBytesApart is sameBytes for an archive that may meet upstream's
-// faults in placing filters: upstream and this package placing them its
-// way must agree, and this package as shipped must agree with itself,
-// fast loops on and off. It returns what the package as shipped made.
+// sameBytesApart is sameBytes for an archive that upstream may read
+// differently (differsFromUpstream): upstream and this package doing as
+// upstream does must agree, and this package as shipped must agree with
+// itself, fast loops on and off. It returns what the package as shipped
+// made.
 func sameBytesApart(t *testing.T, data []byte, pass string, maxDict, limit int64, modes ...readMode) trace {
 	t.Helper()
 
@@ -221,9 +222,9 @@ func mutate(rng *rand.Rand, data []byte) []byte {
 // TestDamaged decodes damaged copies of the small committed archives with
 // every decoder. Whatever the damage does, they must write the same
 // bytes and fail with the same error at the same place: all of them for
-// a set that upstream reads, and for one it does not (sameBytesApart)
-// upstream with this package placing filters its way, and this package
-// as shipped with fast loops on and off. Set
+// a set that upstream reads as this package does, and for the others
+// (sameBytesApart) upstream with this package doing as upstream does,
+// and this package as shipped with fast loops on and off. Set
 // RARDECODE_DAMAGED to the number of copies of each to try.
 func TestDamaged(t *testing.T) {
 	rounds := 40
@@ -252,7 +253,7 @@ func TestDamaged(t *testing.T) {
 			}
 
 			check := sameBytes
-			if upstreamFails(t, name) {
+			if differsFromUpstream(t, name) {
 				check = sameBytesApart
 			}
 
@@ -291,7 +292,7 @@ func TestVersion7(t *testing.T) {
 
 		t.Run(name, func(t *testing.T) {
 			check := sameBytes
-			if upstreamFails(t, name) {
+			if differsFromUpstream(t, name) {
 				check = sameBytesApart
 			}
 
