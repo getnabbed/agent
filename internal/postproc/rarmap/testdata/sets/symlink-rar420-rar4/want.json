@@ -1,0 +1,6 @@
+{
+  "program": "rar420",
+  "args": "a -m0 -v700b  -ol",
+  "eligible": false,
+  "reason": "\"link\" is not a regular file"
+}

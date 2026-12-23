@@ -1,0 +1,8 @@
+{
+  "program": "rar700",
+  "args": "a -m0 -v900b ",
+  "eligible": true,
+  "files": {
+    "Film 🎬 night.mkv": "a1deb397ea2b717cc1cfa8ee972aa1d9bcc7fe0658e2b500d5352901f5dd67bc"
+  }
+}

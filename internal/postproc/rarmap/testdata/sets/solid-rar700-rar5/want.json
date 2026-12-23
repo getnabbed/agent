@@ -1,0 +1,6 @@
+{
+  "program": "rar700",
+  "args": "a -m0 -v1000b  -m3 -s",
+  "eligible": false,
+  "reason": "solid archive"
+}
