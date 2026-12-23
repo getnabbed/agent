@@ -640,6 +640,115 @@ func TestPartialMapsAroundOneGap(t *testing.T) {
 	}
 }
 
+// endsInFirstVolume returns the first volume of a one-file fixture with
+// the file's size set to the size of the part that volume holds, while
+// the part still says that the file continues in the next volume: the
+// last part of the file is then an empty one there. No RAR program used
+// for the fixtures writes that, but headers can say it.
+func endsInFirstVolume(t testing.TB, name string) []byte {
+	t.Helper()
+
+	p := mustParseSet(t, fixture(t, name))
+	fb := p.vols[0].Files[0]
+	vol := slices.Clone(p.data[0])
+
+	if !fb.SplitAfter || fb.SplitBefore || fb.PackedSize < 1<<7 || fb.PackedSize >= 1<<14 || fb.UnpackedSize < 1<<7 || fb.UnpackedSize >= 1<<14 {
+		t.Fatalf("%s: first part of %d bytes of a file of %d is not one this helper can edit", name, fb.PackedSize, fb.UnpackedSize)
+	}
+
+	if p.vols[0].Format == FormatRAR4 {
+		binary.LittleEndian.PutUint32(vol[fb.HeaderOff+11:], uint32(fb.PackedSize))
+	} else {
+		// Both sizes take two bytes as RAR 5 writes numbers.
+		at := unpacked5(vol, fb.HeaderOff)
+		vol[at], vol[at+1] = byte(fb.PackedSize)|0x80, byte(fb.PackedSize>>7)
+	}
+
+	return seal(vol)
+}
+
+// TestPartialLayoutWithoutTheLastPartOfACoveredFile lays out a set in
+// which the known parts of a file hold all its bytes, but the part that
+// ends it, and carries the CRC32 of the whole file, is in a volume not
+// known. There is no valid mapping to make of that, complete without a
+// CRC32, so the set is not eligible until that volume is known.
+func TestPartialLayoutWithoutTheLastPartOfACoveredFile(t *testing.T) {
+	for _, name := range []string{"one-file-rar420-rar4", "one-file-rar700-rar5"} {
+		p := mustParseSet(t, fixture(t, name))
+		vol := endsInFirstVolume(t, name)
+
+		first, err := Parse(bytes.NewReader(vol), int64(len(vol)))
+		if err != nil || !first.Eligible() {
+			t.Fatalf("%s: edited first volume: %v", name, err)
+		}
+
+		size := first.Files[0].UnpackedSize
+		if size != first.Files[0].PackedSize || !first.Files[0].SplitAfter {
+			t.Fatalf("%s: edited first volume holds %+v", name, first.Files[0])
+		}
+
+		refused := func(l *Layout, what string) {
+			t.Helper()
+
+			_, err := l.ResolvePartial()
+			if !errors.Is(err, ErrNotEligible) || errors.Is(err, ErrBadMapping) || !strings.Contains(err.Error(), "CRC32") {
+				t.Fatalf("%s, %s: ResolvePartial = %v, want ErrNotEligible over the missing CRC32", name, what, err)
+			}
+		}
+
+		l := NewLayout()
+		if err := l.Add(first); err != nil {
+			t.Fatal(err)
+		}
+
+		refused(l, "first volume alone")
+
+		// A later part that reaches neither end of the file changes
+		// nothing.
+		middle := *p.vols[2]
+		middle.Files = slices.Clone(middle.Files)
+		middle.Files[0].UnpackedSize = size
+
+		if err := l.Add(&middle); err != nil {
+			t.Fatal(err)
+		}
+
+		refused(l, "first and third volume")
+
+		// With the empty last part known, the file has its CRC32 and
+		// the set resolves.
+		last := *p.vols[len(p.vols)-1]
+		last.Number = 1
+		last.Files = slices.Clone(last.Files)
+		last.Files[0].UnpackedSize, last.Files[0].PackedSize = size, 0
+		last.Meta = []Range{{Len: last.Size}}
+
+		for _, partial := range []bool{true, false} {
+			l = NewLayout()
+
+			for _, v := range []*Volume{first, &last} {
+				if err := l.Add(v); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			resolve := l.Resolve
+			if partial {
+				resolve = l.ResolvePartial
+			}
+
+			m, err := resolve()
+			if err != nil {
+				t.Fatalf("%s, with the empty last part (partial %v): %v", name, partial, err)
+			}
+
+			if f := m.Files[0]; !f.Complete || !f.HasCRC32 || f.CRC32 != last.Files[0].CRC32 || f.Size != size {
+				t.Fatalf("%s, with the empty last part (partial %v): file %+v", name, partial, f)
+			}
+		}
+	}
+}
+
 func TestFragments(t *testing.T) {
 	fr := &Fragments{}
 	fr.Add(0, []byte("abcd"))
