@@ -10,7 +10,8 @@ import (
 // Probes returns the implementations of this package's hot loops that the
 // processor can run, for bench/armcheck to time: the multiply-and-add of
 // repair, one buffer at a time and as repair does it, and MD5 on one
-// stream and on several side by side.
+// stream and on several side by side. The ones marked selected are those
+// Configure last chose.
 func Probes() []hotloop.Probe {
 	var ps []hotloop.Probe
 
@@ -94,7 +95,7 @@ func Probes() []hotloop.Probe {
 
 	ps = append(ps,
 		hotloop.Probe{
-			Loop: "md5", Kernel: "crypto/md5, one stream", Selected: !hasMD5Block2, Bytes: stream,
+			Loop: "md5", Kernel: "crypto/md5, one stream", Selected: !md5Paired, Bytes: stream,
 			Run: func() { md5.Sum(parts[0]) }, //nolint:gosec // see import
 		},
 		hotloop.Probe{
@@ -107,7 +108,7 @@ func Probes() []hotloop.Probe {
 
 	if hasMD5Block2 {
 		ps = append(ps, hotloop.Probe{
-			Loop: "md5", Kernel: "two streams side by side", Selected: !md5Wide, Bytes: 2 * stream, Note: "bytes of both streams",
+			Loop: "md5", Kernel: "two streams side by side", Selected: md5Paired && !md5Wide, Bytes: 2 * stream, Note: "bytes of both streams",
 			Run: func() {
 				reset(2)
 				md5Write2(ms[0], parts[0], ms[1], parts[1])
@@ -115,9 +116,9 @@ func Probes() []hotloop.Probe {
 		})
 	}
 
-	if md5Wide {
+	if hasMD5Block2 && md5WideCPU {
 		ps = append(ps, hotloop.Probe{
-			Loop: "md5", Kernel: "sixteen streams side by side", Selected: true, Bytes: md5Lanes * stream, Note: "bytes of all streams",
+			Loop: "md5", Kernel: "sixteen streams side by side", Selected: md5Wide, Bytes: md5Lanes * stream, Note: "bytes of all streams",
 			Run: func() {
 				reset(md5Lanes)
 				md5WriteMany(ms, parts)
