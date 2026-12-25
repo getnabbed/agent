@@ -38,7 +38,6 @@ import base64
 import json
 import os
 import re
-import secrets
 import shutil
 import signal
 import socket
@@ -372,14 +371,28 @@ class Run:
         with NO_PROXY.open(url, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", "replace"))
 
+    @staticmethod
+    def sab_key(ini):
+        """The API key SABnzbd saved in its ini, or "" while it has not saved one yet."""
+        try:
+            with open(ini, encoding="utf-8") as f:
+                for line in f:
+                    k, sep, v = line.partition("=")
+                    if sep and k.strip() == "api_key" and line.endswith("\n"):
+                        return v.strip()
+        except OSError:
+            pass
+        return ""
+
     def run_sabnzbd(self):
         r = self.result
         need(SAB_PYTHON=SAB_PYTHON, SAB_SRC=os.path.join(SAB_SRC, "SABnzbd.py"))
         self.ui_port = free_port()
-        self.apikey = secrets.token_hex(16)
+        # No API key goes into the ini: SABnzbd makes its own on first start and saves it there,
+        # and sab_key() reads it back, so this script never puts a secret on disk.
+        self.apikey = ""
         ini = os.path.join(self.state, "sabnzbd.ini")
         misc = {
-            "api_key": self.apikey, "nzb_key": secrets.token_hex(16),
             "download_dir": self.incomplete, "complete_dir": self.complete,
             "auto_browser": 0, "check_new_rel": 0,
         }
@@ -442,6 +455,13 @@ class Run:
                 if time.monotonic() > end:
                     raise RuntimeError("SABnzbd API did not come up")
                 time.sleep(0.1)
+        while not (key := self.sab_key(ini)):
+            if self.proc.poll() is not None:
+                raise RuntimeError("SABnzbd exited during startup, see _bench/console.log")
+            if time.monotonic() > end:
+                raise RuntimeError("SABnzbd did not save an API key to its ini")
+            time.sleep(0.1)
+        self.apikey = key
         res = self.sab_api(mode="set_config", section="servers", name="bench", **server)
         srv = (res.get("config", {}).get("servers") or [{}])[0]
         r["settings"]["pipelining_requests_effective"] = srv.get("pipelining_requests")
