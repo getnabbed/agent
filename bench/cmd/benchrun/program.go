@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -317,8 +318,22 @@ func lastNumber(s string) (float64, bool) {
 type rawProgram struct{ c config }
 
 func (p *rawProgram) run(ctx context.Context, a runArgs, res *result) error {
+	var roots *x509.CertPool
+
+	if p.c.tls && p.c.tlsCert != "" {
+		pemBytes, err := os.ReadFile(p.c.tlsCert)
+		if err != nil {
+			return fmt.Errorf("read -tls-cert: %w", err)
+		}
+
+		roots = x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(pemBytes) {
+			return fmt.Errorf("no certificate in %s", p.c.tlsCert)
+		}
+	}
+
 	r, err := rawclient.Run(ctx, rawclient.Options{
-		NZB: a.rel.nzb, Addr: net.JoinHostPort(p.c.host, strconv.Itoa(p.c.port)), TLS: p.c.tls,
+		NZB: a.rel.nzb, Addr: net.JoinHostPort(p.c.host, strconv.Itoa(p.c.port)), TLS: p.c.tls, RootCAs: roots,
 		User: p.c.user, Pass: p.c.pass, Conns: p.c.conns, Pipeline: p.c.pipeline,
 	})
 	if r != nil {

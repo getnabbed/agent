@@ -36,6 +36,10 @@ type config struct {
 	port       int
 	user, pass string
 	tls        bool
+	// tlsCert is a PEM file holding the certificate the raw client trusts.
+	tlsCert string
+	// tlsCertOut is where -serve-only writes its certificate.
+	tlsCertOut string
 
 	serve     bool
 	serveOnly bool
@@ -119,7 +123,9 @@ func run() int {
 	flag.IntVar(&c.port, "port", 1190, "server port")
 	flag.StringVar(&c.user, "user", "bench", "server user name; empty for a server that asks for none")
 	flag.StringVar(&c.pass, "pass", "bench", "server password")
-	flag.BoolVar(&c.tls, "tls", false, "connect with TLS (to -port), accepting the server's self-signed certificate")
+	flag.BoolVar(&c.tls, "tls", false, "connect with TLS (to -port)")
+	flag.StringVar(&c.tlsCert, "tls-cert", "", "raw only: PEM certificate to trust with -tls, as benchnntp -tls-cert-out writes it; -serve sets it. The other programs accept any certificate")
+	flag.StringVar(&c.tlsCertOut, "tls-cert-out", "", "with -serve-only and -tls: write the server's self-signed certificate (PEM) here")
 	flag.BoolVar(&c.serve, "serve", false, "start a server for the release on a free port, in a child process, instead of using -host and -port")
 	flag.BoolVar(&c.serveOnly, "serve-only", false, "only serve the release: print the port and serve until standard input closes (what -serve starts)")
 	flag.DurationVar(&c.rtt, "rtt", 0, "with -serve: delay each reply by this long")
@@ -160,7 +166,7 @@ func run() int {
 	}
 
 	if c.serve {
-		port, stopServer, err := startServer(ctx, c, rel)
+		port, cert, stopServer, err := startServer(ctx, c, rel)
 		if err != nil {
 			log.Error("cannot serve", "err", err)
 			return 1
@@ -168,7 +174,7 @@ func run() int {
 
 		defer stopServer()
 
-		c.host, c.port = "127.0.0.1", port
+		c.host, c.port, c.tlsCert = "127.0.0.1", port, cert
 	}
 
 	if c.work == "" {
@@ -235,10 +241,17 @@ func serveOnly(ctx context.Context, c config, rel *release, log *slog.Logger) in
 	}
 
 	if c.tls {
-		tcfg, _, err := nntpd.SelfSigned()
+		tcfg, pemBytes, err := nntpd.SelfSigned()
 		if err != nil {
 			log.Error("tls setup", "err", err)
 			return 1
+		}
+
+		if c.tlsCertOut != "" {
+			if err := os.WriteFile(c.tlsCertOut, pemBytes, 0o644); err != nil { //nolint:gosec // a public certificate
+				log.Error("write certificate", "err", err)
+				return 1
+			}
 		}
 
 		ln = tls.NewListener(ln, tcfg)
@@ -265,25 +278,36 @@ func serveOnly(ctx context.Context, c config, rel *release, log *slog.Logger) in
 }
 
 // startServer runs this program again with -serve-only and returns the
-// port it serves on and a func that stops it.
+// port it serves on, the file holding its certificate when c.tls is set,
+// and a func that stops it.
 //
 // The server is a separate process on purpose. It maps the article packs,
 // so its resident memory grows to the size of the release, and on Linux a
 // child's peak resident memory, as wait reports it, starts from its
 // parent's: served from this process, every program measured after the
 // first run would appear to use a gigabyte.
-func startServer(ctx context.Context, c config, rel *release) (int, func(), error) {
+func startServer(ctx context.Context, c config, rel *release) (int, string, func(), error) {
 	self, err := os.Executable()
 	if err != nil {
-		return 0, nil, err
+		return 0, "", nil, err
 	}
 
 	args := []string{
 		"-serve-only", "-release", rel.dir, "-user", c.user, "-pass", c.pass,
 		"-max-conns", strconv.Itoa(c.maxConns), "-rtt", c.rtt.String(),
 	}
+	cert := ""
+
 	if c.tls {
-		args = append(args, "-tls")
+		f, err := os.CreateTemp("", "benchrun-cert-*.pem")
+		if err != nil {
+			return 0, "", nil, err
+		}
+
+		_ = f.Close()
+
+		cert = f.Name()
+		args = append(args, "-tls", "-tls-cert-out", cert)
 	}
 
 	cmd := exec.CommandContext(ctx, self, args...)
@@ -291,30 +315,34 @@ func startServer(ctx context.Context, c config, rel *release) (int, func(), erro
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return 0, nil, err
+		return 0, "", nil, err
 	}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return 0, nil, err
+		return 0, "", nil, err
 	}
 
 	if err := cmd.Start(); err != nil {
-		return 0, nil, err
+		return 0, "", nil, err
 	}
 
 	stop := func() {
 		_ = stdin.Close()
 		_ = cmd.Wait()
+
+		if cert != "" {
+			_ = os.Remove(cert)
+		}
 	}
 
 	var port int
 	if _, err := fmt.Fscanf(stdout, "port %d\n", &port); err != nil {
 		stop()
-		return 0, nil, fmt.Errorf("server did not start: %w", err)
+		return 0, "", nil, fmt.Errorf("server did not start: %w", err)
 	}
 
-	return port, stop, nil
+	return port, cert, stop, nil
 }
 
 // runOnce runs the program once in a fresh scratch directory and checks

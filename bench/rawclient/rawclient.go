@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -25,8 +26,11 @@ import (
 type Options struct {
 	NZB  string
 	Addr string
-	// TLS connects with TLS, trusting any certificate.
-	TLS        bool
+	// TLS connects with TLS and verifies the server's certificate.
+	TLS bool
+	// RootCAs are the authorities the certificate may chain to: for the
+	// bench server, its self-signed certificate. Nil uses the system's.
+	RootCAs    *x509.CertPool
 	User, Pass string
 	Conns      int
 	// Pipeline is how many BODY commands are sent before their replies are
@@ -122,8 +126,12 @@ func worker(ctx context.Context, o Options, ids []string, next *atomic.Int64, re
 	defer func() { _ = nc.Close() }()
 
 	if o.TLS {
-		// The server's certificate is self-signed and the data is test data.
-		nc = tls.Client(nc, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // bench rig, loopback test server
+		host, _, err := net.SplitHostPort(o.Addr)
+		if err != nil {
+			return err
+		}
+
+		nc = tls.Client(nc, &tls.Config{RootCAs: o.RootCAs, ServerName: host, MinVersion: tls.VersionTLS12})
 	}
 
 	stop := context.AfterFunc(ctx, func() { _ = nc.Close() })
